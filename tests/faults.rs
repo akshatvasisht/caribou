@@ -1,0 +1,273 @@
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+const KERNEL: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/lean/.lake/build/bin/poolkernel"
+);
+static NEXT: AtomicU32 = AtomicU32::new(0);
+
+struct Pool {
+    dir: PathBuf,
+    tag: String,
+    children: Vec<Child>,
+}
+
+impl Pool {
+    fn start() -> Pool {
+        Pool::with(json!({}))
+    }
+    fn with(machine: Value) -> Pool {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tag = format!("t{}x{number}", std::process::id());
+        let dir = std::env::temp_dir().join(format!("pool-{tag}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let port = 20000 + (std::process::id() * 10 + number) % 10000;
+        let settings = json!({"listen": format!("127.0.0.1:{port}"), "kernel": KERNEL, "data": "data",
+            "keep_days": 30, "give_up_after": 3, "clock_error_seconds": 60,
+            "hold_after_minutes": 2, "disk_reserve_mb": 0, "machines": {&tag: machine},
+            "default_job": {"cores": 1, "ram_mb": 1, "vram_mb": 0, "disk_mb": 0}, "time_scale": 30});
+        std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+        let mut pool = Pool {
+            dir,
+            tag,
+            children: Vec::new(),
+        };
+        pool.spawn(&["coordinator"]);
+        pool.wait("coordinator", |p| p.run(&["status"]).0);
+        let worker = pool.tag.clone();
+        pool.spawn(&["worker", &worker]);
+        pool.wait("worker", |p| p.run(&["status"]).1.contains(" up "));
+        pool
+    }
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pool"));
+        c.args(args)
+            .env("POOL_SETTINGS", self.dir.join("settings.json"));
+        c
+    }
+    fn spawn(&mut self, args: &[&str]) {
+        let child = self.command(args).stdout(Stdio::null()).spawn().unwrap();
+        self.children.push(child);
+    }
+    fn run(&self, args: &[&str]) -> (bool, String) {
+        let out = self.command(args).output().unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap())
+    }
+    fn submit(&self, args: &[&str]) -> String {
+        let (ok, out) = self.run(&[&["submit"], args].concat());
+        assert!(ok);
+        out.trim().strip_prefix("job ").unwrap().into()
+    }
+    fn wait(&self, what: &str, done: impl Fn(&Pool) -> bool) {
+        let begun = Instant::now();
+        while !done(self) {
+            assert!(
+                begun.elapsed() < Duration::from_secs(20),
+                "{what}: {}",
+                self.run(&["status"]).1
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    fn wait_for(&self, job: &str, state: &str) -> String {
+        self.wait(state, |p| {
+            p.run(&["status", job])
+                .1
+                .lines()
+                .next()
+                .unwrap_or("")
+                .contains(state)
+        });
+        self.run(&["status", job]).1
+    }
+    fn units(&self) -> String {
+        let pattern = format!("pool-{}-*", self.tag);
+        let out = Command::new("systemctl")
+            .args([
+                "--user",
+                "list-units",
+                "--all",
+                "--plain",
+                "--no-legend",
+                &pattern,
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        for child in &mut self.children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let pattern = format!("pool-{}-*.scope", self.tag);
+        let _ = Command::new("systemctl")
+            .args(["--user", "kill", "--signal=KILL", &pattern])
+            .output();
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+fn lines(path: &Path) -> usize {
+    std::fs::read_to_string(path).map_or(0, |s| s.lines().count())
+}
+
+#[test]
+fn a_job_runs_once_and_its_output_is_kept() {
+    let pool = Pool::start();
+    let mark = pool.dir.join("ran");
+    let script = format!("echo run >> {}; echo hello; sleep 1", mark.display());
+    let job = pool.submit(&["--request", "k", "--", "sh", "-c", &script]);
+    assert_eq!(
+        job,
+        pool.submit(&["--request", "k", "--", "sh", "-c", &script])
+    );
+    let status = pool.wait_for(&job, "completed");
+    assert!(status.contains("tail: hello"), "{status}");
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(lines(&mark), 1);
+    assert_eq!(pool.units(), "");
+}
+
+#[test]
+fn many_short_jobs_each_run_once() {
+    let pool = Pool::start();
+    let mark = pool.dir.join("ran");
+    let script = format!("echo $POOL_JOB-$POOL_ATTEMPT >> {}", mark.display());
+    let jobs: Vec<String> = (0..20)
+        .map(|_| pool.submit(&["--", "sh", "-c", &script]))
+        .collect();
+    for job in &jobs {
+        pool.wait_for(job, "completed");
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(lines(&mark), jobs.len());
+}
+
+#[test]
+fn cancel_stops_the_whole_job() {
+    let pool = Pool::start();
+    let job = pool.submit(&[
+        "--",
+        "sh",
+        "-c",
+        "trap '' TERM; setsid sleep 600 & sleep 600",
+    ]);
+    pool.wait("start", |p| p.units().contains("running"));
+    assert!(pool.run(&["cancel", &job]).0);
+    pool.wait_for(&job, "cancelled");
+    pool.wait("stop", |p| p.units().is_empty());
+}
+
+#[test]
+fn a_job_that_always_fails_is_given_up() {
+    let pool = Pool::start();
+    let job = pool.submit(&["--", "sh", "-c", "echo broken; exit 7"]);
+    let status = pool.wait_for(&job, "gave up");
+    assert!(
+        status.contains("fails: 3") && status.contains("exit: 7"),
+        "{status}"
+    );
+}
+
+#[test]
+fn replaying_the_history_gives_the_saved_state() {
+    let pool = Pool::start();
+    let done = pool.submit(&["--", "true"]);
+    let cancelled = pool.submit(&["--", "sleep", "600"]);
+    pool.wait_for(&done, "completed");
+    pool.run(&["cancel", &cancelled]);
+    pool.wait_for(&cancelled, "cancelled");
+
+    let db = rusqlite::Connection::open(pool.dir.join("data/pool.db")).unwrap();
+    let (saved, last): (String, i64) = db
+        .query_row("SELECT json, last_event FROM state", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    let mut kernel = Command::new(KERNEL)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = kernel.stdin.take().unwrap();
+    let mut output = BufReader::new(kernel.stdout.take().unwrap());
+    let mut state = Value::Null;
+    let mut query = db
+        .prepare("SELECT now, event FROM events WHERE id <= ?1 ORDER BY id")
+        .unwrap();
+    let mut rows = query.query([last]).unwrap();
+    while let Some(row) = rows.next().unwrap() {
+        let event: Value = serde_json::from_str(&row.get::<_, String>(1).unwrap()).unwrap();
+        writeln!(
+            input,
+            "{}",
+            json!({"now": row.get::<_, i64>(0).unwrap(), "state": state, "event": event})
+        )
+        .unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        state = serde_json::from_str::<Value>(&line).unwrap()["state"].take();
+    }
+    assert_eq!(state, serde_json::from_str::<Value>(&saved).unwrap());
+    drop(input);
+    kernel.wait().unwrap();
+}
+
+#[test]
+fn jobs_run_side_by_side_until_the_machine_is_full() {
+    let pool = Pool::with(json!({"cores": 2}));
+    let jobs: Vec<String> = (0..3).map(|_| pool.submit(&["--", "sleep", "3"])).collect();
+    pool.wait("two running", |p| p.units().matches("running").count() == 2);
+    assert!(pool.run(&["status", &jobs[2]]).1.contains("waiting"));
+    pool.wait_for(&jobs[2], "completed");
+}
+
+#[test]
+fn a_large_job_is_not_starved_by_small_ones() {
+    let pool = Pool::with(json!({"cores": 2}));
+    let small = || pool.submit(&["--", "sleep", "2"]);
+    small();
+    let large = pool.submit(&["--cores", "2", "--", "true"]);
+    pool.wait("large job finished", |p| {
+        small();
+        std::thread::sleep(Duration::from_millis(700));
+        p.run(&["status", &large]).1.contains("completed")
+    });
+    assert!(pool.run(&["status"]).1.contains("waiting"));
+}
+
+#[test]
+fn a_retried_job_keeps_its_place() {
+    let pool = Pool::with(json!({"cores": 1}));
+    let order = pool.dir.join("order");
+    let first = format!("echo first >> {}; test $POOL_ATTEMPT = 1", order.display());
+    let second = format!("echo second >> {}", order.display());
+    pool.submit(&["--", "sh", "-c", &first]);
+    let last = pool.submit(&["--", "sh", "-c", &second]);
+    pool.wait_for(&last, "completed");
+    assert_eq!(
+        std::fs::read_to_string(order).unwrap(),
+        "first\nfirst\nsecond\n"
+    );
+}
+
+#[test]
+fn a_job_no_machine_can_run_says_so() {
+    let pool = Pool::with(json!({"vram_mb": 6000}));
+    let job = pool.submit(&["--vram-mb", "6001", "--from", "tester", "--", "true"]);
+    assert!(
+        pool.wait_for(&job, "too big for any machine")
+            .contains("submitter: tester")
+    );
+}

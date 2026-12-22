@@ -1,0 +1,16 @@
+[package]
+name = "pool"
+version = "0.1.0"
+edition = "2024"
+
+[lints.rust]
+warnings = "deny"
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+allow_attributes = "deny"
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde_json = "1"

@@ -1,3 +1,5 @@
 .lake/
 __pycache__/
 states/
+target/
+/data/
