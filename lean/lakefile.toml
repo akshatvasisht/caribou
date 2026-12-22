@@ -1,0 +1,13 @@
+name = "pool"
+defaultTargets = ["PoolLib", "poolkernel"]
+
+[leanOptions]
+warningAsError = true   # `sorry` is a warning, so this makes it fail the build
+
+[[lean_lib]]
+name = "PoolLib"
+roots = ["Kernel", "Perf", "Config", "Audit"]
+
+[[lean_exe]]
+name = "poolkernel"
+root = "Main"

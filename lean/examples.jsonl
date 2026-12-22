@@ -1,0 +1,15 @@
+{"now":1000,"event":{"type":"join","node":{"id":1,"cap":[8,16000,0,40000,500000,1],"mode":"up"}}}
+{"now":2000,"state":{"nodes":[{"id":1,"cap":[8,16000,0,40000,500000,1],"mode":"up"}],"queue":[],"alloc":[],"done":[],"clock":1000},"event":{"type":"submit","job":{"id":7,"demand":[4,8000,0,0,0,0],"each":[1,0,0,0,0,1]}}}
+{"now":3000,"state":{"nodes":[{"id":1,"cap":[8,16000,0,40000,500000,1],"mode":"up"}],"queue":[{"id":7,"demand":[4,8000,0,0,0,0],"each":[1,0,0,0,0,1],"attempts":0}],"alloc":[],"done":[],"clock":2000},"event":{"type":"fill","plan":[[7,[1]]]}}
+{"now":3000,"state":{"nodes":[{"id":1,"cap":[8,16000,0,40000,500000,1],"mode":"up"}],"queue":[{"id":7,"demand":[4,8000,0,0,0,0],"each":[1,0,0,0,0,1],"attempts":0}],"alloc":[],"done":[],"clock":2000},"event":{"type":"place","job":7,"split":[[1,[4,8000,0,0,0,1]]]}}
+{"now":4000,"state":{"nodes":[{"id":1,"cap":[8,16000,0,40000,500000,1],"mode":"up"}],"queue":[],"alloc":[{"spec":{"id":7,"demand":[4,8000,0,0,0,0],"each":[1,0,0,0,0,1],"attempts":0},"parts":[{"node":1,"demand":[4,8000,0,0,0,1],"deadline":1923000}]}],"done":[],"clock":3000},"event":{"type":"renew","node":1,"running":[[7,0]]}}
+{"now":5000,"state":{"nodes":[{"id":1,"cap":[8,16000,0,40000,500000,1],"mode":"up"}],"queue":[],"alloc":[{"spec":{"id":7,"demand":[4,8000,0,0,0,0],"each":[1,0,0,0,0,1],"attempts":0},"parts":[{"node":1,"demand":[4,8000,0,0,0,1],"deadline":1924000}]}],"done":[],"clock":4000},"event":{"type":"complete","job":7,"attempt":0}}
+{"now":5000,"state":{"nodes":[{"id":1,"cap":[8,16000,0,40000,500000,1],"mode":"up"}],"queue":[],"alloc":[{"spec":{"id":7,"demand":[4,8000,0,0,0,0],"each":[1,0,0,0,0,1],"attempts":0},"parts":[{"node":1,"demand":[4,8000,0,0,0,1],"deadline":1924000}]}],"done":[],"clock":4000},"event":{"type":"fail","job":7,"attempt":0}}
+{"now":6000,"event":{"type":"cancel","job":7}}
+{"now":6000,"event":{"type":"suspect","node":1}}
+{"now":6000,"event":{"type":"ownerActive","node":1}}
+{"now":6000,"event":{"type":"ownerIdle","node":1}}
+{"now":6000,"event":{"type":"leave","node":1}}
+{"now":6000,"event":{"type":"tick"}}
+{"pick":{"margin":21,"costs":[600,580,400]}}
+{"split":{"layers":32,"stream":false,"machines":[{"perLayer":10,"fixed":5,"maxLayers":12},{"perLayer":12,"fixed":5,"maxLayers":32}]}}
