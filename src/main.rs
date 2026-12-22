@@ -8,18 +8,16 @@ use serde_json::{Value, json};
 use wire::{Res, Settings, call};
 
 const USAGE: &str = "usage:
-  pool submit [--cores N] [--ram-mb N] [--vram-mb N] [--disk-mb N] [--from NAME] [--request KEY]
-              -- COMMAND [ARGS...]
+  pool submit [--cores N] [--ram-mb N] [--vram-mb N] [--request KEY] -- COMMAND [ARGS...]
   pool status [JOB]
   pool cancel JOB
   pool coordinator
   pool worker NAME          starts it in the background, and restarts it if it dies or hangs";
 
-const NEEDS: [(&str, &str); 4] = [
+const NEEDS: [(&str, &str); 3] = [
     ("--cores", "cores"),
     ("--ram-mb", "ram_mb"),
     ("--vram-mb", "vram_mb"),
-    ("--disk-mb", "disk_mb"),
 ];
 
 fn job_id(text: Option<&String>) -> Res<u64> {
@@ -27,17 +25,29 @@ fn job_id(text: Option<&String>) -> Res<u64> {
         .ok_or("expected a job number".into())
 }
 
+/// The main Git folder, which every worktree of a project shares.
+fn project() -> Res<String> {
+    let git = std::process::Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output();
+    let folder = match git {
+        Ok(out) if out.status.success() => String::from_utf8(out.stdout)?,
+        _ => std::env::current_dir()?.display().to_string(),
+    };
+    Ok(folder.trim_end().trim_end_matches("/.git").into())
+}
+
 fn submit(settings: &Settings, args: &[String]) -> Res<()> {
     let split = args.iter().position(|a| a == "--").ok_or(USAGE)?;
+    let project = project()?;
     let mut request = json!({"do": "submit", "command": args[split + 1..],
-        "submitter": std::env::var("POOL_FROM").or(std::env::var("USER")).unwrap_or("unknown".into()),
+        "submitter": std::env::var("T3CODE_THREAD_ID").unwrap_or(project.clone()), "project": project,
         "request": std::fs::read_to_string("/proc/sys/kernel/random/uuid")?.trim()});
     for (_, kind) in NEEDS {
         request["needs"][kind] = settings.num(&format!("default_job.{kind}"))?.into();
     }
     for pair in args[..split].chunks(2) {
         match pair {
-            [flag, name] if flag == "--from" => request["submitter"] = name.as_str().into(),
             [flag, key] if flag == "--request" => request["request"] = key.as_str().into(),
             [flag, n] => match NEEDS.iter().find(|(f, _)| f == flag) {
                 Some((_, kind)) => request["needs"][kind] = n.parse::<u64>()?.into(),
@@ -94,14 +104,22 @@ fn status(settings: &Settings, args: &[String]) -> Res<()> {
             .map(text)
             .collect();
         println!(
-            "job {:<5} {:<24} {:<12} {}",
+            "job {:<5} {:<24} {}",
             j["job"].to_string(),
             text(&j["state"]),
-            text(&j["submitter"]),
             words.join(" ")
         );
         if !job.is_null() {
-            for key in ["submitter", "attempt", "fails", "exit", "output", "tail"] {
+            for key in [
+                "submitter",
+                "project",
+                "machine",
+                "attempt",
+                "fails",
+                "exit",
+                "output",
+                "tail",
+            ] {
                 if !j[key].is_null() {
                     println!("  {key}: {}", text(&j[key]).trim_end());
                 }

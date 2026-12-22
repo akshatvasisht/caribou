@@ -96,6 +96,15 @@ impl Stamp {
     }
 }
 
+/// One character per byte, so output that is not valid text survives JSON unchanged.
+pub fn bytes_to_text(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| char::from(*b)).collect()
+}
+
+pub fn text_to_bytes(text: &str) -> Vec<u8> {
+    text.chars().map(|c| c as u8).collect()
+}
+
 pub fn read_message(stream: &TcpStream) -> Res<Value> {
     let mut line = String::new();
     BufReader::new(stream.take(MAX_MESSAGE)).read_line(&mut line)?;

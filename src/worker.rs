@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 type Attempt = (u64, u64);
 
 const POLL: Duration = Duration::from_millis(100);
-const TAIL_BYTES: u64 = 2000;
+const OUTPUT_BYTES: u64 = 128 * 1024;
 
 struct Worker {
     name: String,
@@ -21,9 +21,19 @@ struct Worker {
     dir: PathBuf,
     scale: u64,
     config: Value,
+    lease: Stamp,
+    last_beat: Option<Stamp>,
+    ready: HashMap<Attempt, Value>,
     running: HashMap<Attempt, Child>,
     ended: HashSet<Attempt>,
-    reports: VecDeque<Value>,
+    sent: HashMap<Attempt, u64>,
+    reports: VecDeque<(Attempt, Value)>,
+}
+
+enum Contact {
+    Fine,
+    Lost,
+    Rejoin,
 }
 
 fn systemctl(args: &[&str]) -> Res<String> {
@@ -60,23 +70,8 @@ fn largest_gpu_mb() -> Res<u64> {
     Ok(sizes.into_iter().max().unwrap_or(0))
 }
 
-fn free_disk_mb(dir: &std::path::Path) -> Res<u64> {
-    let out = Command::new("df")
-        .args(["--output=avail", "-B1M"])
-        .arg(dir)
-        .output()?;
-    let text = String::from_utf8(out.stdout)?;
-    Ok(text
-        .lines()
-        .last()
-        .unwrap_or("")
-        .trim()
-        .parse()
-        .map_err(|_| "cannot read free disk space")?)
-}
-
 /// A size given in the settings is not measured: asking a busy GPU can take seconds.
-fn capacity(settings: &Settings, name: &str, dir: &std::path::Path) -> Res<Value> {
+fn capacity(settings: &Settings, name: &str) -> Res<Value> {
     let cores = std::thread::available_parallelism()?.get();
     let memory = std::fs::read_to_string("/proc/meminfo")?;
     let kb: u64 = memory
@@ -85,9 +80,7 @@ fn capacity(settings: &Settings, name: &str, dir: &std::path::Path) -> Res<Value
         .and_then(|l| l.trim().trim_end_matches(" kB").parse().ok())
         .ok_or("cannot read MemTotal")?;
     let ram = (kb / 1024).saturating_sub(settings.num("ram_reserve_mb")?);
-    let disk = free_disk_mb(dir)?.saturating_sub(settings.num("disk_reserve_mb")?);
-    let mut found = json!({"cores": cores, "ram_mb": ram,
-        "disk_mb": disk, "local": cores});
+    let mut found = json!({"cores": cores, "ram_mb": ram, "local": cores});
     for (kind, amount) in settings.overrides(name).into_iter().flatten() {
         found[kind] = amount.clone();
     }
@@ -277,21 +270,56 @@ impl Worker {
         Ok(())
     }
 
-    fn tail(&self, attempt: Attempt) -> Res<String> {
-        let mut file = File::open(self.log(attempt))?;
-        let size = file.metadata()?.len();
-        file.seek(SeekFrom::Start(size.saturating_sub(TAIL_BYTES)))?;
+    /// Sends the next piece of an attempt's output. False when there is no more for now.
+    fn send_output(&mut self, attempt: Attempt) -> Res<bool> {
+        let at = self.sent.get(&attempt).copied().unwrap_or(0);
         let mut bytes = Vec::new();
-        file.take(TAIL_BYTES).read_to_end(&mut bytes)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        if let Ok(mut file) = File::open(self.log(attempt)) {
+            file.seek(SeekFrom::Start(at))?;
+            file.take(OUTPUT_BYTES).read_to_end(&mut bytes)?;
+        }
+        if bytes.is_empty() {
+            return Ok(false);
+        }
+        let text = wire::bytes_to_text(&bytes);
+        let request = json!({"do": "output", "worker": self.name, "job": attempt.0,
+            "attempt": attempt.1, "at": at, "text": text});
+        if wire::call(&self.settings, &request)?["join"] == true {
+            return Ok(false);
+        }
+        self.sent.insert(attempt, at + bytes.len() as u64);
+        Ok(true)
+    }
+
+    /// False when it stopped early because a heartbeat is due.
+    fn send_rest_of_output(&mut self, attempt: Attempt) -> Res<bool> {
+        while self.send_output(attempt)? {
+            tell_systemd("WATCHDOG=1")?;
+            if self.heartbeat_due()? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn heartbeat_due(&self) -> Res<bool> {
+        Ok(match self.last_beat {
+            Some(t) => {
+                !self.ready.is_empty() || t.elapsed(self.scale)? >= self.setting("heartbeat")?
+            }
+            None => true,
+        })
+    }
+
+    fn forget_output(&mut self, attempt: Attempt) {
+        self.sent.remove(&attempt);
+        let _ = std::fs::remove_file(self.log(attempt));
     }
 
     fn report(&mut self, kind: &str, attempt: Attempt, exit: Option<i32>) {
-        let output = format!("{}:{}", self.name, self.log(attempt).display());
-        let tail = self.tail(attempt).unwrap_or_default();
-        self.reports
-            .push_back(json!({"do": kind, "worker": self.name, "job": attempt.0,
-            "attempt": attempt.1, "output": output, "exit": exit, "tail": tail}));
+        let report = json!({"do": kind, "worker": self.name, "job": attempt.0,
+            "attempt": attempt.1, "exit": exit});
+        self.reports.push_back((attempt, report));
     }
 
     fn note_memory_kill(&self, attempt: Attempt) -> Res<()> {
@@ -336,11 +364,13 @@ impl Worker {
         self.stop_units(&mut HashMap::new(), None)?;
         systemctl(&["reset-failed", &format!("pool-{}-*.scope", self.name)])?;
         self.reports.clear();
+        self.ready.clear();
         self.ended.clear();
+        self.sent.clear();
         std::fs::remove_dir_all(&self.dir)?;
         std::fs::create_dir(&self.dir)?;
-        let mut request = json!({"do": "join", "joins": 0, "worker": self.name, "capacity": capacity(&self.settings, &self.name, &self.dir)?,
-            "output_dir": self.dir});
+        let mut request = json!({"do": "join", "joins": 0, "worker": self.name,
+            "capacity": capacity(&self.settings, &self.name)?});
         let mut told = false;
         loop {
             tell_systemd("WATCHDOG=1")?;
@@ -352,6 +382,8 @@ impl Worker {
                 Ok(reply) => {
                     self.config = reply["config"].clone();
                     self.check_hang_limit()?;
+                    self.lease = Stamp::now()?;
+                    self.last_beat = None;
                     println!("worker {} joined", self.name);
                     return Ok(());
                 }
@@ -365,19 +397,86 @@ impl Worker {
         }
     }
 
-    fn forget_old_output(&self) -> Res<()> {
-        let keep = Duration::from_secs(self.settings.num("keep_days")? * 24 * 60 * 60);
-        let busy: Vec<PathBuf> = self.running.keys().map(|a| self.log(*a)).collect();
-        for entry in std::fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let old = entry
-                .metadata()?
-                .modified()?
-                .elapsed()
-                .is_ok_and(|age| age > keep);
-            if old && path.extension().is_some_and(|e| e == "log") && !busy.contains(&path) {
-                std::fs::remove_file(path)?;
+    fn stop_if_lease_ran_out(&mut self) -> Res<()> {
+        if self.lease.elapsed(self.scale)? >= self.setting("workerLease")? {
+            let lost: Vec<Attempt> = self.running.keys().copied().collect();
+            self.stop(lost.clone())?;
+            lost.into_iter().for_each(|a| self.report("fail", a, None));
+            self.ready.clear();
+        }
+        Ok(())
+    }
+
+    fn send_reports(&mut self) -> Contact {
+        while let Some((attempt, report)) = self.reports.front().cloned() {
+            match self.send_rest_of_output(attempt) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.reports.rotate_left(1);
+                    return Contact::Fine;
+                }
+                Err(_) => return Contact::Lost,
+            }
+            match wire::call(&self.settings, &report) {
+                Ok(reply) if reply["join"] == true => return Contact::Rejoin,
+                Ok(_) => {
+                    self.forget_output(attempt);
+                    self.reports.pop_front();
+                    self.last_beat = None;
+                }
+                Err(_) => return Contact::Lost,
+            }
+        }
+        Contact::Fine
+    }
+
+    fn heartbeat(&mut self) -> Res<Contact> {
+        if !self.heartbeat_due()? {
+            return Ok(Contact::Fine);
+        }
+        let sent = Stamp::now()?;
+        self.last_beat = Some(sent);
+        let running: Vec<&Attempt> = self.running.keys().chain(self.ready.keys()).collect();
+        let request = json!({"do": "renew", "worker": self.name, "running": running});
+        let Ok(reply) = wire::call(&self.settings, &request) else {
+            return Ok(Contact::Lost);
+        };
+        if reply["join"] == true {
+            return Ok(Contact::Rejoin);
+        }
+        self.lease = sent;
+        self.follow(&reply)?;
+        Ok(Contact::Fine)
+    }
+
+    /// Stops what the reply leaves out, then starts what an answered heartbeat has already listed.
+    fn follow(&mut self, reply: &Value) -> Res<()> {
+        let wanted: HashMap<Attempt, Value> = reply["jobs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|j| Some(((j["job"].as_u64()?, j["attempt"].as_u64()?), j.clone())))
+            .collect();
+        let unwanted: Vec<Attempt> = self
+            .running
+            .keys()
+            .filter(|a| !wanted.contains_key(a))
+            .copied()
+            .collect();
+        self.stop(unwanted.clone())?;
+        for attempt in unwanted {
+            let _ = self.send_rest_of_output(attempt);
+            self.forget_output(attempt);
+        }
+        let listed = std::mem::take(&mut self.ready);
+        for (attempt, job) in wanted {
+            if self.running.contains_key(&attempt) || self.ended.contains(&attempt) {
+                continue;
+            }
+            if listed.contains_key(&attempt) {
+                self.start(attempt, &job)?;
+            } else {
+                self.ready.insert(attempt, job);
             }
         }
         Ok(())
@@ -385,98 +484,22 @@ impl Worker {
 
     fn work(&mut self) -> Res<()> {
         self.join()?;
-        let mut lease = Stamp::now()?;
-        let mut last_beat: Option<Stamp> = None;
-        let mut ready: HashMap<Attempt, Value> = HashMap::new();
-        let mut cleaned: Option<Instant> = None;
         loop {
             sleep(POLL);
             tell_systemd("WATCHDOG=1")?;
-            if cleaned.is_none_or(|t| t.elapsed() > Duration::from_secs(24 * 60 * 60)) {
-                self.forget_old_output()?;
-                cleaned = Some(Instant::now());
-            }
-            if lease.elapsed(self.scale)? >= self.setting("workerLease")? {
-                let lost: Vec<Attempt> = self.running.keys().copied().collect();
-                self.stop(lost.clone())?;
-                lost.into_iter().for_each(|a| self.report("fail", a, None));
-                ready.clear();
-            }
+            self.stop_if_lease_ran_out()?;
             self.collect_finished()?;
-
-            let mut rejoin = false;
-            let mut unanswered = false;
-            while let Some(report) = self.reports.front() {
-                match wire::call(&self.settings, report) {
-                    Ok(reply) if reply["join"] == true => rejoin = true,
-                    Ok(_) => {
-                        self.reports.pop_front();
-                        last_beat = None;
-                        continue;
-                    }
-                    Err(_) => unanswered = true,
-                }
-                break;
+            for attempt in self.running.keys().copied().collect::<Vec<_>>() {
+                let _ = self.send_output(attempt);
             }
-            if unanswered {
-                self.wait_to_retry();
-                continue;
-            }
-            if !rejoin {
-                if let Some(t) = last_beat
-                    && ready.is_empty()
-                    && t.elapsed(self.scale)? < self.setting("heartbeat")?
-                {
-                    continue;
-                }
-                let sent = Stamp::now()?;
-                last_beat = Some(sent);
-                let running: Vec<Attempt> =
-                    self.running.keys().chain(ready.keys()).copied().collect();
-                let request = json!({"do": "renew", "worker": self.name, "running": running});
-                let reply = match wire::call(&self.settings, &request) {
-                    Ok(reply) => reply,
-                    Err(_) => {
-                        self.wait_to_retry();
-                        continue;
-                    }
-                };
-                rejoin = reply["join"] == true;
-                if !rejoin {
-                    lease = sent;
-                    let wanted: HashMap<Attempt, Value> = reply["jobs"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|j| {
-                            Some(((j["job"].as_u64()?, j["attempt"].as_u64()?), j.clone()))
-                        })
-                        .collect();
-                    self.stop(
-                        self.running
-                            .keys()
-                            .filter(|a| !wanted.contains_key(a))
-                            .copied()
-                            .collect(),
-                    )?;
-                    let listed = std::mem::take(&mut ready);
-                    for (attempt, job) in wanted {
-                        if self.running.contains_key(&attempt) || self.ended.contains(&attempt) {
-                            continue;
-                        }
-                        if listed.contains_key(&attempt) {
-                            self.start(attempt, &job)?;
-                        } else {
-                            ready.insert(attempt, job);
-                        }
-                    }
-                }
-            }
-            if rejoin {
-                ready.clear();
-                self.join()?;
-                lease = Stamp::now()?;
-                last_beat = None;
+            let contact = match self.send_reports() {
+                Contact::Fine => self.heartbeat()?,
+                other => other,
+            };
+            match contact {
+                Contact::Fine => {}
+                Contact::Lost => self.wait_to_retry(),
+                Contact::Rejoin => self.join()?,
             }
         }
     }
@@ -506,8 +529,12 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
         dir,
         scale: settings.num("time_scale")?.max(1),
         config: Value::Null,
+        lease: Stamp::now()?,
+        last_beat: None,
+        ready: HashMap::new(),
         running: HashMap::new(),
         ended: HashSet::new(),
+        sent: HashMap::new(),
         reports: VecDeque::new(),
     }
     .work()
