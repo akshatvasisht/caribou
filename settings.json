@@ -7,6 +7,7 @@
   "clock_error_seconds": 60,
   "hold_after_minutes": 60,
   "disk_reserve_mb": 20000,
+  "ram_reserve_mb": 2048,
   "default_job": { "cores": 1, "ram_mb": 1024, "vram_mb": 0, "disk_mb": 0 },
   "machines": {},
   "time_scale": 1

@@ -218,10 +218,37 @@ impl Coordinator {
         }
     }
 
-    fn queue(&self) -> Vec<&Value> {
+    fn oldest_first(&self) -> Vec<&Value> {
         let mut queue: Vec<&Value> = items(&self.state["queue"]).collect();
         queue.sort_by_key(|job| job["id"].as_i64());
         queue
+    }
+
+    /// Submitters take turns: fewest jobs placed or already ahead, then whose last job closed longest ago.
+    fn in_turn(&self) -> Res<Vec<&Value>> {
+        let submitters: HashMap<i64, String> = self
+            .db
+            .prepare("SELECT id, submitter FROM jobs WHERE closed IS NULL")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let last_closed: HashMap<String, Option<i64>> = self
+            .db
+            .prepare("SELECT submitter, max(closed) FROM jobs GROUP BY submitter")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut turns: HashMap<Option<&String>, usize> = HashMap::new();
+        let mut turn = |job: &Value| {
+            let submitter = job["id"].as_i64().and_then(|id| submitters.get(&id));
+            let taken = turns.entry(submitter).or_default();
+            *taken += 1;
+            (*taken, submitter.and_then(|name| last_closed.get(name)))
+        };
+        for placed in items(&self.state["alloc"]) {
+            turn(&placed["spec"]);
+        }
+        let mut queue = self.oldest_first();
+        queue.sort_by_cached_key(|job| turn(job));
+        Ok(queue)
     }
 
     fn up(&self) -> Vec<&Value> {
@@ -237,15 +264,16 @@ impl Coordinator {
         let patience = self.settings.num("hold_after_minutes")? * 60 * 1000;
         let cutoff = self.clock()?.saturating_sub(patience);
         let up = self.up();
-        for job in self.queue() {
+        for job in self.oldest_first() {
             let submitted: i64 = self.db.query_row(
                 "SELECT submitted FROM jobs WHERE id = ?1",
                 [job["id"].as_i64()],
                 |r| r.get(0),
             )?;
-            if submitted as u64 <= cutoff
-                && let Some(node) = up.iter().find(|node| could_run(node, job))
-            {
+            if submitted as u64 > cutoff {
+                break;
+            }
+            if let Some(node) = up.iter().find(|node| could_run(node, job)) {
                 return Ok(Some((&job["id"], &node["id"])));
             }
         }
@@ -254,7 +282,7 @@ impl Coordinator {
 
     fn plan(&self) -> Res<Vec<Value>> {
         let (up, hold) = (self.up(), self.hold()?);
-        let plan = self.queue().into_iter().map(|job| {
+        let plan = self.in_turn()?.into_iter().map(|job| {
             let open = up.iter().map(|node| &node["id"]).filter(|node| {
                 hold.is_none_or(|(held_for, held)| *node != held || job["id"] == *held_for)
             });
@@ -345,7 +373,11 @@ impl Coordinator {
             .query_row("SELECT coalesce(max(id), 0) + 1 FROM jobs", [], |r| {
                 r.get(0)
             })?;
-        let demand = self.vector(&request["needs"]);
+        let needs = &request["needs"];
+        if needs["cores"].as_u64().unwrap_or(0) == 0 || needs["ram_mb"].as_u64().unwrap_or(0) == 0 {
+            return Err("a job needs at least 1 core and 1 MB of memory".into());
+        }
+        let demand = self.vector(needs);
         let job = json!({"id": id, "demand": demand, "each": self.vector(&json!({"local": 1}))});
         let row = NewJob {
             id,
@@ -360,15 +392,18 @@ impl Coordinator {
     fn assigned(&self, node: i64) -> Res<Value> {
         let mut jobs = Vec::new();
         for alloc in items(&self.state["alloc"]) {
-            if items(&alloc["parts"]).any(|p| p["node"] == node) {
+            if let Some(part) = items(&alloc["parts"]).find(|p| p["node"] == node) {
                 let id = alloc["spec"]["id"].as_i64();
                 let command: String =
                     self.db
                         .query_row("SELECT command FROM jobs WHERE id = ?1", [id], |r| r.get(0))?;
                 let command: Value = serde_json::from_str(&command)?;
-                jobs.push(
-                    json!({"job": id, "attempt": alloc["spec"]["attempts"], "command": command}),
-                );
+                let booked: serde_json::Map<String, Value> = items(&self.config["kinds"])
+                    .zip(items(&part["demand"]))
+                    .filter_map(|(kind, amount)| Some((kind.as_str()?.into(), amount.clone())))
+                    .collect();
+                jobs.push(json!({"job": id, "attempt": alloc["spec"]["attempts"],
+                    "command": command, "booked": booked}));
             }
         }
         Ok(json!({"jobs": jobs}))

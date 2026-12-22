@@ -29,8 +29,8 @@ impl Pool {
         let port = 20000 + (std::process::id() * 10 + number) % 10000;
         let settings = json!({"listen": format!("127.0.0.1:{port}"), "kernel": KERNEL, "data": "data",
             "keep_days": 30, "give_up_after": 3, "clock_error_seconds": 60,
-            "hold_after_minutes": 2, "disk_reserve_mb": 0, "machines": {&tag: machine},
-            "default_job": {"cores": 1, "ram_mb": 1, "vram_mb": 0, "disk_mb": 0}, "time_scale": 30});
+            "hold_after_minutes": 2, "disk_reserve_mb": 0, "ram_reserve_mb": 0, "machines": {&tag: machine},
+            "default_job": {"cores": 1, "ram_mb": 64, "vram_mb": 0, "disk_mb": 0}, "time_scale": 30});
         std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
         let mut pool = Pool {
             dir,
@@ -111,6 +111,9 @@ impl Drop for Pool {
         let pattern = format!("pool-{}-*.scope", self.tag);
         let _ = Command::new("systemctl")
             .args(["--user", "kill", "--signal=KILL", &pattern])
+            .output();
+        let _ = Command::new("systemctl")
+            .args(["--user", "reset-failed", &pattern])
             .output();
         if !std::thread::panicking() {
             let _ = std::fs::remove_dir_all(&self.dir);
@@ -269,5 +272,77 @@ fn a_job_no_machine_can_run_says_so() {
     assert!(
         pool.wait_for(&job, "too big for any machine")
             .contains("submitter: tester")
+    );
+}
+
+#[test]
+fn a_killed_job_runs_again() {
+    let pool = Pool::start();
+    let job = pool.submit(&[
+        "--cores",
+        "2",
+        "--",
+        "sh",
+        "-c",
+        "test $POOL_ATTEMPT = 1 || sleep 600",
+    ]);
+    pool.wait("start", |p| p.units().contains("running"));
+    let unit = format!("pool-{}-{job}-0.scope", pool.tag);
+    let systemctl = |args: &[&str]| {
+        let out = Command::new("systemctl")
+            .arg("--user")
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(
+        systemctl(&["show", "--property=CPUWeight", "--value", &unit]).trim(),
+        "200"
+    );
+    systemctl(&["kill", "--signal=KILL", &unit]);
+    assert!(pool.wait_for(&job, "completed").contains("fails: 1"));
+}
+
+#[test]
+fn jobs_stop_with_their_worker_and_finish_after_it_returns() {
+    let mut pool = Pool::start();
+    let script = "test $POOL_ATTEMPT = 1 && exit; trap '' TERM; setsid sleep 600 & sleep 600";
+    let job = pool.submit(&["--", "sh", "-c", script]);
+    pool.wait("start", |p| p.units().contains("running"));
+    pool.children[1].kill().unwrap();
+    pool.children[1].wait().unwrap();
+    pool.wait("stopped with the worker", |p| {
+        !p.units().contains("active running")
+    });
+    let worker = pool.tag.clone();
+    pool.spawn(&["worker", &worker]);
+    pool.wait_for(&job, "completed");
+}
+
+#[test]
+fn a_job_over_its_memory_is_stopped_without_hurting_others() {
+    let pool = Pool::with(json!({"cores": 2}));
+    let neighbour = pool.submit(&["--", "sleep", "3"]);
+    let greedy = pool.submit(&["--", "python3", "-c", "x = bytearray(300 * 1024 * 1024)"]);
+    let status = pool.wait_for(&greedy, "gave up");
+    assert!(status.contains("more memory than it booked"), "{status}");
+    assert!(pool.wait_for(&neighbour, "completed").contains("fails: 0"));
+}
+
+#[test]
+fn submitters_take_turns_when_the_machine_is_full() {
+    let pool = Pool::with(json!({"cores": 1}));
+    let order = pool.dir.join("order");
+    let submit = |who: &str| {
+        let script = format!("echo {who} >> {}; sleep 1", order.display());
+        pool.submit(&["--from", who, "--", "sh", "-c", &script])
+    };
+    let many: Vec<String> = (0..3).map(|_| submit("many")).collect();
+    submit("one");
+    pool.wait_for(&many[2], "completed");
+    assert_eq!(
+        std::fs::read_to_string(&order).unwrap(),
+        "many\none\nmany\nmany\n"
     );
 }

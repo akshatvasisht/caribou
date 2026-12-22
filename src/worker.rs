@@ -2,7 +2,7 @@ use crate::wire::{self, Res, Settings, Stamp};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -82,13 +82,19 @@ fn capacity(settings: &Settings, name: &str, dir: &std::path::Path) -> Res<Value
         .find_map(|l| l.strip_prefix("MemTotal:"))
         .and_then(|l| l.trim().trim_end_matches(" kB").parse().ok())
         .ok_or("cannot read MemTotal")?;
+    let ram = (kb / 1024).saturating_sub(settings.num("ram_reserve_mb")?);
     let disk = free_disk_mb(dir)?.saturating_sub(settings.num("disk_reserve_mb")?);
-    let mut found = json!({"cores": cores, "ram_mb": kb / 1024, "vram_mb": largest_gpu_mb()?,
+    let mut found = json!({"cores": cores, "ram_mb": ram, "vram_mb": largest_gpu_mb()?,
         "disk_mb": disk, "local": cores});
     for (kind, amount) in settings.overrides(name).into_iter().flatten() {
         found[kind] = amount.clone();
     }
     Ok(found)
+}
+
+/// Each run has its own unit, since jobs left from an earlier run keep the old name in use.
+fn worker_unit(name: &str) -> String {
+    format!("poolworker-{name}-{}.scope", std::process::id())
 }
 
 impl Worker {
@@ -100,7 +106,13 @@ impl Worker {
     }
     fn units(&self) -> Res<Vec<String>> {
         let pattern = format!("pool-{}-*.scope", self.name);
-        let list = systemctl(&["list-units", "--all", "--plain", "--no-legend", &pattern])?;
+        let list = systemctl(&[
+            "list-units",
+            "--state=active,activating,deactivating",
+            "--plain",
+            "--no-legend",
+            &pattern,
+        ])?;
         Ok(list
             .lines()
             .filter_map(|l| l.split_whitespace().next())
@@ -113,13 +125,16 @@ impl Worker {
             .ok_or(format!("coordinator sent no {key}").into())
     }
 
+    fn grace(&self) -> Duration {
+        Duration::from_millis(self.config["stopTime"].as_u64().unwrap_or(0) / self.scale / 2)
+    }
+
     fn stop_units(
         &mut self,
         stopping: &mut HashMap<Attempt, Child>,
         only: Option<&[String]>,
     ) -> Res<()> {
-        let grace =
-            Duration::from_millis(self.config["stopTime"].as_u64().unwrap_or(0) / self.scale / 2);
+        let grace = self.grace();
         let begun = Instant::now();
         loop {
             let mut left = self.units()?;
@@ -170,19 +185,36 @@ impl Worker {
         self.stop_units(&mut stopping, Some(&names))
     }
 
-    fn start(&mut self, attempt: Attempt, command: &Value) -> Res<()> {
+    fn start(&mut self, attempt: Attempt, job: &Value) -> Res<()> {
         let log = File::options()
             .create(true)
             .append(true)
             .open(self.log(attempt))?;
-        let words = command
+        let words = job["command"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str);
+        let booked = |kind: &str| {
+            job["booked"][kind]
+                .as_u64()
+                .ok_or(format!("coordinator sent no {kind}"))
+        };
+        let owner = worker_unit(&self.name);
         let child = Command::new("systemd-run")
-            .args(["--user", "--scope", "--quiet", "--collect"])
+            .args(["--user", "--scope", "--quiet", "--property=MemorySwapMax=0"])
             .arg(format!("--unit={}", self.unit(attempt)))
+            .arg(format!("--property=MemoryMax={}M", booked("ram_mb")?))
+            .arg(format!(
+                "--property=CPUWeight={}",
+                (booked("cores")? * 100).min(10000)
+            ))
+            .arg(format!("--property=BindsTo={owner}"))
+            .arg(format!("--property=After={owner}"))
+            .arg(format!(
+                "--property=TimeoutStopSec={}ms",
+                self.grace().as_millis()
+            ))
             .arg("--")
             .args(words)
             .env("POOL_JOB", attempt.0.to_string())
@@ -214,6 +246,16 @@ impl Worker {
             "attempt": attempt.1, "output": output, "exit": exit, "tail": tail}));
     }
 
+    fn note_memory_kill(&self, attempt: Attempt) -> Res<()> {
+        let unit = self.unit(attempt);
+        if systemctl(&["show", "--property=Result", "--value", &unit])?.trim() == "oom-kill" {
+            let mut log = File::options().append(true).open(self.log(attempt))?;
+            writeln!(log, "pool: stopped for using more memory than it booked")?;
+            systemctl(&["reset-failed", &unit])?;
+        }
+        Ok(())
+    }
+
     fn collect_finished(&mut self) -> Res<()> {
         let mut finished = Vec::new();
         for (attempt, child) in &mut self.running {
@@ -223,6 +265,7 @@ impl Worker {
         }
         for (attempt, status) in finished {
             self.stop(vec![attempt])?;
+            self.note_memory_kill(attempt)?;
             let kind = if status.success() { "complete" } else { "fail" };
             self.report(kind, attempt, Some(status.code().unwrap_or(-1)));
         }
@@ -232,6 +275,7 @@ impl Worker {
     fn join(&mut self) -> Res<()> {
         self.stop(self.running.keys().copied().collect())?;
         self.stop_units(&mut HashMap::new(), None)?;
+        systemctl(&["reset-failed", &format!("pool-{}-*.scope", self.name)])?;
         self.reports.clear();
         let request = json!({"do": "join", "worker": self.name, "capacity": capacity(&self.settings, &self.name, &self.dir)?,
             "output_dir": self.dir});
@@ -336,10 +380,7 @@ impl Worker {
                         .into_iter()
                         .flatten()
                         .filter_map(|j| {
-                            Some((
-                                (j["job"].as_u64()?, j["attempt"].as_u64()?),
-                                j["command"].clone(),
-                            ))
+                            Some(((j["job"].as_u64()?, j["attempt"].as_u64()?), j.clone()))
                         })
                         .collect();
                     self.stop(
@@ -350,14 +391,14 @@ impl Worker {
                             .collect(),
                     )?;
                     let listed = std::mem::take(&mut ready);
-                    for (attempt, command) in wanted {
+                    for (attempt, job) in wanted {
                         if self.running.contains_key(&attempt) || self.ended.contains(&attempt) {
                             continue;
                         }
                         if listed.contains_key(&attempt) {
-                            self.start(attempt, &command)?;
+                            self.start(attempt, &job)?;
                         } else {
-                            ready.insert(attempt, command);
+                            ready.insert(attempt, job);
                         }
                     }
                 }
@@ -378,7 +419,25 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
     {
-        return Err("an worker name may only have lowercase letters and digits".into());
+        return Err("a worker name may only have lowercase letters and digits".into());
+    }
+    let unit = worker_unit(name);
+    if !std::fs::read_to_string("/proc/self/cgroup")?
+        .trim_end()
+        .ends_with(&format!("/{unit}"))
+    {
+        let failed = Command::new("systemd-run")
+            .args([
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                &format!("--unit={unit}"),
+            ])
+            .arg(std::env::current_exe()?)
+            .args(["worker", name])
+            .exec();
+        return Err(failed.into());
     }
     let dir = settings.path("data")?.join(name);
     std::fs::create_dir_all(&dir)?;
