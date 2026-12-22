@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -98,7 +98,7 @@ pub fn read_message(stream: &TcpStream) -> Res<Value> {
     let mut line = String::new();
     BufReader::new(stream.take(MAX_MESSAGE)).read_line(&mut line)?;
     if !line.ends_with('\n') {
-        return Err("incomplete message".into());
+        return Err(std::io::Error::new(ErrorKind::UnexpectedEof, "incomplete message").into());
     }
     Ok(serde_json::from_str(&line)?)
 }

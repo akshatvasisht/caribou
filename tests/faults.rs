@@ -55,6 +55,27 @@ impl Pool {
         pool.wait("coordinator", |p| p.run(&["status"]).0);
         pool
     }
+    fn kill_coordinator(&mut self) {
+        self.children[0].kill().unwrap();
+        self.children[0].wait().unwrap();
+    }
+    fn restart_coordinator(&mut self) {
+        self.children[0] = self
+            .command(&["coordinator"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+    }
+    fn kill_kernel(&self) {
+        let parent = self.children[0].id().to_string();
+        Command::new("pkill")
+            .args(["-KILL", "-P", &parent])
+            .status()
+            .unwrap();
+    }
+    fn db(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.dir.join("data/pool.db")).unwrap()
+    }
     fn name(&self, worker: usize) -> String {
         format!("{}w{worker}", self.tag)
     }
@@ -180,6 +201,16 @@ impl Drop for Pool {
     }
 }
 
+/// Returns the moment events are saved, which is before the coordinator can answer.
+fn wait_for_saves(db: &rusqlite::Connection, saves: i64) {
+    let last = || -> i64 {
+        db.query_row("SELECT coalesce(max(id), 0) FROM events", [], |r| r.get(0))
+            .unwrap()
+    };
+    let (first, begun) = (last(), Instant::now());
+    while last() < first + saves && begun.elapsed() < Duration::from_millis(500) {}
+}
+
 fn lines(path: &Path) -> usize {
     std::fs::read_to_string(path).map_or(0, |s| s.lines().count())
 }
@@ -242,16 +273,8 @@ fn a_job_that_always_fails_is_given_up() {
     );
 }
 
-#[test]
-fn replaying_the_history_gives_the_saved_state() {
-    let pool = Pool::start();
-    let done = pool.submit(&["--", "true"]);
-    let cancelled = pool.submit(&["--", "sleep", "600"]);
-    pool.wait_for(&done, "completed");
-    pool.run(&["cancel", &cancelled]);
-    pool.wait_for(&cancelled, "cancelled");
-
-    let db = rusqlite::Connection::open(pool.dir.join("data/pool.db")).unwrap();
+fn assert_history_gives_saved_state(pool: &Pool) {
+    let db = pool.db();
     let (saved, last): (String, i64) = db
         .query_row("SELECT json, last_event FROM state", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -284,6 +307,18 @@ fn replaying_the_history_gives_the_saved_state() {
     assert_eq!(state, serde_json::from_str::<Value>(&saved).unwrap());
     drop(input);
     kernel.wait().unwrap();
+}
+
+#[test]
+fn replaying_the_history_gives_the_saved_state() {
+    let pool = Pool::start();
+    pool.kill_kernel();
+    let done = pool.submit(&["--", "true"]);
+    let cancelled = pool.submit(&["--", "sleep", "600"]);
+    pool.wait_for(&done, "completed");
+    pool.run(&["cancel", &cancelled]);
+    pool.wait_for(&cancelled, "cancelled");
+    assert_history_gives_saved_state(&pool);
 }
 
 #[test]
@@ -452,4 +487,105 @@ fn jobs_without_a_gpu_leave_the_gpu_machine_until_last() {
         let job = pool.submit(&["--", "sleep", "600"]);
         pool.wait_for(&job, &format!("placed on {}", pool.name(machine)));
     }
+}
+
+#[test]
+fn a_job_that_ends_while_the_coordinator_is_down_is_still_recorded() {
+    let mut pool = Pool::start();
+    let mark = pool.dir.join("ran");
+    let job = pool.submit(&[
+        "--",
+        "sh",
+        "-c",
+        &format!("echo >> {}; sleep 1", mark.display()),
+    ]);
+    pool.wait("start", |_| lines(&mark) == 1);
+    pool.kill_coordinator();
+    pool.wait("end", |p| p.units().is_empty());
+    pool.restart_coordinator();
+    assert!(pool.wait_for(&job, "completed").contains("fails: 0"));
+    assert_eq!(lines(&mark), 1);
+}
+
+#[test]
+fn an_unanswered_submit_can_be_repeated_safely() {
+    let mut pool = Pool::start();
+    pool.kill_coordinator();
+    let listener = TcpListener::bind(format!("127.0.0.1:{}", pool.port)).unwrap();
+    let client = pool
+        .command(&["submit", "--request", "k", "--", "true"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(listener.accept().unwrap());
+    let error = String::from_utf8(client.wait_with_output().unwrap().stderr).unwrap();
+    assert!(error.contains("--request k"), "{error}");
+}
+
+#[test]
+fn killing_the_coordinator_and_kernel_at_any_moment_loses_nothing() {
+    const JOBS: usize = 16;
+    let mut pool = Pool::coordinator(&[json!({"cores": 2}), json!({"cores": 2})], 30);
+    pool.worker(0);
+    pool.worker(1);
+    let dir = pool.dir.display().to_string();
+    let script = format!(
+        "exec 9> {dir}/lock-$POOL_JOB; flock -n 9 || echo >> {dir}/overlap
+         echo $POOL_JOB-$POOL_ATTEMPT >> {dir}/started; sleep 0.3
+         test $((POOL_JOB % 4)) != 0 || test $POOL_ATTEMPT = 1"
+    );
+    let count = |pool: &Pool, filter: &str| -> usize {
+        let sql = format!("SELECT count(*) FROM jobs WHERE {filter}");
+        pool.db()
+            .query_row(&sql, [], |r| r.get::<_, u32>(0))
+            .unwrap() as usize
+    };
+    let mut unsent: Vec<String> = (0..JOBS).map(|n| n.to_string()).collect();
+    let db = pool.db();
+    let begun = Instant::now();
+    let mut round = 0;
+    while round < 30 || count(&pool, "outcome = 'completed'") < JOBS {
+        assert!(
+            begun.elapsed() < Duration::from_secs(40),
+            "{}",
+            pool.run(&["status"]).1
+        );
+        let sending: Vec<(String, Child)> = unsent
+            .drain(..unsent.len().min(3))
+            .map(|key| {
+                let client = pool
+                    .command(&["submit", "--request", &key, "--", "sh", "-c", &script])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                (key, client)
+            })
+            .collect();
+        wait_for_saves(&db, 1 + round % 4);
+        if round % 3 == 0 {
+            pool.kill_kernel();
+        } else {
+            pool.kill_coordinator();
+            pool.restart_coordinator();
+        }
+        for (key, mut client) in sending {
+            if !client.wait().unwrap().success() {
+                unsent.push(key);
+            }
+        }
+        round += 1;
+    }
+    let started = std::fs::read_to_string(pool.dir.join("started")).unwrap();
+    let distinct: std::collections::HashSet<&str> = started.lines().collect();
+    assert_eq!(
+        started.lines().count(),
+        distinct.len(),
+        "an attempt started twice: {started}"
+    );
+    assert_eq!(distinct.len(), JOBS + JOBS / 4, "{started}");
+    assert_eq!(count(&pool, "1"), JOBS);
+    assert!(!pool.dir.join("overlap").exists());
+    pool.kill_coordinator();
+    assert_history_gives_saved_state(&pool);
 }

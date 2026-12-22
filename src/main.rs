@@ -46,7 +46,19 @@ fn submit(settings: &Settings, args: &[String]) -> Res<()> {
             _ => return Err(USAGE.into()),
         }
     }
-    println!("job {}", call(settings, &request)?["job"]);
+    let reply = call(settings, &request).map_err(|e| {
+        if e.is::<std::io::Error>() {
+            format!(
+                "no answer ({e}), so the job may or may not be queued.\n\
+                     Repeat the command with --request {} and it cannot run twice",
+                text(&request["request"])
+            )
+            .into()
+        } else {
+            e
+        }
+    })?;
+    println!("job {}", reply["job"]);
     Ok(())
 }
 
