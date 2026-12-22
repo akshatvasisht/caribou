@@ -125,6 +125,10 @@ impl Worker {
             .ok_or(format!("coordinator sent no {key}").into())
     }
 
+    fn wait_to_retry(&self) {
+        sleep(Duration::from_millis(1000 / self.scale));
+    }
+
     fn grace(&self) -> Duration {
         Duration::from_millis(self.config["stopTime"].as_u64().unwrap_or(0) / self.scale / 2)
     }
@@ -293,7 +297,7 @@ impl Worker {
                 }
                 Err(_) => {}
             }
-            sleep(Duration::from_secs(1));
+            self.wait_to_retry();
         }
     }
 
@@ -350,7 +354,7 @@ impl Worker {
                 break;
             }
             if unanswered {
-                sleep(Duration::from_secs(1));
+                self.wait_to_retry();
                 continue;
             }
             if !rejoin {
@@ -368,7 +372,7 @@ impl Worker {
                 let reply = match wire::call(&self.settings, &request) {
                     Ok(reply) => reply,
                     Err(_) => {
-                        sleep(Duration::from_secs(1));
+                        self.wait_to_retry();
                         continue;
                     }
                 };

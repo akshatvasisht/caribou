@@ -75,6 +75,7 @@ struct Coordinator {
     config: Value,
     state: Value,
     scale: u64,
+    started: Instant,
     heard: HashMap<i64, Instant>,
 }
 
@@ -119,6 +120,7 @@ impl Coordinator {
             config,
             state,
             scale,
+            started: Instant::now(),
             heard: HashMap::new(),
         };
         c.clock()?;
@@ -200,6 +202,31 @@ impl Coordinator {
         Ok(changed)
     }
 
+    fn beat(&self) -> Res<Duration> {
+        let beat = self.config["heartbeat"].as_u64().ok_or("kernel config")?;
+        Ok(Duration::from_millis(beat / self.scale))
+    }
+
+    fn tick(&mut self) -> Res<()> {
+        self.event(json!({"type": "tick"}), None)?;
+        let limit = self.beat()? * self.settings.num("suspect_after_heartbeats")? as u32;
+        let last_heard = |node: &Value| {
+            node.as_i64()
+                .and_then(|id| self.heard.get(&id))
+                .unwrap_or(&self.started)
+        };
+        let silent: Vec<Value> = self
+            .up()
+            .into_iter()
+            .map(|node| node["id"].clone())
+            .filter(|id| last_heard(id).elapsed() > limit)
+            .collect();
+        for id in silent {
+            self.event(json!({"type": "suspect", "node": id}), None)?;
+        }
+        self.settle()
+    }
+
     fn settle(&mut self) -> Res<()> {
         let limit = self.settings.num("give_up_after")? as i64;
         let hopeless: Vec<i64> = self
@@ -259,11 +286,19 @@ impl Coordinator {
         up
     }
 
+    /// Machines without a GPU come first for a job that needs none.
+    fn preferred(&self, job: &Value) -> Vec<&Value> {
+        let gpu = items(&self.config["kinds"]).position(|kind| kind == "vram_mb");
+        let has = |amounts: &Value| gpu.is_some_and(|i| amounts[i].as_u64() > Some(0));
+        let mut up = self.up();
+        up.sort_by_key(|node| !has(&job["demand"]) && has(&node["cap"]));
+        up
+    }
+
     /// The longest-waiting job that is overdue, and the machine kept clear until it can start.
     fn hold(&self) -> Res<Option<(&Value, &Value)>> {
         let patience = self.settings.num("hold_after_minutes")? * 60 * 1000;
         let cutoff = self.clock()?.saturating_sub(patience);
-        let up = self.up();
         for job in self.oldest_first() {
             let submitted: i64 = self.db.query_row(
                 "SELECT submitted FROM jobs WHERE id = ?1",
@@ -273,7 +308,11 @@ impl Coordinator {
             if submitted as u64 > cutoff {
                 break;
             }
-            if let Some(node) = up.iter().find(|node| could_run(node, job)) {
+            if let Some(node) = self
+                .preferred(job)
+                .into_iter()
+                .find(|node| could_run(node, job))
+            {
                 return Ok(Some((&job["id"], &node["id"])));
             }
         }
@@ -281,11 +320,15 @@ impl Coordinator {
     }
 
     fn plan(&self) -> Res<Vec<Value>> {
-        let (up, hold) = (self.up(), self.hold()?);
+        let hold = self.hold()?;
         let plan = self.in_turn()?.into_iter().map(|job| {
-            let open = up.iter().map(|node| &node["id"]).filter(|node| {
-                hold.is_none_or(|(held_for, held)| *node != held || job["id"] == *held_for)
-            });
+            let open = self
+                .preferred(job)
+                .into_iter()
+                .map(|node| &node["id"])
+                .filter(|node| {
+                    hold.is_none_or(|(held_for, held)| *node != held || job["id"] == *held_for)
+                });
             json!([job["id"], open.collect::<Vec<_>>()])
         });
         Ok(plan.filter(|entry| entry[1] != json!([])).collect())
@@ -513,11 +556,8 @@ pub fn run(settings: &Settings) -> Res<()> {
             });
         }
     });
-    let beat = coordinator.config["heartbeat"]
-        .as_u64()
-        .ok_or("kernel config")?
-        / coordinator.scale;
-    let beat = Duration::from_millis(beat);
+    let beat = coordinator.beat()?;
+    let mut ticked = Instant::now();
     let mut cleaned: Option<Instant> = None;
     println!("coordinator ready on {}", settings.text("listen")?);
     loop {
@@ -525,7 +565,11 @@ pub fn run(settings: &Settings) -> Res<()> {
             coordinator.forget_old_heartbeats()?;
             cleaned = Some(Instant::now());
         }
-        match requests.recv_timeout(beat) {
+        if ticked.elapsed() >= beat {
+            coordinator.tick()?;
+            ticked = Instant::now();
+        }
+        match requests.recv_timeout(beat.saturating_sub(ticked.elapsed())) {
             Ok((request, reply)) => {
                 let answer = match coordinator.handle(&request) {
                     Err(e) if e.is::<Fatal>() || e.is::<rusqlite::Error>() => return Err(e),
@@ -534,10 +578,7 @@ pub fn run(settings: &Settings) -> Res<()> {
                 };
                 let _ = reply.send(answer);
             }
-            Err(RecvTimeoutError::Timeout) => {
-                coordinator.event(json!({"type": "tick"}), None)?;
-                coordinator.settle()?;
-            }
+            Err(RecvTimeoutError::Timeout) => {}
             Err(e) => return Err(e.into()),
         }
     }
