@@ -5,11 +5,13 @@ import os, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 JAR = os.path.abspath(os.environ.get("JAR", os.path.join(HERE, "tla2tools.jar")))
 
-def tlc(module, spec, check, nodes=2, jobs=1, parts=1, tok=2, worker=1, coord=2, symm=True):
+def tlc(module, spec, check, nodes=2, jobs=1, parts=1, tok=2, worker=1, coord=2, symm=True, without=None):
     ns, js = (["%s%d" % (c, i) for i in range(1, k + 1)] for c, k in (("n", nodes), ("j", jobs)))
+    rules = ", ".join(f'"{r}"' for r in RULES if r != without)
+    wire = f"MaxJoin = 2 Rules = {{{rules}}}" if module == "Wire" else ""
     cfg = f"""CONSTANTS Nodes = {{{', '.join(ns)}}} Jobs = {{{', '.join(js)}}}
   {' '.join(f'{x} = {x}' for x in ns + js)}
-  WorkerLease = {worker} CoordLease = {coord} MaxTok = {tok} MaxParts = {parts}
+  WorkerLease = {worker} CoordLease = {coord} MaxTok = {tok} MaxParts = {parts} {wire}
 SPECIFICATION {spec}
 {check}
 CHECK_DEADLOCK FALSE
@@ -28,6 +30,7 @@ CHECK_DEADLOCK FALSE
     states = [l for l in out.splitlines() if "distinct states found" in l]
     return violated, states[-1] if states else ""
 
+RULES = ("numbered", "from send", "listed")
 SAFE, LIVE = "INVARIANT Safety", "PROPERTY NeverStranded"
 MUST_HOLD = [
     ("safety, two jobs, whole machines", dict(jobs=2)),
@@ -37,6 +40,7 @@ MUST_HOLD = [
     ("safety, two jobs, longer leases", dict(jobs=2, worker=2, coord=3)),
     ("nothing stranded, whole machines", dict(spec="Fair", check=LIVE, symm=False)),
     ("nothing stranded, split jobs", dict(spec="Fair", check=LIVE, symm=False, parts=2)),
+    ("safety, requests and replies lost, late or repeated", dict(module="Wire", spec="WSpec")),
 ]
 MUST_FAIL = [
     ("heartbeat renews what it did not list", dict(spec="FairRenewAll", check=LIVE, symm=False)),
@@ -47,6 +51,9 @@ MUST_FAIL = [
     ("worker clock stops while the machine sleeps", dict(spec="SpecWorkerAsleep", check="INVARIANT NoDoubleRun")),
     ("coordinator clock set back", dict(spec="FairClockSetBack", check=LIVE, symm=False)),
     ("coordinator does not wait longer than the worker", dict(module="Pool", check="INVARIANT NoDoubleRun", worker=2, coord=1)),
+    ("late join accepted", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="numbered")),
+    ("lease timed from the reply", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="from send")),
+    ("started before a heartbeat listed it", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="listed")),
 ]
 
 bad = 0
