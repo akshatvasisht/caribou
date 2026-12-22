@@ -19,7 +19,7 @@ Tok  == 0..MaxTok
 
 VARIABLES
   mach,    \* [Nodes -> {"up","owner","down"}]   the machine itself
-  boot,    \* [Nodes -> BOOLEAN]   agent has started but not joined yet
+  boot,    \* [Nodes -> BOOLEAN]   worker has started but not joined yet
   open,    \* [Nodes -> BOOLEAN]   coordinator believes it may place work here
   phase,   \* [Jobs -> {"queued","running","closed"}]
   loc,     \* [Jobs -> SUBSET Nodes]   machines holding a part
@@ -27,9 +27,10 @@ VARIABLES
   dl,      \* [Jobs -> [Nodes -> 0..CoordLease]]   coordinator's countdown per part
   run,     \* [Jobs -> [Nodes -> Tok \cup {None}]]   attempt really executing there
   wl,      \* [Jobs -> [Nodes -> 0..WorkerLease]]  worker's own countdown
-  reps     \* completion reports in flight: may be late or repeated
+  reps,    \* completion reports in flight: may be late or repeated
+  ended    \* [Jobs -> [Nodes -> BOOLEAN]]   the current attempt has run there and stopped
 
-vars == <<mach, boot, open, phase, loc, tok, dl, run, wl, reps>>
+vars == <<mach, boot, open, phase, loc, tok, dl, run, wl, reps, ended>>
 Symm == Permutations(Nodes) \cup Permutations(Jobs)
 
 Zero(S) == [x \in S |-> 0]
@@ -40,6 +41,7 @@ Init ==
   /\ tok = Zero(Jobs)                  /\ dl = [j \in Jobs |-> Zero(Nodes)]
   /\ run = [j \in Jobs |-> [n \in Nodes |-> None]]
   /\ wl = [j \in Jobs |-> Zero(Nodes)] /\ reps = {}
+  /\ ended = [j \in Jobs |-> [n \in Nodes |-> FALSE]]
 
 (* ---- helpers ---- *)
 StopAll(n) ==      \* everything on machine n stops
@@ -55,6 +57,11 @@ TakeBack(S) ==     \* requeue the jobs in S with a new token
 
 On(n) == {j \in Jobs : n \in loc[j]}
 Current(j, n) == phase[j] = "running" /\ n \in loc[j] /\ run[j][n] = tok[j]
+
+\* Part of every step. A new token is a new attempt, which has not ended anywhere.
+Track == ended' = [j \in Jobs |-> [n \in Nodes |->
+  /\ phase'[j] = "running" /\ tok'[j] = tok[j]
+  /\ ended[j][n] \/ (run[j][n] = tok[j] /\ run'[j][n] # tok[j])]]
 
 (* ---- coordinator ---- *)
 Place(j, S) ==
@@ -82,19 +89,21 @@ Deliver(r) ==
   /\ dl' = [dl EXCEPT ![r.j] = Zero(Nodes)]
   /\ UNCHANGED <<mach, boot, open, tok, run, wl, reps>>
 
-(* ---- agent and coordinator exchange ---- *)
-\* The reply lists what this machine should run. The agent stops everything else first,
-\* then starts what is missing. Leases restart only for what the agent actually has.
+(* ---- worker and coordinator exchange ---- *)
+\* The reply lists what this machine should run. The worker stops everything else first,
+\* then starts what is missing, except an attempt that has already ended here. Leases restart only
+\* for what the worker actually has.
 Heartbeat(n) ==
   /\ mach[n] = "up" /\ ~boot[n]
   /\ \E Crashed \in SUBSET {j \in On(n) : ~Current(j, n)} :   \* not running, and it stays that way
-       LET has == On(n) \ Crashed IN
-       /\ run' = [j \in Jobs |-> [run[j] EXCEPT ![n] = IF j \in has THEN tok[j] ELSE None]]
-       /\ wl'  = [j \in Jobs |-> [wl[j]  EXCEPT ![n] = IF j \in has THEN WorkerLease ELSE 0]]
-       /\ dl'  = [j \in Jobs |-> [dl[j]  EXCEPT ![n] = IF j \in has THEN CoordLease ELSE @]]
+       /\ {j \in On(n) : ended[j][n]} \subseteq Crashed
+       /\ LET has == On(n) \ Crashed IN
+          /\ run' = [j \in Jobs |-> [run[j] EXCEPT ![n] = IF j \in has THEN tok[j] ELSE None]]
+          /\ wl'  = [j \in Jobs |-> [wl[j]  EXCEPT ![n] = IF j \in has THEN WorkerLease ELSE 0]]
+          /\ dl'  = [j \in Jobs |-> [dl[j]  EXCEPT ![n] = IF j \in has THEN CoordLease ELSE @]]
   /\ UNCHANGED <<mach, boot, open, phase, loc, tok, reps>>
 
-Join(n) ==         \* first contact after the agent starts, with nothing running
+Join(n) ==         \* first contact after the worker starts, with nothing running
   /\ mach[n] # "down" /\ boot[n]
   /\ TakeBack(On(n))
   /\ boot' = [boot EXCEPT ![n] = FALSE] /\ open' = [open EXCEPT ![n] = (mach[n] = "up")]
@@ -139,7 +148,7 @@ Tick ==            \* time passes for everyone; a worker whose own lease runs ou
   /\ run' = [j \in Jobs |-> [n \in Nodes |-> IF wl[j][n] <= 1 THEN None ELSE run[j][n]]]
   /\ UNCHANGED <<mach, boot, open, phase, loc, tok, reps>>
 
-Next ==
+Step ==
   \/ \E j \in Jobs, S \in SUBSET Nodes : Place(j, S)
   \/ \E j \in Jobs : Expire(j) \/ Cancel(j)
   \/ \E r \in reps : Deliver(r)
@@ -147,6 +156,7 @@ Next ==
                       \/ OwnerReturns(n) \/ OwnerLeaves(n) \/ Crash(n) \/ Boot(n)
   \/ \E j \in Jobs, n \in Nodes : ProcessDies(j, n) \/ Finish(j, n)
   \/ Tick
+Next == Step /\ Track
 
 Spec == Init /\ [][Next]_vars
 
@@ -157,6 +167,7 @@ TypeOK ==
   /\ loc \in [Jobs -> SUBSET Nodes] /\ tok \in [Jobs -> Tok]
   /\ dl \in [Jobs -> [Nodes -> 0..CoordLease]] /\ wl \in [Jobs -> [Nodes -> 0..WorkerLease]]
   /\ run \in [Jobs -> [Nodes -> Tok \cup {None}]] /\ reps \subseteq [j : Jobs, t : Tok]
+  /\ ended \in [Jobs -> [Nodes -> BOOLEAN]]
 \* Nothing executes on a machine its owner is using.
 OwnerFirst == \A n \in Nodes, j \in Jobs : mach[n] # "up" => run[j][n] = None
 \* A machine never executes two jobs at once, even while the coordinator is out of date.
@@ -167,12 +178,14 @@ OnlyWherePlaced == \A j \in Jobs, n \in Nodes :
 \* A single-machine job never executes in two places at once.
 \* A split job can: its surviving parts run on until their next heartbeat. The token stops them counting.
 NoDoubleRun == MaxParts = 1 => \A j \in Jobs : Cardinality({n \in Nodes : run[j][n] # None}) <= 1
-Safety == TypeOK /\ OwnerFirst /\ NoOverload /\ OnlyWherePlaced /\ NoDoubleRun
+\* An attempt that has stopped on a machine, finished or not, never executes there again.
+StartOnce == \A j \in Jobs, n \in Nodes : ended[j][n] => run[j][n] # tok[j]
+Safety == TypeOK /\ OwnerFirst /\ NoOverload /\ OnlyWherePlaced /\ NoDoubleRun /\ StartOnce
 
 (* ------------------------------ must happen ------------------------------ *)
 \* Assumes only that time passes and that the coordinator keeps checking leases. It does not
 \* assume that anything reboots, reports or sends heartbeats.
-Fair == Spec /\ WF_vars(Tick) /\ \A j \in Jobs : WF_vars(Expire(j))
+Fair == Spec /\ WF_vars(Tick /\ Track) /\ \A j \in Jobs : WF_vars(Expire(j) /\ Track)
 \* A part that is not executing gets executed or the job is taken back. It is never stranded.
 NeverStranded == \A j \in Jobs, n \in Nodes, t \in 0..(MaxTok - 1) :
   (phase[j] = "running" /\ tok[j] = t /\ n \in loc[j] /\ run[j][n] = None)

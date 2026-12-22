@@ -40,10 +40,13 @@ MUST_HOLD = [
 ]
 MUST_FAIL = [
     ("heartbeat renews what it did not list", dict(spec="FairRenewAll", check=LIVE, symm=False)),
-    ("owner reported before jobs stop", dict(spec="SpecEarlyOwner")),
-    ("tokens lost on restart, split jobs", dict(spec="SpecLostTokens", parts=2)),
-    ("new work started before old work stops", dict(spec="SpecStartFirst", jobs=2)),
-    ("coordinator does not wait longer than the worker", dict(module="Pool", worker=2, coord=1)),
+    ("owner reported before jobs stop", dict(spec="SpecEarlyOwner", check="INVARIANT NoDoubleRun")),
+    ("tokens lost on restart, split jobs", dict(spec="SpecLostTokens", check="INVARIANT OnlyWherePlaced", parts=2)),
+    ("new work started before old work stops", dict(spec="SpecStartFirst", check="INVARIANT NoOverload", jobs=2)),
+    ("an ended attempt started again", dict(spec="SpecStartAgain", check="INVARIANT StartOnce")),
+    ("worker clock stops while the machine sleeps", dict(spec="SpecWorkerAsleep", check="INVARIANT NoDoubleRun")),
+    ("coordinator clock set back", dict(spec="FairClockSetBack", check=LIVE, symm=False)),
+    ("coordinator does not wait longer than the worker", dict(module="Pool", check="INVARIANT NoDoubleRun", worker=2, coord=1)),
 ]
 
 bad = 0
