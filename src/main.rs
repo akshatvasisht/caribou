@@ -13,7 +13,7 @@ const USAGE: &str = "usage:
   pool status [JOB]
   pool cancel JOB
   pool coordinator
-  pool worker NAME";
+  pool worker NAME          starts it in the background, and restarts it if it dies or hangs";
 
 const NEEDS: [(&str, &str); 4] = [
     ("--cores", "cores"),

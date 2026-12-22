@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -92,9 +93,48 @@ fn capacity(settings: &Settings, name: &str, dir: &std::path::Path) -> Res<Value
     Ok(found)
 }
 
-/// Each run has its own unit, since jobs left from an earlier run keep the old name in use.
 fn worker_unit(name: &str) -> String {
-    format!("poolworker-{name}-{}.scope", std::process::id())
+    format!("poolworker-{name}.service")
+}
+
+/// systemd kills and restarts a worker that stops sending these, and its jobs stop with it.
+fn tell_systemd(message: &str) -> Res<()> {
+    let socket = std::env::var("NOTIFY_SOCKET")?;
+    UnixDatagram::unbound()?.send_to(message.as_bytes(), socket)?;
+    Ok(())
+}
+
+fn start_service(settings: &Settings, name: &str, unit: &str) -> Res<()> {
+    let hang = settings.num("worker_hang_seconds")? * 1000 / settings.num("time_scale")?.max(1);
+    systemctl(&["reset-failed", &format!("pool-{name}-*.scope")])?;
+    let started = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--quiet",
+            "--collect",
+            "--same-dir",
+            "--service-type=notify",
+        ])
+        .args(["--property=Restart=always", "--property=RestartSec=1"])
+        .args([
+            "--property=StartLimitIntervalSec=0",
+            "--property=WatchdogSignal=SIGKILL",
+        ])
+        .arg(format!("--property=WatchdogSec={hang}ms"))
+        .arg(format!("--unit={unit}"))
+        .arg(format!("--setenv=PATH={}", std::env::var("PATH")?))
+        .arg(format!(
+            "--setenv=POOL_SETTINGS={}",
+            settings.file().display()
+        ))
+        .arg(std::env::current_exe()?)
+        .args(["worker", name])
+        .status()?;
+    if !started.success() {
+        return Err(format!("could not start {unit}; it may already be running").into());
+    }
+    println!("started. log: journalctl --user -u {unit}\nstop: systemctl --user stop {unit}");
+    Ok(())
 }
 
 impl Worker {
@@ -276,18 +316,34 @@ impl Worker {
         Ok(())
     }
 
+    /// A hung worker's jobs must be gone before the coordinator hands them on.
+    fn check_hang_limit(&self) -> Res<()> {
+        let spare = self.setting("coordinatorLease")? - self.setting("workerLease")?;
+        let needed = self.settings.num("worker_hang_seconds")? * 1000 + self.setting("stopTime")?;
+        if needed > spare {
+            return Err("worker_hang_seconds is too long to be safe".into());
+        }
+        Ok(())
+    }
+
     fn join(&mut self) -> Res<()> {
         self.stop(self.running.keys().copied().collect())?;
         self.stop_units(&mut HashMap::new(), None)?;
         systemctl(&["reset-failed", &format!("pool-{}-*.scope", self.name)])?;
         self.reports.clear();
-        let request = json!({"do": "join", "worker": self.name, "capacity": capacity(&self.settings, &self.name, &self.dir)?,
+        let mut request = json!({"do": "join", "joins": 0, "worker": self.name, "capacity": capacity(&self.settings, &self.name, &self.dir)?,
             "output_dir": self.dir});
         let mut told = false;
         loop {
+            tell_systemd("WATCHDOG=1")?;
             match wire::call(&self.settings, &request) {
+                Ok(reply) if reply["joins"].is_u64() => {
+                    request["joins"] = reply["joins"].clone();
+                    continue;
+                }
                 Ok(reply) => {
                     self.config = reply["config"].clone();
+                    self.check_hang_limit()?;
                     println!("worker {} joined", self.name);
                     return Ok(());
                 }
@@ -327,6 +383,7 @@ impl Worker {
         let mut cleaned: Option<Instant> = None;
         loop {
             sleep(POLL);
+            tell_systemd("WATCHDOG=1")?;
             if cleaned.is_none_or(|t| t.elapsed() > Duration::from_secs(24 * 60 * 60)) {
                 self.forget_old_output()?;
                 cleaned = Some(Instant::now());
@@ -430,24 +487,11 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
         .trim_end()
         .ends_with(&format!("/{unit}"))
     {
-        let failed = Command::new("systemd-run")
-            .args([
-                "--user",
-                "--scope",
-                "--quiet",
-                "--collect",
-                &format!("--unit={unit}"),
-            ])
-            .arg(std::env::current_exe()?)
-            .args(["worker", name])
-            .exec();
-        return Err(failed.into());
+        return start_service(settings, name, &unit);
     }
     let dir = settings.path("data")?.join(name);
     std::fs::create_dir_all(&dir)?;
-    let lock = File::create(dir.join("lock"))?;
-    lock.try_lock()
-        .map_err(|_| format!("worker {name} is already running here"))?;
+    tell_systemd("READY=1")?;
     Worker {
         name: name.into(),
         settings: settings.clone(),

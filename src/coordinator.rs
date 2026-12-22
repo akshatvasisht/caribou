@@ -12,7 +12,8 @@ const SCHEMA: &str = "
   CREATE TABLE IF NOT EXISTS state (one INTEGER PRIMARY KEY CHECK (one = 1), json TEXT NOT NULL,
     last_event INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, now INTEGER NOT NULL, event TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS nodes (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, output_dir TEXT);
+  CREATE TABLE IF NOT EXISTS nodes (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, output_dir TEXT,
+    joins INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, request TEXT UNIQUE NOT NULL,
     submitter TEXT NOT NULL, command TEXT NOT NULL, submitted INTEGER NOT NULL, fails INTEGER NOT NULL DEFAULT 0,
     outcome TEXT, closed INTEGER, output TEXT, exit INTEGER, tail TEXT);";
@@ -348,6 +349,15 @@ impl Coordinator {
         Ok(id.optional()?.unwrap_or(0))
     }
 
+    /// A join delayed by the network must not take back jobs the worker has started since.
+    fn is_next_join(&self, node: i64, joins: Option<i64>) -> Res<bool> {
+        let counted = self.db.execute(
+            "UPDATE nodes SET joins = joins + 1 WHERE id = ?1 AND joins = ?2",
+            params![node, joins],
+        )?;
+        Ok(counted == 1)
+    }
+
     fn handle(&mut self, request: &Value) -> Res<Value> {
         let kind = request["do"].as_str().unwrap_or("");
         if matches!(kind, "renew" | "complete" | "fail") {
@@ -370,6 +380,14 @@ impl Coordinator {
                     params![name, request["output_dir"].as_str()],
                 )?;
                 let id = self.node(request)?;
+                if !self.is_next_join(id, request["joins"].as_i64())? {
+                    let joins: i64 =
+                        self.db
+                            .query_row("SELECT joins FROM nodes WHERE id = ?1", [id], |r| {
+                                r.get(0)
+                            })?;
+                    return Ok(json!({"joins": joins}));
+                }
                 let node =
                     json!({"id": id, "cap": self.vector(&request["capacity"]), "mode": "up"});
                 self.event(json!({"type": "join", "node": node}), None)?;

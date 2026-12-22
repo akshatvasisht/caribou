@@ -23,21 +23,23 @@ const MAX_MESSAGE: u64 = 1 << 20;
 pub struct Settings {
     json: Value,
     dir: PathBuf,
+    file: PathBuf,
 }
 
 impl Settings {
     pub fn load() -> Res<Settings> {
         let path = std::env::var("POOL_SETTINGS").unwrap_or("settings.json".into());
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
-        let dir = Path::new(&path)
-            .canonicalize()?
-            .parent()
-            .unwrap_or(Path::new("/"))
-            .into();
+        let file = Path::new(&path).canonicalize()?;
+        let dir = file.parent().unwrap_or(Path::new("/")).into();
         Ok(Settings {
             json: serde_json::from_str(&text)?,
             dir,
+            file,
         })
+    }
+    pub fn file(&self) -> &Path {
+        &self.file
     }
     pub fn num(&self, key: &str) -> Res<u64> {
         let value = key.split('.').fold(&self.json, |v, k| &v[k]);
