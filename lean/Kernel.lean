@@ -134,7 +134,7 @@ def doLeave (s : State ι) (nid : Nat) : State ι :=
   let s₁ := evict s (onNode nid)
   { s₁ with nodes := s₁.nodes.filter (fun nd => nd.id != nid) }
 
-/-- The agent has just started and is running nothing. Anything recorded on this machine is taken
+/-- The worker has just started and is running nothing. Anything recorded on this machine is taken
 back, and its capacity is replaced. This is why a fast reboot cannot strand a job. -/
 def doJoin (s : State ι) (nd : Node ι) : State ι :=
   let s₁ := doLeave s nd.id

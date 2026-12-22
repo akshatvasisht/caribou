@@ -92,6 +92,10 @@ def split (layers : Nat) (perLayer fixed maxLayers : List Nat) (stream : Bool) :
   (Plan.pick 0 cost ok).map fun xs => (xs, cost xs)
 
 def handle (j : Json) : Except String Json := do
+  if let .ok _ := j.getObjVal? "config" then
+    return .mkObj [("kinds", toJson kinds), ("workerLease", toJson workerLease),
+      ("coordinatorLease", toJson coordinatorLease), ("stopTime", toJson stopTime),
+      ("heartbeat", toJson heartbeat)]
   if let .ok p := j.getObjVal? "pick" then
     return .mkObj [("index", toJson (pickIndex (← get p "margin") (← get p "costs")))]
   if let .ok p := j.getObjVal? "split" then

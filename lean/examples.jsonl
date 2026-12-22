@@ -13,3 +13,4 @@
 {"now":6000,"event":{"type":"tick"}}
 {"pick":{"margin":21,"costs":[600,580,400]}}
 {"split":{"layers":32,"stream":false,"machines":[{"perLayer":10,"fixed":5,"maxLayers":12},{"perLayer":12,"fixed":5,"maxLayers":32}]}}
+{"config":true}

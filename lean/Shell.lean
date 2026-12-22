@@ -1,5 +1,5 @@
 /-!
-# Machine agent: designs to lift from HTCondor
+# Worker: designs to lift from HTCondor
 
 HTCondor is mostly C++ under Apache 2.0. Copy how these four work and write fresh code. None of
 this is proved. It is mechanism that the kernel assumes works.
