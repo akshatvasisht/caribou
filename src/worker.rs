@@ -75,6 +75,7 @@ fn free_disk_mb(dir: &std::path::Path) -> Res<u64> {
         .map_err(|_| "cannot read free disk space")?)
 }
 
+/// A size given in the settings is not measured: asking a busy GPU can take seconds.
 fn capacity(settings: &Settings, name: &str, dir: &std::path::Path) -> Res<Value> {
     let cores = std::thread::available_parallelism()?.get();
     let memory = std::fs::read_to_string("/proc/meminfo")?;
@@ -85,10 +86,13 @@ fn capacity(settings: &Settings, name: &str, dir: &std::path::Path) -> Res<Value
         .ok_or("cannot read MemTotal")?;
     let ram = (kb / 1024).saturating_sub(settings.num("ram_reserve_mb")?);
     let disk = free_disk_mb(dir)?.saturating_sub(settings.num("disk_reserve_mb")?);
-    let mut found = json!({"cores": cores, "ram_mb": ram, "vram_mb": largest_gpu_mb()?,
+    let mut found = json!({"cores": cores, "ram_mb": ram,
         "disk_mb": disk, "local": cores});
     for (kind, amount) in settings.overrides(name).into_iter().flatten() {
         found[kind] = amount.clone();
+    }
+    if found["vram_mb"].is_null() {
+        found["vram_mb"] = largest_gpu_mb()?.into();
     }
     Ok(found)
 }
@@ -326,11 +330,15 @@ impl Worker {
         Ok(())
     }
 
+    /// Forgets every earlier attempt: they are taken back, and a new database reuses their numbers.
     fn join(&mut self) -> Res<()> {
         self.stop(self.running.keys().copied().collect())?;
         self.stop_units(&mut HashMap::new(), None)?;
         systemctl(&["reset-failed", &format!("pool-{}-*.scope", self.name)])?;
         self.reports.clear();
+        self.ended.clear();
+        std::fs::remove_dir_all(&self.dir)?;
+        std::fs::create_dir(&self.dir)?;
         let mut request = json!({"do": "join", "joins": 0, "worker": self.name, "capacity": capacity(&self.settings, &self.name, &self.dir)?,
             "output_dir": self.dir});
         let mut told = false;

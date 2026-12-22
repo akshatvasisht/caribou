@@ -83,7 +83,13 @@ impl Pool {
         let machines: serde_json::Map<String, Value> = machines
             .iter()
             .enumerate()
-            .map(|(i, machine)| (format!("{tag}w{i}"), machine.clone()))
+            .map(|(i, machine)| {
+                let mut machine = machine.clone();
+                if machine["vram_mb"].is_null() {
+                    machine["vram_mb"] = 0.into();
+                }
+                (format!("{tag}w{i}"), machine)
+            })
             .collect();
         let settings = json!({"listen": format!("127.0.0.1:{port}"), "kernel": KERNEL, "data": "data",
             "keep_days": 30, "give_up_after": 3, "clock_error_seconds": 60,
@@ -187,6 +193,13 @@ impl Pool {
     fn run(&self, args: &[&str]) -> (bool, String) {
         let out = self.command(args).output().unwrap();
         (out.status.success(), String::from_utf8(out.stdout).unwrap())
+    }
+    fn lose_database(&mut self) {
+        self.kill_coordinator();
+        for file in ["pool.db", "pool.db-wal", "pool.db-shm"] {
+            let _ = std::fs::remove_file(self.dir.join("data").join(file));
+        }
+        self.restart_coordinator();
     }
     fn submit(&self, args: &[&str]) -> String {
         let (ok, out) = self.run(&[&["submit"], args].concat());
@@ -665,6 +678,45 @@ fn a_late_join_does_not_take_back_running_jobs() {
     BufReader::new(stream).read_line(&mut answer).unwrap();
     pool.wait_for(&job, "completed");
     assert_eq!(lines(&mark), 1, "the running job was started again");
+}
+
+#[test]
+fn jobs_run_after_the_database_is_lost() {
+    let mut pool = Pool::start();
+    let first = pool.submit(&["--", "echo", "from the lost database"]);
+    pool.wait_for(&first, "completed");
+    pool.lose_database();
+    pool.wait("worker back", |p| p.is_up(0));
+    let again = pool.submit(&["--", "echo", "new"]);
+    assert_eq!(first, again);
+    let status = pool.wait_for(&again, "completed");
+    assert!(status.ends_with("tail: new\n"), "{status}");
+}
+
+#[test]
+fn finished_jobs_do_not_slow_requests() {
+    let pool = Pool::coordinator(&[], 30);
+    let quickest = || {
+        let time = |_| {
+            let begun = Instant::now();
+            pool.submit(&["--", "true"]);
+            begun.elapsed()
+        };
+        (0..5).map(time).min().unwrap()
+    };
+    let before = quickest();
+    pool.db()
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1000 UNION ALL SELECT i + 1 FROM n WHERE i < 300000)
+             INSERT INTO jobs (id, request, submitter, command, submitted, outcome, closed)
+             SELECT i, 'old' || i, 'thread' || i % 500, '[\"true\"]', i, 'completed', i FROM n",
+        )
+        .unwrap();
+    let after = quickest();
+    assert!(
+        after < before * 3 + Duration::from_millis(20),
+        "{before:?} then {after:?}"
+    );
 }
 
 #[test]

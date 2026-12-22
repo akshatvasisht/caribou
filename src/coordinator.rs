@@ -16,7 +16,9 @@ const SCHEMA: &str = "
     joins INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, request TEXT UNIQUE NOT NULL,
     submitter TEXT NOT NULL, command TEXT NOT NULL, submitted INTEGER NOT NULL, fails INTEGER NOT NULL DEFAULT 0,
-    outcome TEXT, closed INTEGER, output TEXT, exit INTEGER, tail TEXT);";
+    outcome TEXT, closed INTEGER, output TEXT, exit INTEGER, tail TEXT);
+  CREATE INDEX IF NOT EXISTS jobs_closed ON jobs (closed);
+  CREATE INDEX IF NOT EXISTS jobs_turns ON jobs (submitter, closed);";
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -261,7 +263,10 @@ impl Coordinator {
             .collect::<Result<_, _>>()?;
         let last_closed: HashMap<String, Option<i64>> = self
             .db
-            .prepare("SELECT submitter, max(closed) FROM jobs GROUP BY submitter")?
+            .prepare(
+                "SELECT submitter, max(closed) FROM jobs WHERE submitter IN
+                   (SELECT submitter FROM jobs WHERE closed IS NULL) GROUP BY submitter",
+            )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         let mut turns: HashMap<Option<&String>, usize> = HashMap::new();
