@@ -26,7 +26,8 @@ structure Ask where
   lastFailed : Nat
   /-- Where the same code and command exited with an error and never finished well. -/
   erred : List Nat
-  /-- How long the last completed runs of the same command took, for each machine, sorted. -/
+  /-- How long the last completed runs of the same command took, sorted, for each machine it was tried
+  on. -/
   runs : List (Nat × List Nat)
 
 /-- What a machine last reported: how busy it is, and the most a new job may ask of it. -/
@@ -231,42 +232,17 @@ theorem ranked_sorted (f : Facts ι) (s : State ι) (q : Spec ι) (nodes : List 
 /-- Times are sorted, so this is the median. -/
 def median (times : List Nat) : Nat := times.getD (times.length / 2) 0
 
-/-- The percentage by which `p` over `q` can mislead a choice, as `Plan.pick_never_worse` needs. -/
-def cover (p q : Nat) : Nat := (100 * p * p + q * q - 1) / (q * q)
-
-/-- How far runs strayed from their median, and never less than the margin set. -/
-def marginFor (m : Nat) (times : List Nat) : Nat :=
-  let mid := Nat.max 1 (median times)
-  let least := Nat.max 1 (times.headD 0)
-  Nat.max m (Nat.max (cover (times.getLastD 0) mid) (cover mid least) - 100)
-
-/-- **The margin is enough** for the choice to be no slower than the least busy machine, when runs
-stray no further than they did. -/
-theorem cover_enough {p q : Nat} (hq : 0 < q) : p * p * 100 ≤ q * q * (100 + (cover p q - 100)) := by
-  have hqq : 0 < q * q := Nat.mul_pos hq hq
-  have h1 : 100 * p * p ≤ q * q * cover p q := by
-    unfold cover
-    have hd := Nat.div_add_mod (100 * p * p + q * q - 1) (q * q)
-    have hm := Nat.mod_lt (100 * p * p + q * q - 1) hqq
-    omega
-  have h2 : cover p q ≤ 100 + (cover p q - 100) := by omega
-  have h3 := Nat.mul_le_mul_left (q * q) h2
-  have h4 : p * p * 100 = 100 * p * p := by grind
-  omega
-
 /-- The machine to try first: the least busy one with room, unless past runs say another finishes
-sooner by more than the margin. One never tried is only tried when it is the least busy. -/
+sooner by more than the margin. Of machines as busy as that one, one never tried comes first, or a
+command that ran on one idle machine would never learn that another is faster. -/
 def favourite (f : Facts ι) (s : State ι) (a : Ask) (q : Spec ι)
     (nodes : List (Node ι)) : Option (Node ι) :=
   let free := nodes.filter fun nd => decide (Res.le (Res.add (need q) (load s.alloc nd.id)) nd.cap)
   let past (nd : Node ι) := ((a.runs.find? (·.1 == nd.id)).elim [] (·.2))
-  match free with
-  | [] => none
-  | nd :: _ =>
-    if past nd = [] then some nd else
-    let timed := free.filter fun nd => !(past nd).isEmpty
-    let margin := timed.foldl (fun m nd => marginFor m (past nd)) f.margin
-    Plan.pick margin (fun nd => median (past nd)) timed
+  let untried (nd : Node ι) := a.runs.all (·.1 != nd.id)
+  let timed := free.filter fun nd => !(past nd).isEmpty
+  (free.find? fun nd => untried nd && free.head?.any (nicer f s q nd ·)).or
+    ((Plan.pick f.margin (fun nd => median (past nd)) timed).or free.head?)
 
 def arrange (f : Facts ι) (kept : Option (Nat × Nat)) (s : State ι) (a : Ask) (q : Spec ι) :
     List Nat :=
@@ -275,18 +251,11 @@ def arrange (f : Facts ι) (kept : Option (Nat × Nat)) (s : State ι) (a : Ask)
 
 theorem favourite_mem {f : Facts ι} {s : State ι} {a : Ask} {q : Spec ι} {nodes : List (Node ι)}
     {nd : Node ι} (h : favourite f s a q nodes = some nd) : nd ∈ nodes := by
-  unfold favourite at h
-  dsimp only at h
-  split at h
-  · simp at h
-  · rename_i x xs hfree
-    split at h
-    · have hx : x ∈ x :: xs := List.mem_cons_self
-      rw [← hfree] at hx
-      simp only [Option.some.injEq] at h
-      exact h ▸ (List.mem_filter.mp hx).1
-    · have := (List.mem_filter.mp (Plan.pick_mem h)).1
-      exact (List.mem_filter.mp this).1
+  simp only [favourite, Option.or_eq_some_iff] at h
+  rcases h with h | ⟨_, h | ⟨_, h⟩⟩
+  · exact (List.mem_filter.mp (List.mem_of_find?_eq_some h)).1
+  · exact (List.mem_filter.mp (List.mem_filter.mp (Plan.pick_mem h)).1).1
+  · exact (List.mem_filter.mp (List.mem_of_head? h)).1
 
 /-- **Ranking changes the order and nothing else.** -/
 theorem mem_arrange {f : Facts ι} {k : Option (Nat × Nat)} {s : State ι} {a : Ask} {q : Spec ι}

@@ -571,21 +571,23 @@ impl Coordinator {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// How long the last runs of the same command in the same project took, sorted.
+    /// How long the last completed runs of the same command in the same project took, sorted, for
+    /// each machine where the command itself ended.
     fn runs_like(&self, job: i64) -> Res<HashMap<String, Vec<u64>>> {
         let most = self.settings.num("recent_runs")?;
         let mut query = self.db.prepare(
-            "SELECT machine, run_ms FROM (SELECT id FROM jobs WHERE (project, command) =
+            "SELECT machine, how = 'completed', run_ms FROM (SELECT id FROM jobs WHERE (project, command) =
                (SELECT project, command FROM jobs WHERE id = ?1) ORDER BY id DESC LIMIT ?2)
-             JOIN attempts ON job = id WHERE how = 'completed' AND run_ms IS NOT NULL ORDER BY job DESC",
+             JOIN attempts ON job = id WHERE fault = 'job' ORDER BY job DESC",
         )?;
         let limit = most * 2 * items(&self.state["nodes"]).count() as u64;
         let mut runs: HashMap<String, Vec<u64>> = HashMap::new();
         let mut rows = query.query([job, limit as i64])?;
         while let Some(row) = rows.next()? {
             let times = runs.entry(row.get(0)?).or_default();
-            if times.len() < most as usize {
-                times.push(row.get::<_, i64>(1)? as u64);
+            let took: Option<i64> = row.get(2)?;
+            if row.get(1)? && times.len() < most as usize {
+                times.extend(took.map(|ms| ms as u64));
             }
         }
         runs.values_mut().for_each(|times| times.sort());

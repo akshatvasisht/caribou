@@ -105,12 +105,18 @@ def two := [machine 1 4 0, machine 2 4 0]
     = [(1, [1])]
 #guard tooBig (facts [ask 1 (only := some 1), ask 2]) (after [machine 1 1 0, machine 2 4 0, work 1 2, work 2 2])
     = [1]
--- Past runs decide when they differ enough. The least busy machine is tried when it has no history.
+-- Past runs decide when they differ enough.
 def past (a b : List Nat) := facts [ask 1 (runs := [(2, a), (1, b)])]
 #guard placed (past [10] [4]) (two ++ [work 1 1]) = [(1, [1])]
 #guard placed (past [10] [9]) (two ++ [work 1 1]) = [(1, [2])]
-#guard placed (past [] [4]) (two ++ [work 1 1]) = [(1, [2])]
-#guard placed (past [5, 10, 30] [7, 7, 7]) (two ++ [work 1 1]) = [(1, [2])]
+#guard placed (past [5, 10, 30] [4, 7, 90]) (two ++ [work 1 1]) = [(1, [1])]
+-- A machine never tried comes first among the least busy, but not ahead of them. One where the
+-- command was tried and never finished comes after one where it did.
+def only2 := [(2, [10])]
+#guard placed (facts [ask 1 (runs := only2)]) (two ++ [work 1 1]) = [(1, [1])]
+#guard placed (facts [ask 1 (runs := only2)] [] [⟨1, 50, c 9 9⟩]) (two ++ [work 1 1]) = [(1, [2])]
+#guard placed (past [] [4]) (two ++ [work 1 1]) = [(1, [1])]
+#guard placed (past [] []) (two ++ [work 1 1]) = [(1, [2])]
 
 -- A job goes elsewhere after a failure, waiting for room there, but not for a machine that has none
 -- to give. With nowhere else to go it runs where it failed.
