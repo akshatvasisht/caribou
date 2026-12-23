@@ -244,6 +244,7 @@ impl Coordinator {
             Some("complete") => "failed",
             Some("cancel") => "cancelled",
             Some("fail") => event["why"].as_str().unwrap_or("killed"),
+            Some("join") if event["node"]["mode"] == "ownerBusy" => "its machine's owner came back",
             _ => "its machine was lost",
         };
         for id in items(&next["done"]).take(newly_closed) {
@@ -557,8 +558,9 @@ impl Coordinator {
                             })?;
                     return Ok(json!({"joins": joins}));
                 }
-                let node =
-                    json!({"id": id, "cap": self.vector(&request["capacity"]), "mode": "up"});
+                let owner = request["mode"] == "ownerBusy";
+                let node = json!({"id": id, "cap": self.vector(&request["capacity"]),
+                    "mode": if owner { "ownerBusy" } else { "up" }});
                 self.event(json!({"type": "join", "node": node}), None)?;
                 self.heard.insert(id, Instant::now());
                 json!({"config": self.config})

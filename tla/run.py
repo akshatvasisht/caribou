@@ -1,14 +1,16 @@
 """Model-checks the protocol, then checks that breaking each rule is detected.
 Needs Java. Usage: JAR=path/to/tla2tools.jar python3 run.py"""
 import os, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 JAR = os.path.abspath(os.environ.get("JAR", os.path.join(HERE, "tla2tools.jar")))
 
-def tlc(module, spec, check, nodes=2, jobs=1, parts=1, tok=2, worker=1, coord=2, symm=True, without=None):
+def tlc(module, spec, check, nodes=2, jobs=1, parts=1, tok=2, worker=1, coord=2, symm=True, without=None, joins=2, faults=("crash",), busy=None):
     ns, js = (["%s%d" % (c, i) for i in range(1, k + 1)] for c, k in (("n", nodes), ("j", jobs)))
     rules = ", ".join(f'"{r}"' for r in RULES if r != without)
-    wire = f"MaxJoin = 2 Rules = {{{rules}}}" if module == "Wire" else ""
+    happen = ", ".join(f'"{f}"' for f in faults)
+    wire = f"MaxJoin = {joins} Rules = {{{rules}}} Faults = {{{happen}}} Busy = {{{', '.join(ns[:busy])}}}" if module == "Wire" else ""
     cfg = f"""CONSTANTS Nodes = {{{', '.join(ns)}}} Jobs = {{{', '.join(js)}}}
   {' '.join(f'{x} = {x}' for x in ns + js)}
   WorkerLease = {worker} CoordLease = {coord} MaxTok = {tok} MaxParts = {parts} {wire}
@@ -20,7 +22,7 @@ CHECK_DEADLOCK FALSE
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "m.cfg")
         open(path, "w").write(cfg)
-        r = subprocess.run(["java", "-XX:+UseParallelGC", "-cp", JAR, "tlc2.TLC", "-workers", "auto",
+        r = subprocess.run(["java", "-XX:+UseParallelGC", "-Xmx2g", "-cp", JAR, "tlc2.TLC", "-workers", "2",
             "-metadir", os.path.join(d, "s"), "-noGenerateSpecTE", "-config", path, module + ".tla"],
             cwd=HERE, capture_output=True, text=True)
     out = r.stdout + r.stderr
@@ -30,7 +32,7 @@ CHECK_DEADLOCK FALSE
     states = [l for l in out.splitlines() if "distinct states found" in l]
     return violated, states[-1] if states else ""
 
-RULES = ("numbered", "from send", "listed")
+RULES = ("numbered", "from send", "listed", "stopped first")
 SAFE, LIVE = "INVARIANT Safety", "PROPERTY NeverStranded"
 MUST_HOLD = [
     ("safety, two jobs, whole machines", dict(jobs=2)),
@@ -41,6 +43,9 @@ MUST_HOLD = [
     ("nothing stranded, whole machines", dict(spec="Fair", check=LIVE, symm=False)),
     ("nothing stranded, split jobs", dict(spec="Fair", check=LIVE, symm=False, parts=2)),
     ("safety, requests and replies lost, late or repeated", dict(module="Wire", spec="WSpec")),
+    ("the same, with owners who return and leave", dict(module="Wire", spec="WSpec", tok=1, busy=1, joins=3, symm=False, faults=("owner",))),
+    ("the same, with owners and crashes", dict(module="Wire", spec="WSpec", tok=1, joins=1, busy=1, symm=False, faults=("crash", "owner"))),
+    ("the same, for a job in several parts", dict(module="Wire", spec="WSpec", tok=1, joins=1, parts=2)),
 ]
 MUST_FAIL = [
     ("heartbeat renews what it did not list", dict(spec="FairRenewAll", check=LIVE, symm=False)),
@@ -54,14 +59,16 @@ MUST_FAIL = [
     ("late join accepted", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="numbered")),
     ("lease timed from the reply", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="from send")),
     ("started before a heartbeat listed it", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="listed")),
+    ("late 'owner has left' accepted", dict(module="Wire", spec="WSpec", check="INVARIANT OwnerFirst", without="numbered", faults=("owner",))),
+    ("owner's join sent before jobs stop", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="stopped first", faults=("owner",))),
 ]
 
-bad = 0
-for expected, module, cases in ((False, "Pool", MUST_HOLD), (True, "Broken", MUST_FAIL)):
-    for name, kw in cases:
-        a = dict(module=module, spec="Spec", check=SAFE) | kw
-        violated, info = tlc(**a)
-        ok = violated == expected
-        bad += not ok
-        print("ok   " if ok else "WRONG", "fails as it should:" if expected else "holds:", name, "|", info, flush=True)
-sys.exit(1 if bad else 0)
+def right(case):
+    expected, module, name, kw = case
+    violated, info = tlc(**(dict(module=module, spec="Spec", check=SAFE) | kw))
+    print("ok   " if violated == expected else "WRONG", "fails as it should:" if expected else "holds:", name, "|", info, flush=True)
+    return violated == expected
+
+cases = [(False, "Pool", *c) for c in MUST_HOLD] + [(True, "Broken", *c) for c in MUST_FAIL]
+with ThreadPoolExecutor(max(1, os.cpu_count() // 2)) as pool:
+    sys.exit(0 if all(list(pool.map(right, cases))) else 1)

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 type Attempt = (u64, u64);
 
 const POLL: Duration = Duration::from_millis(100);
+const OWNER_POLL: Duration = Duration::from_secs(1);
 const OUTPUT_BYTES: u64 = 128 * 1024;
 
 struct Worker {
@@ -31,6 +32,8 @@ struct Worker {
     news: Arc<AtomicBool>,
     load: Value,
     measured: Option<(Stamp, (u64, u64))>,
+    owner: Arc<AtomicBool>,
+    joined_with_owner: bool,
     ended: HashSet<Attempt>,
     sent: HashMap<Attempt, u64>,
     reports: VecDeque<(Attempt, Value)>,
@@ -117,6 +120,46 @@ fn older_than(path: &Path, days: u64, scale: u64) -> bool {
 fn entries(folder: &Path) -> Res<Vec<PathBuf>> {
     let list = std::fs::read_dir(folder)?;
     list.map(|e| Ok(e?.path())).collect()
+}
+
+/// Whether someone is at this machine's own keyboard and screen, or left only a short time ago.
+/// Remote logins do not count: the coding agents use those.
+fn owner_is_here(settings: &Settings) -> Res<bool> {
+    let seen = Command::new("loginctl")
+        .args(["show-seat", "seat0"])
+        .args(["--property=IdleHint", "--property=IdleSinceHint"])
+        .output()?;
+    let text = String::from_utf8(seen.stdout)?;
+    if !seen.status.success() {
+        return Ok(false);
+    }
+    if text.contains("IdleHint=no") {
+        return Ok(true);
+    }
+    let left = text.lines().find_map(|l| l.strip_prefix("IdleSinceHint="));
+    let left_ms = left.and_then(|t| t.parse::<u64>().ok()).unwrap_or(0) / 1000;
+    let away = wire::now_ms(1).saturating_sub(left_ms) * settings.num("time_scale")?.max(1);
+    Ok(away < settings.num("owner_gone_after_minutes")? * 60 * 1000)
+}
+
+/// Watches only on machines whose settings say `"yields_to_owner": true`.
+fn watch_for_owner(settings: &Settings, name: &str) -> Res<Arc<AtomicBool>> {
+    let yields = settings
+        .overrides(name)
+        .is_some_and(|m| m.get("yields_to_owner") == Some(&true.into()));
+    let owner = Arc::new(AtomicBool::new(yields && owner_is_here(settings)?));
+    if yields {
+        let (settings, owner) = (settings.clone(), owner.clone());
+        std::thread::spawn(move || {
+            loop {
+                sleep(OWNER_POLL);
+                if let Ok(here) = owner_is_here(&settings) {
+                    owner.store(here, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+    Ok(owner)
 }
 
 /// Tells the main loop to send a heartbeat as soon as the coordinator has something new for it.
@@ -507,6 +550,8 @@ impl Worker {
         let mut told = false;
         loop {
             tell_systemd("WATCHDOG=1")?;
+            let owner = self.owner.load(Ordering::Relaxed);
+            request["mode"] = if owner { "ownerBusy" } else { "up" }.into();
             match wire::call(&self.settings, &request) {
                 Ok(reply) if reply["joins"].is_u64() => {
                     request["joins"] = reply["joins"].clone();
@@ -517,7 +562,9 @@ impl Worker {
                     self.check_hang_limit()?;
                     self.lease = Stamp::now()?;
                     self.last_beat = None;
-                    println!("worker {} joined", self.name);
+                    self.joined_with_owner = owner;
+                    let note = if owner { ", its owner is here" } else { "" };
+                    println!("worker {} joined{note}", self.name);
                     return Ok(());
                 }
                 Err(e) if !told => {
@@ -654,8 +701,13 @@ impl Worker {
             tell_systemd("WATCHDOG=1")?;
             self.stop_if_lease_ran_out()?;
             self.collect_finished()?;
+            if self.owner.load(Ordering::Relaxed) != self.joined_with_owner {
+                self.join()?;
+            }
             for attempt in self.running.keys().copied().collect::<Vec<_>>() {
-                let _ = self.send_output(attempt);
+                if self.send_output(attempt).is_err() {
+                    break;
+                }
             }
             let contact = match self.send_reports() {
                 Contact::Fine => self.heartbeat()?,
@@ -688,6 +740,7 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
     let dir = settings.path("data")?.join(name);
     std::fs::create_dir_all(&dir)?;
     tell_systemd("READY=1")?;
+    let owner = watch_for_owner(settings, name)?;
     Worker {
         name: name.into(),
         settings: settings.clone(),
@@ -700,6 +753,8 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
         running: HashMap::new(),
         copies: HashMap::new(),
         news: Arc::new(AtomicBool::new(false)),
+        owner,
+        joined_with_owner: false,
         load: Value::Null,
         measured: None,
         ended: HashSet::new(),

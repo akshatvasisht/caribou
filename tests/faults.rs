@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -113,7 +114,7 @@ impl Pool {
             .collect();
         let settings = json!({"listen": format!("127.0.0.1:{port}"), "kernel": KERNEL, "data": "data",
             "keep_days": 30, "give_up_after": 3, "clock_error_seconds": 60,
-            "hold_after_minutes": 2, "ram_reserve_mb": 0, "disk_reserve_mb": 0, "load_step_percent": 10, "machines": machines, "suspect_after_heartbeats": 4, "worker_hang_seconds": 80,
+            "hold_after_minutes": 2, "ram_reserve_mb": 0, "disk_reserve_mb": 0, "load_step_percent": 10, "owner_gone_after_minutes": 1, "machines": machines, "suspect_after_heartbeats": 4, "worker_hang_seconds": 80,
             "forget_copy_after_days": 30, "largest_result_mb": 1,
             "default_job": {"cores": 1, "ram_mb": 64, "vram_mb": 0}, "time_scale": scale});
         std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
@@ -1262,4 +1263,77 @@ fn a_job_can_name_its_machine() {
     let third = pool.submit(&["--on", &name, "--cores", "2", "--", "true"]);
     assert!(state(&third).contains(&format!("too big for {name}")));
     assert!(!pool.run(&["submit", "--on", "nowhere", "--", "true"]).0);
+}
+
+/// Stands in for the system's record of who is at the keyboard.
+fn seat(pool: &Pool, idle: &str) {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let text = format!("IdleHint={idle}\nIdleSinceHint={}\n", since.as_micros());
+    std::fs::write(pool.dir.join("seat.new"), text).unwrap();
+    std::fs::rename(pool.dir.join("seat.new"), pool.dir.join("seat")).unwrap();
+}
+
+#[test]
+fn a_machine_drops_its_jobs_when_its_owner_returns() {
+    let yields = json!({"yields_to_owner": true});
+    let mut pool = Pool::coordinator(&[yields, json!({})], 30);
+    let script = format!("#!/bin/sh\ncat {}/seat\n", pool.dir.display());
+    let fake = pool.dir.join("bin/loginctl");
+    std::fs::create_dir(pool.dir.join("bin")).unwrap();
+    std::fs::write(&fake, script).unwrap();
+    std::fs::set_permissions(&fake, PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}/bin:{}",
+        pool.dir.display(),
+        std::env::var("PATH").unwrap()
+    );
+    let start = |p: &Pool| {
+        let name = p.name(0);
+        let done = p.command(&["worker", &name]).env("PATH", &path).output();
+        assert!(done.unwrap().status.success());
+    };
+    let state = |p: &Pool, state: &str| {
+        let shown = p.run(&["status"]).1;
+        shown
+            .lines()
+            .any(|l| l.contains(&p.name(0)) && l.contains(state))
+    };
+    seat(&pool, "yes");
+    start(&pool);
+    pool.wait("up", |p| state(p, " up "));
+    let script = "trap '' TERM; test $POOL_ATTEMPT != 0 || sleep 600";
+    let job = pool.submit(&["--", "sh", "-c", script]);
+    pool.wait("start", |p| p.units().contains("running"));
+
+    seat(&pool, "no");
+    pool.wait("owner", |p| state(p, " ownerBusy "));
+    assert_eq!(
+        pool.units().matches(".scope").count(),
+        0,
+        "reported before it stopped"
+    );
+    assert!(pool.run(&["status", &job]).1.contains("waiting"));
+    pool.signal_worker(0, "KILL");
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(state(&pool, " ownerBusy "), "a restart forgot the owner");
+
+    pool.worker(1);
+    let status = pool.wait_for(&job, "completed");
+    assert!(
+        status.contains(&pool.name(1)) && status.contains("fails: 0"),
+        "{status}"
+    );
+    let how = "SELECT how FROM attempts WHERE attempt = 0";
+    let how: String = pool.db().query_row(how, [], |r| r.get(0)).unwrap();
+    assert_eq!(how, "its machine's owner came back");
+
+    seat(&pool, "yes");
+    let left = Instant::now();
+    pool.wait("up", |p| state(p, " up "));
+    assert!(
+        left.elapsed() > Duration::from_millis(1500),
+        "it did not wait"
+    );
 }

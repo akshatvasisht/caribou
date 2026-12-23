@@ -4,11 +4,13 @@
 (* request may be lost, handled late, or handled again long after the      *)
 (* worker gave up on it. Any reply may be lost. A reply only ever answers  *)
 (* the request the worker is waiting on, since each has its own connection.*)
-(* Owner messages are left out: they are not built yet.                    *)
+(* There is no separate owner message. When the owner returns or leaves,   *)
+(* the worker drops what it was waiting for and joins again, saying which. *)
 (* Rules holds the design rules in force. Removing one must break safety.  *)
 (***************************************************************************)
 EXTENDS Pool
-CONSTANTS MaxJoin, Rules
+CONSTANTS MaxJoin, Rules, Faults,   \* Faults: which of "crash" and "owner" can happen
+          Busy                      \* the machines these happen to; the others join once
 
 VARIABLES
   net,     \* every request ever sent: it can be handled at any later time, any number of times
@@ -18,7 +20,7 @@ VARIABLES
   joins    \* [Nodes -> joins accepted so far]   saved by the coordinator
 
 wire == <<net, ask, ans, ready, joins>>
-NoAsk == [kind |-> "none", list |-> {}, num |-> 0, left |-> 0]
+NoAsk == [kind |-> "none", list |-> {}, num |-> 0, mode |-> "up", left |-> 0]
 NoAns == [kind |-> "none", jobs |-> {}]
 WInit == /\ Init /\ net = {} /\ joins = Zero(Nodes) /\ ready = [n \in Nodes |-> {}]
          /\ ask = [n \in Nodes |-> NoAsk] /\ ans = [n \in Nodes |-> NoAns]
@@ -27,14 +29,15 @@ Running(n) == {<<j, run[j][n]>> : j \in {k \in Jobs : run[k][n] # None}}
 HasEnded(a, n) == a[2] = tok[a[1]] /\ ended[a[1]][n]
 
 (* ---- worker sends ---- *)
-Send(n, kind, list, num) ==
-  /\ mach[n] = "up" /\ ask[n] = NoAsk
-  /\ net' = net \cup {[n |-> n, kind |-> kind, list |-> list, num |-> num]}
-  /\ ask' = [ask EXCEPT ![n] = [kind |-> kind, list |-> list, num |-> num, left |-> WorkerLease]]
+Send(n, kind, list, num, mode) ==
+  /\ mach[n] # "down" /\ ask[n] = NoAsk
+  /\ net' = net \cup {[n |-> n, kind |-> kind, list |-> list, num |-> num, mode |-> mode]}
+  /\ ask' = [ask EXCEPT ![n] =
+       [kind |-> kind, list |-> list, num |-> num, mode |-> mode, left |-> WorkerLease]]
   /\ UNCHANGED <<mach, boot, open, phase, loc, tok, dl, run, wl, reps, ans, ready, joins>>
-SendRenew(n) == ~boot[n] /\ Send(n, "renew", Running(n) \cup ready[n], 0)
+SendRenew(n) == ~boot[n] /\ Send(n, "renew", Running(n) \cup ready[n], 0, "up")
 \* A refused join tells the worker the current number, so it can send this at any time.
-SendJoin(n) == boot[n] /\ Send(n, "join", {}, joins[n])
+SendJoin(n) == boot[n] /\ Send(n, "join", {}, joins[n], mach[n])
 GiveUp(n) ==
   /\ ask[n] # NoAsk /\ ask' = [ask EXCEPT ![n] = NoAsk] /\ ans' = [ans EXCEPT ![n] = NoAns]
   /\ UNCHANGED <<mach, boot, open, phase, loc, tok, dl, run, wl, reps, net, ready, joins>>
@@ -42,6 +45,7 @@ GiveUp(n) ==
 (* ---- coordinator handles ---- *)
 Reply(m, r) ==     \* reaches the worker only if it is still waiting on this request
   LET waiting == /\ ask[m.n].kind = m.kind /\ ask[m.n].list = m.list /\ ask[m.n].num = m.num
+                 /\ ask[m.n].mode = m.mode
                  /\ ans[m.n] = NoAns
   IN ans' = ans \/ (waiting /\ ans' = [ans EXCEPT ![m.n] = r])
 HandleRenew(m) ==
@@ -51,11 +55,12 @@ HandleRenew(m) ==
   /\ Reply(m, [kind |-> "jobs", jobs |-> {<<j, tok[j]>> : j \in On(m.n)}])
   /\ UNCHANGED <<mach, boot, open, phase, loc, tok, run, wl, reps, net, ask, ready, joins>>
 HandleJoin(m) ==
-  /\ m.kind = "join" /\ joins[m.n] < MaxJoin
+  /\ m.kind = "join" /\ joins[m.n] < (IF m.n \in Busy THEN MaxJoin ELSE 1)
   /\ "numbered" \in Rules => m.num = joins[m.n]
   /\ TakeBack(On(m.n)) /\ joins' = [joins EXCEPT ![m.n] = @ + 1]
+  /\ open' = [open EXCEPT ![m.n] = (m.mode = "up")]
   /\ Reply(m, [kind |-> "joined", jobs |-> {}])
-  /\ UNCHANGED <<mach, boot, open, run, wl, reps, net, ask, ready>>
+  /\ UNCHANGED <<mach, boot, run, wl, reps, net, ask, ready>>
 
 (* ---- worker receives ---- *)
 ReceiveJobs(n) ==
@@ -78,9 +83,16 @@ ReceiveJoined(n) ==
   /\ UNCHANGED <<mach, open, phase, loc, tok, dl, run, wl, reps, net, ready, joins>>
 
 (* ---- everything else, as in Pool ---- *)
-WCrash(n) == /\ Crash(n) /\ UNCHANGED <<net, joins>>
+Forget(n) == /\ UNCHANGED <<net, joins>> /\ ready' = [ready EXCEPT ![n] = {}]
              /\ ask' = [ask EXCEPT ![n] = NoAsk] /\ ans' = [ans EXCEPT ![n] = NoAns]
-             /\ ready' = [ready EXCEPT ![n] = {}]
+WCrash(n) == Crash(n) /\ Forget(n)
+WOwnerReturns(n) ==
+  /\ mach[n] = "up" /\ mach' = [mach EXCEPT ![n] = "owner"] /\ boot' = [boot EXCEPT ![n] = TRUE]
+  /\ IF "stopped first" \in Rules THEN StopAll(n) ELSE UNCHANGED <<run, wl>>
+  /\ UNCHANGED <<open, phase, loc, tok, dl, reps>> /\ Forget(n)
+WOwnerLeaves(n) ==
+  /\ mach[n] = "owner" /\ mach' = [mach EXCEPT ![n] = "up"] /\ boot' = [boot EXCEPT ![n] = TRUE]
+  /\ UNCHANGED <<open, phase, loc, tok, dl, run, wl, reps>> /\ Forget(n)
 WTick ==           \* a worker stops waiting once the lease it would earn has run out
   /\ Tick /\ UNCHANGED <<net, ready, joins>>
   /\ LET over(n) == "from send" \in Rules /\ ask[n].left <= 1 IN
@@ -89,7 +101,9 @@ WTick ==           \* a worker stops waiting once the lease it would earn has ru
      /\ ans' = [n \in Nodes |-> IF over(n) THEN NoAns ELSE ans[n]]
 WStep ==
   \/ \E n \in Nodes : \/ SendRenew(n) \/ SendJoin(n) \/ GiveUp(n)
-                      \/ ReceiveJobs(n) \/ ReceiveJoined(n) \/ WCrash(n)
+                      \/ ReceiveJobs(n) \/ ReceiveJoined(n)
+                      \/ ("crash" \in Faults /\ n \in Busy /\ WCrash(n))
+                      \/ ("owner" \in Faults /\ n \in Busy /\ (WOwnerReturns(n) \/ WOwnerLeaves(n)))
                       \/ (Boot(n) /\ UNCHANGED wire)
   \/ \E m \in net : HandleRenew(m) \/ HandleJoin(m)
   \/ /\ UNCHANGED wire
