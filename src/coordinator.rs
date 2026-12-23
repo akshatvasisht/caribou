@@ -1093,6 +1093,18 @@ fn answer(result: Res<Value>) -> Res<Value> {
     }
 }
 
+/// Whether the clock has been right since this machine started. A clock that is ahead ends leases
+/// early, and then a job could run twice. The kernel forgets this after hours without internet.
+fn clock_was_set() -> Res<bool> {
+    let asked = Command::new("timedatectl")
+        .args(["show", "--property=NTPSynchronized", "--value"])
+        .output()?;
+    Ok(
+        asked.stdout.starts_with(b"yes")
+            || Path::new("/run/systemd/timesync/synchronized").exists(),
+    )
+}
+
 pub fn start(settings: &Settings) -> Res<()> {
     let port = settings.text("listen")?.rsplit(':').next().unwrap_or("");
     let unit = format!("poolcoordinator-{port}.service");
@@ -1100,6 +1112,14 @@ pub fn start(settings: &Settings) -> Res<()> {
 }
 
 pub fn run(settings: &Settings) -> Res<()> {
+    let mut told = false;
+    while !clock_was_set()? {
+        if !told {
+            println!("waiting for the clock to be set from the network");
+            told = true;
+        }
+        std::thread::sleep(settings.pause());
+    }
     let listen = settings.text("listen")?;
     let address = listen
         .to_socket_addrs()?
