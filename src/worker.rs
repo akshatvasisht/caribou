@@ -1,9 +1,9 @@
+use crate::service::{self, still_alive, systemctl, tell_systemd};
 use crate::wire::{self, Refused, Res, Settings, Stamp, disk_free_mb};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -37,7 +37,7 @@ struct Worker {
     ended: HashSet<Attempt>,
     sent: HashMap<Attempt, u64>,
     reports: VecDeque<(Attempt, Value)>,
-    /// The coordinator refused a report, so the rest wait for the next heartbeat.
+    /// The coordinator refused a report or some output, so the rest wait for the next heartbeat.
     refused: bool,
 }
 
@@ -45,14 +45,6 @@ enum Contact {
     Fine,
     Lost,
     Rejoin,
-}
-
-fn systemctl(args: &[&str]) -> Res<String> {
-    let out = Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .output()?;
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn largest_gpu_mb() -> Res<u64> {
@@ -174,46 +166,6 @@ fn listen_for_news(settings: Settings, name: String, news: Arc<AtomicBool>) {
 
 fn worker_unit(name: &str) -> String {
     format!("poolworker-{name}.service")
-}
-
-/// systemd kills and restarts a worker that stops sending these, and its jobs stop with it.
-fn tell_systemd(message: &str) -> Res<()> {
-    let socket = std::env::var("NOTIFY_SOCKET")?;
-    UnixDatagram::unbound()?.send_to(message.as_bytes(), socket)?;
-    Ok(())
-}
-
-fn start_service(settings: &Settings, name: &str, unit: &str) -> Res<()> {
-    let hang = settings.num("worker_hang_seconds")? * 1000 / settings.num("time_scale")?.max(1);
-    systemctl(&["reset-failed", &format!("pool-{name}-*.scope")])?;
-    let started = Command::new("systemd-run")
-        .args([
-            "--user",
-            "--quiet",
-            "--collect",
-            "--same-dir",
-            "--service-type=notify",
-        ])
-        .args(["--property=Restart=always", "--property=RestartSec=1"])
-        .args([
-            "--property=StartLimitIntervalSec=0",
-            "--property=WatchdogSignal=SIGKILL",
-        ])
-        .arg(format!("--property=WatchdogSec={hang}ms"))
-        .arg(format!("--unit={unit}"))
-        .arg(format!("--setenv=PATH={}", std::env::var("PATH")?))
-        .arg(format!(
-            "--setenv=POOL_SETTINGS={}",
-            settings.file().display()
-        ))
-        .arg(std::env::current_exe()?)
-        .args(["worker", name])
-        .status()?;
-    if !started.success() {
-        return Err(format!("could not start {unit}; it may already be running").into());
-    }
-    println!("started. log: journalctl --user -u {unit}\nstop: systemctl --user stop {unit}");
-    Ok(())
 }
 
 impl Worker {
@@ -452,7 +404,9 @@ impl Worker {
         let text = wire::bytes_to_text(&bytes);
         let request = json!({"do": "output", "worker": self.name, "job": attempt.0,
             "attempt": attempt.1, "at": at, "text": text});
-        if wire::call(&self.settings, &request)?["join"] == true {
+        let reply = wire::call(&self.settings, &request)?;
+        self.refused = reply["later"] == true;
+        if self.refused || reply["join"] == true {
             return Ok(false);
         }
         self.sent.insert(attempt, at + bytes.len() as u64);
@@ -462,7 +416,7 @@ impl Worker {
     /// False when it stopped early because a heartbeat is due.
     fn send_rest_of_output(&mut self, attempt: Attempt) -> Res<bool> {
         while self.send_output(attempt)? {
-            tell_systemd("WATCHDOG=1")?;
+            still_alive()?;
             if self.heartbeat_due()? {
                 return Ok(false);
             }
@@ -522,9 +476,9 @@ impl Worker {
     /// A hung worker's jobs must be gone before the coordinator hands them on.
     fn check_hang_limit(&self) -> Res<()> {
         let spare = self.setting("coordinatorLease")? - self.setting("workerLease")?;
-        let needed = self.settings.num("worker_hang_seconds")? * 1000 + self.setting("stopTime")?;
+        let needed = self.settings.num("hang_seconds")? * 1000 + self.setting("stopTime")?;
         if needed > spare {
-            return Err("worker_hang_seconds is too long to be safe".into());
+            return Err("hang_seconds is too long to be safe".into());
         }
         Ok(())
     }
@@ -549,7 +503,7 @@ impl Worker {
             "capacity": capacity(&self.settings, &self.name)?});
         let mut told = false;
         loop {
-            tell_systemd("WATCHDOG=1")?;
+            still_alive()?;
             let owner = self.owner.load(Ordering::Relaxed);
             request["mode"] = if owner { "ownerBusy" } else { "up" }.into();
             match wire::call(&self.settings, &request) {
@@ -595,7 +549,7 @@ impl Worker {
 
     fn send_new_output(&mut self) -> Contact {
         for attempt in self.running.keys().copied().collect::<Vec<_>>() {
-            if self.send_output(attempt).is_err() {
+            if !self.refused && self.send_output(attempt).is_err() {
                 return Contact::Lost;
             }
         }
@@ -607,8 +561,8 @@ impl Worker {
             && !self.refused
         {
             match self.send_rest_of_output(attempt) {
-                Ok(true) => {}
-                Ok(false) => {
+                Ok(true) if !self.refused => {}
+                Ok(_) => {
                     self.reports.rotate_left(1);
                     return Contact::Fine;
                 }
@@ -722,7 +676,7 @@ impl Worker {
         std::thread::spawn(move || listen_for_news(settings, name, news));
         loop {
             sleep(POLL);
-            tell_systemd("WATCHDOG=1")?;
+            still_alive()?;
             self.stop_if_lease_ran_out()?;
             self.collect_finished()?;
             if self.owner.load(Ordering::Relaxed) != self.joined_with_owner {
@@ -757,7 +711,8 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
         .trim_end()
         .ends_with(&format!("/{unit}"))
     {
-        return start_service(settings, name, &unit);
+        systemctl(&["reset-failed", &format!("pool-{name}-*.scope")])?;
+        return service::start(settings, &unit, &["worker", name]);
     }
     let dir = settings.path("data")?.join(name);
     std::fs::create_dir_all(&dir)?;

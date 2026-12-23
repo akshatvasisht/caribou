@@ -51,6 +51,12 @@ impl Git<'_> {
                 return Ok(());
             }
             match wire::call(settings, &json!({"do": "status", "job": 0})) {
+                Ok(reply) if reply["full"] == true => {
+                    if !told {
+                        eprintln!("pool: waiting: the coordinator's disk is nearly full");
+                        told = true;
+                    }
+                }
                 Ok(_) => tries += 1,
                 Err(e) if !told => {
                     eprintln!("pool: waiting for an answer: {e}");

@@ -1,6 +1,7 @@
 use crate::code;
+use crate::service::{self, still_alive, tell_systemd};
 use crate::wire::{self, DAY_MS, Fatal, Res, Settings};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -8,6 +9,8 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -36,6 +39,7 @@ const SCHEMA: &str = "
 
 /// Two of these fit in the time a worker waits for an answer.
 const KERNEL_TIMEOUT: Duration = Duration::from_secs(2);
+const BROKEN: &str = "broken-database-";
 const TAIL_BYTES: u64 = 2000;
 const NEWS_BYTES: u64 = 128 * 1024;
 
@@ -122,6 +126,9 @@ struct Held {
 
 struct Coordinator {
     db: Connection,
+    data: PathBuf,
+    /// The disk is nearly full, so the space left is kept for the database.
+    full: Arc<AtomicBool>,
     output: PathBuf,
     store: PathBuf,
     kernel: Kernel,
@@ -157,14 +164,46 @@ fn same(a: &Value, b: &Value) -> bool {
         .all(|k| a[k] == b[k])
 }
 
+fn use_database(path: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open(path)?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    db.pragma_update(None, "synchronous", "FULL")?;
+    db.execute_batch(SCHEMA)?;
+    let found: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+    if found != "ok" {
+        let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
+        return Err(rusqlite::Error::SqliteFailure(code, Some(found)));
+    }
+    Ok(db)
+}
+
+/// Sets a broken database aside and starts an empty one, which is safe: every worker has to join
+/// again, and joining stops its jobs.
+fn open_database(data: &Path) -> Res<Connection> {
+    let path = data.join("pool.db");
+    use_database(&path).or_else(|e| {
+        let broken = [ErrorCode::DatabaseCorrupt, ErrorCode::NotADatabase];
+        if !e.sqlite_error_code().is_some_and(|c| broken.contains(&c)) {
+            return Err(e.into());
+        }
+        let aside = data.join(format!("{BROKEN}{}", wire::now_ms(1)));
+        println!("the database is broken: {e}");
+        std::fs::create_dir(&aside)?;
+        for name in ["pool.db-wal", "pool.db-shm", "pool.db"] {
+            let old = data.join(name);
+            if old.exists() {
+                std::fs::rename(old, aside.join(name))?;
+            }
+        }
+        Ok(use_database(&path)?)
+    })
+}
+
 impl Coordinator {
     fn open(settings: &Settings) -> Res<Coordinator> {
         let data = settings.path("data")?;
         std::fs::create_dir_all(&data)?;
-        let db = Connection::open(data.join("pool.db"))?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
-        db.pragma_update(None, "synchronous", "FULL")?;
-        db.execute_batch(SCHEMA)?;
+        let db = open_database(&data)?;
         let saved: Option<String> = db
             .query_row("SELECT json FROM state", [], |r| r.get(0))
             .optional()?;
@@ -183,8 +222,10 @@ impl Coordinator {
         };
         let config = kernel.ask(&json!({"config": true}))?;
         let scale = settings.num("time_scale")?.max(1);
-        let c = Coordinator {
+        let mut c = Coordinator {
             db,
+            data,
+            full: Arc::new(AtomicBool::new(false)),
             output,
             store,
             kernel,
@@ -199,6 +240,7 @@ impl Coordinator {
             trouble: String::new(),
         };
         c.clock()?;
+        c.look_at_disk()?;
         Ok(c)
     }
 
@@ -331,7 +373,40 @@ impl Coordinator {
         Ok(Duration::from_millis(beat / self.scale))
     }
 
+    fn look_at_disk(&mut self) -> Res<()> {
+        let free = wire::disk_free_mb(&self.data)?;
+        let full = free < self.settings.num("disk_reserve_mb")?;
+        if full != self.full.swap(full, Ordering::Relaxed) {
+            println!("{free} MB of disk is free");
+        }
+        Ok(())
+    }
+
+    /// What the owner should know, for `pool status`.
+    fn notes(&self) -> Res<Vec<String>> {
+        let mut notes = Vec::new();
+        if !self.trouble.is_empty() {
+            notes.push(format!("jobs cannot be placed: {}", self.trouble));
+        }
+        if self.full.load(Ordering::Relaxed) {
+            let disk = "the coordinator's disk is nearly full, so code, output and results wait";
+            notes.push(disk.into());
+        }
+        for entry in std::fs::read_dir(&self.data)? {
+            let path = entry?.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with(BROKEN) {
+                notes.push(format!(
+                    "the database broke and the pool started an empty one; delete {} to hide this",
+                    path.display()
+                ));
+            }
+        }
+        Ok(notes)
+    }
+
     fn tick(&mut self) -> Res<()> {
+        self.look_at_disk()?;
         let limit = self.beat()? * self.settings.num("suspect_after_heartbeats")? as u32;
         for id in self.silent(limit) {
             self.event(json!({"type": "suspect", "node": id}), None)?;
@@ -633,6 +708,9 @@ impl Coordinator {
                 json!({"accepted": self.event(event, None)?})
             }
             "output" => {
+                if self.full.load(Ordering::Relaxed) {
+                    return Ok(json!({"later": true}));
+                }
                 if let Err(e) = self.save_output(request) {
                     println!("output not saved: {e}");
                 }
@@ -837,7 +915,8 @@ impl Coordinator {
                 job["tail"] = String::from_utf8_lossy(&tail).into();
             }
         }
-        Ok(json!({"nodes": nodes, "jobs": jobs, "trouble": self.trouble}))
+        Ok(json!({"nodes": nodes, "jobs": jobs, "notes": self.notes()?,
+            "full": self.full.load(Ordering::Relaxed)}))
     }
 
     fn name(&self, node: &Value) -> Res<String> {
@@ -903,6 +982,7 @@ impl Coordinator {
             [cutoff as i64],
         )?;
         for (job, _, path) in self.outputs()? {
+            still_alive()?;
             let old = "SELECT count(*) FROM jobs WHERE id = ?1 AND closed < ?2";
             if self
                 .db
@@ -914,6 +994,7 @@ impl Coordinator {
         }
         let old = wire::now_ms(1).saturating_sub(self.settings.num("keep_days")? * DAY_MS) / 1000;
         for (name, commit, made) in code::stored(&self.store)? {
+            still_alive()?;
             if made > old {
                 continue;
             }
@@ -931,13 +1012,22 @@ impl Coordinator {
     }
 }
 
-fn serve(stream: TcpStream, store: &Path, queue: Sender<(Value, Sender<Value>)>) -> Res<()> {
+fn serve(
+    stream: TcpStream,
+    store: &Path,
+    full: &AtomicBool,
+    queue: Sender<(Value, Sender<Value>)>,
+) -> Res<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut input = BufReader::new(stream.try_clone()?);
     let request = wire::read_message(&mut input)?;
     if request["do"] == "git" {
-        return code::serve(store, request["service"].as_str().unwrap_or(""), input);
+        let service = request["service"].as_str().unwrap_or("");
+        if service == "receive-pack" && full.load(Ordering::Relaxed) {
+            return Err("the disk is nearly full".into());
+        }
+        return code::serve(store, service, input);
     }
     let (sender, reply) = mpsc::channel();
     queue.send((request, sender))?;
@@ -957,6 +1047,12 @@ fn answer(result: Res<Value>) -> Res<Value> {
     }
 }
 
+pub fn start(settings: &Settings) -> Res<()> {
+    let port = settings.text("listen")?.rsplit(':').next().unwrap_or("");
+    let unit = format!("poolcoordinator-{port}.service");
+    service::start(settings, &unit, &["coordinator", "here"])
+}
+
 pub fn run(settings: &Settings) -> Res<()> {
     let listen = settings.text("listen")?;
     if !listen.to_socket_addrs()?.all(|a| a.ip().is_loopback()) {
@@ -967,12 +1063,12 @@ pub fn run(settings: &Settings) -> Res<()> {
     let listener = TcpListener::bind(listen)?;
     let mut coordinator = Coordinator::open(settings)?;
     let (sender, requests) = mpsc::channel();
-    let store = coordinator.store.clone();
+    let (store, full) = (coordinator.store.clone(), coordinator.full.clone());
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let (queue, store) = (sender.clone(), store.clone());
+            let (queue, store, full) = (sender.clone(), store.clone(), full.clone());
             std::thread::spawn(move || {
-                let _ = serve(stream, &store, queue);
+                let _ = serve(stream, &store, &full, queue);
             });
         }
     });
@@ -981,7 +1077,9 @@ pub fn run(settings: &Settings) -> Res<()> {
     let mut cleaned: Option<Instant> = None;
     let mut held: Vec<Held> = Vec::new();
     println!("coordinator ready on {}", settings.text("listen")?);
+    tell_systemd("READY=1")?;
     loop {
+        still_alive()?;
         if cleaned.is_none_or(|t| t.elapsed() > Duration::from_millis(DAY_MS)) {
             if let Some(e) =
                 answer(coordinator.forget_old_history().map(|()| Value::Null))?["error"].as_str()

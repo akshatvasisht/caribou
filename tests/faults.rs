@@ -115,7 +115,7 @@ impl Pool {
         let settings = json!({"listen": format!("127.0.0.1:{port}"), "kernel": KERNEL, "data": "data",
             "keep_days": 30, "give_up_after": 3, "give_up_after_lost": 10, "retry_after_seconds": 60, "machine_rest_minutes": 10, "clock_error_seconds": 60,
             "hold_after_minutes": 2, "ram_reserve_mb": 0, "disk_reserve_mb": 0, "load_step_percent": 10, "owner_gone_after_minutes": 1,
-            "recent_runs": 5, "spare_memory_percent": 30, "time_margin_percent": 21, "machines": machines, "suspect_after_heartbeats": 4, "worker_hang_seconds": 80,
+            "recent_runs": 5, "spare_memory_percent": 30, "time_margin_percent": 21, "machines": machines, "suspect_after_heartbeats": 4, "hang_seconds": 80,
             "forget_copy_after_days": 30, "largest_result_mb": 1,
             "default_job": {"cores": 1, "ram_mb": 64, "vram_mb": 0}, "time_scale": scale});
         std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
@@ -125,7 +125,7 @@ impl Pool {
             port,
             children: Vec::new(),
         };
-        pool.spawn(&["coordinator"]);
+        pool.spawn(&["coordinator", "here"]);
         pool.wait("coordinator", |p| p.run(&["status"]).0);
         pool
     }
@@ -135,10 +135,13 @@ impl Pool {
     }
     fn restart_coordinator(&mut self) {
         self.children[0] = self
-            .command(&["coordinator"])
+            .command(&["coordinator", "here"])
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
+    }
+    fn service(&self) -> String {
+        format!("poolcoordinator-{}.service", self.port)
     }
     fn kill_kernel(&self) {
         let parent = self.children[0].id().to_string();
@@ -329,6 +332,7 @@ impl Drop for Pool {
             let _ = child.wait();
         }
         systemctl(&["stop", &format!("poolworker-{}w*.service", self.tag)]);
+        systemctl(&["stop", &self.service()]);
         let pattern = format!("pool-{}w*.scope", self.tag);
         let _ = Command::new("systemctl")
             .args(["--user", "kill", "--signal=KILL", &pattern])
@@ -1188,6 +1192,84 @@ fn a_repeated_command_books_what_it_used() {
         (1, 64),
         "old runs no longer count"
     );
+}
+
+#[test]
+fn the_coordinator_comes_back_by_itself_even_with_a_broken_database() {
+    let mut pool = Pool::start();
+    let script = format!(
+        "until test -e {}/go; do sleep 0.05; done",
+        pool.dir.display()
+    );
+    let job = pool.submit(&["--", "sh", "-c", &script]);
+    pool.wait("start", |p| p.units().contains("running"));
+    pool.kill_coordinator();
+    assert!(pool.run(&["coordinator"]).0);
+    assert!(!pool.run(&["coordinator"]).0, "it started twice");
+    let restarts = |count: &str| {
+        let shown = systemctl(&["show", "--property=NRestarts", "--value", &pool.service()]);
+        shown.trim() == count && pool.run(&["status"]).0
+    };
+    for (count, signal) in [("1", "KILL"), ("2", "STOP")] {
+        systemctl(&["kill", &format!("--signal={signal}"), &pool.service()]);
+        pool.wait(signal, |_| restarts(count));
+    }
+    std::fs::write(pool.dir.join("go"), "").unwrap();
+    pool.wait_for(&job, "completed");
+    assert!(pool.run(&["status", &job]).1.contains("attempt: 0"));
+
+    std::fs::write(pool.dir.join("data/pool.db"), "not a database").unwrap();
+    let _ = std::fs::remove_file(pool.dir.join("data/pool.db-wal"));
+    systemctl(&["kill", "--signal=KILL", &pool.service()]);
+    pool.wait("a new database", |_| restarts("3"));
+    assert!(pool.run(&["status"]).1.contains("the database broke"));
+    pool.wait("worker", |p| p.is_up(0));
+    let job = pool.submit(&["--", "true"]);
+    pool.wait_for(&job, "completed");
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(restarts("3"), "a healthy coordinator was restarted");
+}
+
+#[test]
+fn nothing_is_lost_while_the_coordinators_disk_is_nearly_full() {
+    let mut pool = Pool::start();
+    let folder = pool.project();
+    let go = pool.dir.join("go");
+    let script = format!(
+        "echo first; until test -e {}-$POOL_JOB; do sleep 0.05; done; echo last",
+        go.display()
+    );
+    let plain = pool.submit(&["--", "sh", "-c", &script]);
+    submit_with_code(&pool, &folder, &format!("{script}; echo result > made"));
+    for job in ["1", "2"] {
+        pool.wait("first", |p| {
+            p.run(&["status", job]).1.contains("tail: first")
+        });
+    }
+    let mut reserve = |amount: u32| {
+        pool.kill_coordinator();
+        pool.set("disk_reserve_mb", amount.into());
+        pool.restart_coordinator();
+        pool.wait("coordinator", |p| p.run(&["status"]).0);
+    };
+    reserve(u32::MAX);
+    for job in ["1", "2"] {
+        std::fs::write(format!("{}-{job}", go.display()), "").unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+    }
+    reserve(0);
+    for job in [plain.as_str(), "2"] {
+        let mut attach = pool.command(&["attach", job]);
+        let out = attach.current_dir(&folder).output().unwrap();
+        let printed = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            out.status.success() && printed.starts_with("first\nlast\n"),
+            "{printed}"
+        );
+        assert!(pool.run(&["status", job]).1.contains("attempt: 0"));
+    }
+    let made = std::fs::read_to_string(folder.join("made")).unwrap();
+    assert_eq!(made, "result\n");
 }
 
 #[test]

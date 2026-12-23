@@ -3,6 +3,7 @@
 mod code;
 mod coordinator;
 mod runner;
+mod service;
 mod wire;
 mod worker;
 
@@ -18,8 +19,8 @@ const USAGE: &str = "usage:
   pool submit ...           like run, but only prints the job number
   pool status [JOB]
   pool cancel JOB
-  pool coordinator
-  pool worker NAME          starts it in the background, and restarts it if it dies or hangs";
+  pool coordinator          starts it in the background, and restarts it if it dies or hangs
+  pool worker NAME          the same, on each machine that runs jobs";
 
 const NEEDS: [(&str, &str); 3] = [
     ("--cores", "cores"),
@@ -155,9 +156,6 @@ fn status(settings: &Settings, args: &[String]) -> Res<()> {
     if !job.is_null() && jobs.is_empty() {
         return Err("no such job".into());
     }
-    if !text(&reply["trouble"]).is_empty() {
-        println!("jobs cannot be placed: {}", text(&reply["trouble"]));
-    }
     if job.is_null() {
         for node in reply["nodes"].as_array().into_iter().flatten() {
             let heard = match node["heard_seconds_ago"].as_u64() {
@@ -216,6 +214,9 @@ fn status(settings: &Settings, args: &[String]) -> Res<()> {
             }
         }
     }
+    for note in reply["notes"].as_array().into_iter().flatten() {
+        println!("{}", text(note));
+    }
     Ok(())
 }
 
@@ -255,7 +256,10 @@ fn main() {
             );
             Ok(0)
         }
-        Some("coordinator") => coordinator::run(&settings).map(|_| 0),
+        Some("coordinator") if args.get(1).is_some_and(|a| a == "here") => {
+            coordinator::run(&settings).map(|_| 0)
+        }
+        Some("coordinator") => coordinator::start(&settings).map(|_| 0),
         Some("worker") => worker::run(&settings, args.get(1).map_or("", String::as_str)).map(|_| 0),
         _ => Err(USAGE.into()),
     });
