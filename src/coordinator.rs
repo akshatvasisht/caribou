@@ -1,3 +1,4 @@
+use crate::access::Access;
 use crate::code;
 use crate::service::{self, still_alive, tell_systemd};
 use crate::wire::{self, DAY_MS, Fatal, Res, Settings};
@@ -645,6 +646,18 @@ impl Coordinator {
         Ok(id.optional()?.unwrap_or(0))
     }
 
+    /// Whether the attempt in a request is or was this machine's.
+    fn has(&self, node: i64, request: &Value) -> Res<bool> {
+        let (job, attempt) = (&request["job"], &request["attempt"]);
+        let now = items(&self.state["alloc"])
+            .filter(|a| a["spec"]["id"] == *job && a["spec"]["attempts"] == *attempt)
+            .any(|a| items(&a["parts"]).any(|p| p["node"] == node));
+        let before = "SELECT EXISTS (SELECT 1 FROM attempts JOIN nodes ON name = machine
+            WHERE job = ?1 AND attempt = ?2 AND nodes.id = ?3)";
+        let ended = params![job.as_i64(), attempt.as_i64(), node];
+        Ok(now || self.db.query_row(before, ended, |r| r.get(0))?)
+    }
+
     /// A join delayed by the network must not take back jobs the worker has started since.
     fn is_next_join(&self, node: i64, joins: Option<i64>) -> Res<bool> {
         let counted = self.db.execute(
@@ -703,11 +716,17 @@ impl Coordinator {
                 return self.assigned(id);
             }
             "complete" | "fail" => {
+                if !self.has(self.node(request)?, request)? {
+                    return Ok(json!({"accepted": false}));
+                }
                 let mut event = request.clone();
                 event["type"] = kind.into();
                 json!({"accepted": self.event(event, None)?})
             }
             "output" => {
+                if !self.has(self.node(request)?, request)? {
+                    return Ok(json!({}));
+                }
                 if self.full.load(Ordering::Relaxed) {
                     return Ok(json!({"later": true}));
                 }
@@ -1014,14 +1033,21 @@ impl Coordinator {
 
 fn serve(
     stream: TcpStream,
+    access: &Access,
     store: &Path,
     full: &AtomicBool,
     queue: Sender<(Value, Sender<Value>)>,
 ) -> Res<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let caller = access.look_up(stream.peer_addr()?.ip()).inspect_err(|e| {
+        println!("a caller got no answer: {e}");
+    })?;
     let mut input = BufReader::new(stream.try_clone()?);
     let request = wire::read_message(&mut input)?;
+    if let Some(why) = access.refusal(&caller, &request) {
+        return wire::write_message(&stream, &json!({"error": why}));
+    }
     if request["do"] == "git" {
         let service = request["service"].as_str().unwrap_or("");
         if service == "receive-pack" && full.load(Ordering::Relaxed) {
@@ -1055,20 +1081,21 @@ pub fn start(settings: &Settings) -> Res<()> {
 
 pub fn run(settings: &Settings) -> Res<()> {
     let listen = settings.text("listen")?;
-    if !listen.to_socket_addrs()?.all(|a| a.ip().is_loopback()) {
-        return Err(
-            "listen must be a local address until callers are checked with Tailscale".into(),
-        );
-    }
-    let listener = TcpListener::bind(listen)?;
+    let address = listen
+        .to_socket_addrs()?
+        .next()
+        .ok_or("bad listen address")?;
+    let access = Access::on(address.ip())?;
+    let listener = TcpListener::bind(address)?;
     let mut coordinator = Coordinator::open(settings)?;
     let (sender, requests) = mpsc::channel();
     let (store, full) = (coordinator.store.clone(), coordinator.full.clone());
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let (queue, store, full) = (sender.clone(), store.clone(), full.clone());
+            let access = access.clone();
             std::thread::spawn(move || {
-                let _ = serve(stream, &store, &full, queue);
+                let _ = serve(stream, &access, &store, &full, queue);
             });
         }
     });

@@ -45,7 +45,9 @@ pub struct Settings {
 
 impl Settings {
     pub fn load() -> Res<Settings> {
-        let path = std::env::var("POOL_SETTINGS").unwrap_or("settings.json".into());
+        let path = std::env::var("POOL_SETTINGS").or_else(|_| {
+            std::env::var("HOME").map(|home| format!("{home}/.config/pool/settings.json"))
+        })?;
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
         let file = Path::new(&path).canonicalize()?;
         let dir = file.parent().unwrap_or(Path::new("/")).into();

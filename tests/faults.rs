@@ -1272,6 +1272,109 @@ fn nothing_is_lost_while_the_coordinators_disk_is_nearly_full() {
     assert_eq!(made, "result\n");
 }
 
+/// Answers as Tailscale does, from files.
+const TAILSCALE: &str = r#"#!/bin/sh
+case $1 in status) cat DIR/self;; whois) cat DIR/caller;; esac"#;
+
+#[test]
+fn only_the_owners_devices_are_answered_and_each_for_itself() {
+    let mut pool = Pool::coordinator(&[json!({})], 30);
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    probe.connect("192.0.2.1:9").unwrap();
+    let address = probe.local_addr().unwrap().ip().to_string();
+    let tool = pool.dir.join("tailscale");
+    let script = TAILSCALE.replace("DIR", &pool.dir.display().to_string());
+    std::fs::write(&tool, script).unwrap();
+    std::fs::set_permissions(&tool, PermissionsExt::from_mode(0o755)).unwrap();
+    let (dir, name) = (pool.dir.clone(), pool.name(0));
+    let caller = |machine: Value| {
+        let node = json!({"Node": machine}).to_string();
+        std::fs::write(dir.join("new"), node).unwrap();
+        std::fs::rename(dir.join("new"), dir.join("caller")).unwrap();
+    };
+    let own = json!({"Name": format!("{}-{}.example.ts.net.", &name[..2], &name[2..]), "User": 7});
+    let this = json!({"Self": {"TailscaleIPs": [address], "UserID": 7}});
+    std::fs::write(dir.join("self"), this.to_string()).unwrap();
+    caller(own.clone());
+
+    pool.kill_coordinator();
+    pool.set("listen", format!("{address}:{}", pool.port).into());
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    let start = |pool: &Pool| {
+        let mut command = pool.command(&["coordinator", "here"]);
+        command.env("PATH", &path).stdout(Stdio::null());
+        command.spawn().unwrap()
+    };
+    pool.children[0] = start(&pool);
+    pool.wait("coordinator", |p| p.run(&["status"]).0);
+    pool.worker(0);
+    let folder = pool.project();
+    assert_eq!(pool.run_in(&folder, &["--", "cat", "part/file"]).1, "new\n");
+
+    let said = |args: &[&str]| {
+        let out = pool.command(args).output().unwrap();
+        String::from_utf8(out.stderr).unwrap()
+    };
+    for (key, value) in [
+        ("User", json!(8)),
+        ("Tags", json!(["tag:x"])),
+        ("Sharer", json!(8)),
+    ] {
+        let mut other = own.clone();
+        other[key] = value;
+        caller(other);
+        assert!(
+            said(&["status"]).contains("not one of the owner's"),
+            "{key}"
+        );
+        let (code, ..) = pool.run_in(&folder, &["--", "true"]);
+        assert_eq!(code, 1, "{key}");
+    }
+    let mut elsewhere = own.clone();
+    elsewhere["Name"] = "other.example.ts.net.".into();
+    caller(elsewhere);
+    assert!(pool.run(&["status"]).0);
+    pool.wait("silence", |p| !p.is_up(0));
+
+    std::fs::remove_file(dir.join("caller")).unwrap();
+    let mut waiting = pool.command(&["run", "--", "true"]).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    caller(own);
+    assert!(
+        waiting.wait().unwrap().success(),
+        "a silent Tailscale was a refusal"
+    );
+
+    let this = json!({"Self": {"TailscaleIPs": ["100.64.0.1"], "UserID": 7}});
+    std::fs::write(dir.join("self"), this.to_string()).unwrap();
+    pool.kill_coordinator();
+    pool.children[0] = start(&pool);
+    assert!(
+        !pool.children[0].wait().unwrap().success(),
+        "it listens to everyone"
+    );
+}
+
+#[test]
+fn a_report_about_another_machines_job_is_ignored() {
+    let pool = Pool::coordinator(&[], 1);
+    let size = json!({"cores": 4, "ram_mb": 8000, "local": 4});
+    pretend_machine(&pool, 0, size.clone(), Value::Null);
+    pretend_machine(&pool, 1, size, Value::Null);
+    let job = pool.submit(&["--on", &pool.name(0), "--", "true"]);
+    let send = |what: &str, worker: usize| {
+        pool.send(
+            &json!({"do": what, "worker": pool.name(worker), "job": 1, "attempt": 0,
+            "exit": 0, "at": 0, "text": format!("from {worker}")}),
+        );
+        pool.run(&["status", &job]).1
+    };
+    assert!(!send("output", 1).contains("from 1"));
+    assert!(send("complete", 1).contains("placed on"));
+    assert!(send("output", 0).contains("from 0"));
+    assert!(send("complete", 0).contains("completed"));
+}
+
 #[test]
 fn a_new_database_can_reuse_job_numbers() {
     let mut pool = Pool::with(json!({"cores": 2}));

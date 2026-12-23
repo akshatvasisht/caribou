@@ -1,5 +1,6 @@
 #![deny(clippy::unwrap_used)]
 
+mod access;
 mod code;
 mod coordinator;
 mod runner;

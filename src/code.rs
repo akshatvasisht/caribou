@@ -1,4 +1,4 @@
-use crate::wire::{self, Res, Settings};
+use crate::wire::{self, Refused, Res, Settings};
 use serde_json::{Value, json};
 use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -58,6 +58,7 @@ impl Git<'_> {
                     }
                 }
                 Ok(_) => tries += 1,
+                Err(e) if e.is::<Refused>() => return Err(e),
                 Err(e) if !told => {
                     eprintln!("pool: waiting for an answer: {e}");
                     told = true;
