@@ -29,6 +29,8 @@ struct Worker {
     running: HashMap<Attempt, Child>,
     copies: HashMap<Attempt, PathBuf>,
     news: Arc<AtomicBool>,
+    load: Value,
+    measured: Option<(Stamp, (u64, u64))>,
     ended: HashSet<Attempt>,
     sent: HashMap<Attempt, u64>,
     reports: VecDeque<(Attempt, Value)>,
@@ -74,16 +76,28 @@ fn largest_gpu_mb() -> Res<u64> {
     Ok(sizes.into_iter().max().unwrap_or(0))
 }
 
+fn memory_mb(what: &str) -> Res<u64> {
+    let memory = std::fs::read_to_string("/proc/meminfo")?;
+    let kb: Option<u64> = memory
+        .lines()
+        .find_map(|l| l.strip_prefix(what))
+        .and_then(|l| l.trim().trim_end_matches(" kB").parse().ok());
+    Ok(kb.ok_or(format!("cannot read {what}"))? / 1024)
+}
+
+fn disk_free_mb(folder: &Path) -> Res<u64> {
+    let out = Command::new("df")
+        .args(["--output=avail", "--block-size=1M"])
+        .arg(folder)
+        .output()?;
+    let text = String::from_utf8(out.stdout)?;
+    Ok(text.lines().last().unwrap_or("").trim().parse()?)
+}
+
 /// A size given in the settings is not measured: asking a busy GPU can take seconds.
 fn capacity(settings: &Settings, name: &str) -> Res<Value> {
     let cores = std::thread::available_parallelism()?.get();
-    let memory = std::fs::read_to_string("/proc/meminfo")?;
-    let kb: u64 = memory
-        .lines()
-        .find_map(|l| l.strip_prefix("MemTotal:"))
-        .and_then(|l| l.trim().trim_end_matches(" kB").parse().ok())
-        .ok_or("cannot read MemTotal")?;
-    let ram = (kb / 1024).saturating_sub(settings.num("ram_reserve_mb")?);
+    let ram = memory_mb("MemTotal:")?.saturating_sub(settings.num("ram_reserve_mb")?);
     let mut found = json!({"cores": cores, "ram_mb": ram, "local": cores});
     for (kind, amount) in settings.overrides(name).into_iter().flatten() {
         found[kind] = amount.clone();
@@ -555,15 +569,32 @@ impl Worker {
         Contact::Fine
     }
 
+    /// Processor use is only measured over a long enough time to mean something.
+    fn measure_load(&mut self) -> Res<()> {
+        let (busy, total) = wire::machine_time();
+        if let Some((when, (busy_before, total_before))) = self.measured {
+            if when.elapsed(self.scale)? < self.setting("heartbeat")? / 2 {
+                return Ok(());
+            }
+            let percent = (busy - busy_before) * 100 / (total - total_before).max(1);
+            self.load = json!({"busy_percent": percent, "ram_free_mb": memory_mb("MemAvailable:")?,
+                "disk_free_mb": disk_free_mb(&self.dir)?});
+        }
+        self.measured = Some((Stamp::now()?, (busy, total)));
+        Ok(())
+    }
+
     fn heartbeat(&mut self) -> Res<Contact> {
         if !self.heartbeat_due()? {
             return Ok(Contact::Fine);
         }
+        self.measure_load()?;
         let sent = Stamp::now()?;
         self.last_beat = Some(sent);
         self.news.store(false, Ordering::Relaxed);
         let running: Vec<&Attempt> = self.running.keys().chain(self.ready.keys()).collect();
-        let request = json!({"do": "renew", "worker": self.name, "running": running});
+        let request =
+            json!({"do": "renew", "worker": self.name, "running": running, "load": self.load});
         let Ok(reply) = wire::call(&self.settings, &request) else {
             return Ok(Contact::Lost);
         };
@@ -669,6 +700,8 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
         running: HashMap::new(),
         copies: HashMap::new(),
         news: Arc::new(AtomicBool::new(false)),
+        load: Value::Null,
+        measured: None,
         ended: HashSet::new(),
         sent: HashMap::new(),
         reports: VecDeque::new(),

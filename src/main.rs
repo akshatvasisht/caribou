@@ -12,7 +12,7 @@ use std::path::Path;
 use wire::{Res, Settings, call};
 
 const USAGE: &str = "usage:
-  pool run [--cores N] [--ram-mb N] [--vram-mb N] [--out PATH] -- COMMAND [ARGS...]
+  pool run [--cores N] [--ram-mb N] [--vram-mb N] [--out PATH] [--on MACHINE] -- COMMAND [ARGS...]
                             runs it, shows its output, exits with its code, brings back each --out
   pool attach JOB           follows a job again; stopping run or attach does not stop the job
   pool submit ...           like run, but only prints the job number
@@ -57,9 +57,11 @@ fn submit(settings: &Settings, args: &[String]) -> Res<(Value, Value)> {
         needs[kind] = settings.num(&format!("default_job.{kind}"))?.into();
     }
     let mut out = Vec::new();
+    let mut machine = Value::Null;
     for pair in args[..split].chunks(2) {
         match pair {
             [flag, path] if flag == "--out" => out.push(path.clone()),
+            [flag, name] if flag == "--on" => machine = name.as_str().into(),
             [flag, n] => match NEEDS.iter().find(|(f, _)| f == flag) {
                 Some((_, kind)) => needs[kind] = n.parse::<u64>()?.into(),
                 None => return Err(USAGE.into()),
@@ -76,7 +78,7 @@ fn submit(settings: &Settings, args: &[String]) -> Res<(Value, Value)> {
     }
     let request = json!({"do": "submit", "command": args[split + 1..], "needs": needs,
         "submitter": std::env::var("T3CODE_THREAD_ID").unwrap_or(project.clone()),
-        "project": project, "source": source, "request": key.trim()});
+        "project": project, "source": source, "on": machine, "request": key.trim()});
     let job = insist(settings, &request)?["job"].clone();
     Ok((job, request["request"].clone()))
 }
@@ -162,8 +164,15 @@ fn status(settings: &Settings, args: &[String]) -> Res<()> {
                 Some(s) => format!("heard {s}s ago"),
                 None => "not heard since the coordinator started".into(),
             };
+            let load = match &node["load"] {
+                Value::Null => String::new(),
+                load => format!(
+                    ", {}% busy, {} MB of memory and {} MB of disk free",
+                    load["busy_percent"], load["ram_free_mb"], load["disk_free_mb"]
+                ),
+            };
             println!(
-                "machine {:<12} {:<10} {heard}",
+                "machine {:<12} {:<10} {heard}{load}",
                 text(&node["name"]),
                 text(&node["mode"])
             );

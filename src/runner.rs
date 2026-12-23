@@ -1,5 +1,5 @@
 use crate::code;
-use crate::wire::{Res, Settings};
+use crate::wire::{Res, Settings, machine_time};
 use serde_json::{Value, json};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -32,21 +32,6 @@ impl Scope {
     fn memory(&self) -> u64 {
         self.number("memory.stat", "anon") + self.number("memory.stat", "shmem")
     }
-}
-
-/// Busy and total processor time of the whole machine.
-fn machine_time() -> (u64, u64) {
-    let text = std::fs::read_to_string("/proc/stat").unwrap_or_default();
-    let line = text.lines().next().unwrap_or("");
-    let ticks: Vec<u64> = line
-        .split_whitespace()
-        .skip(1)
-        .take(8)
-        .filter_map(|n| n.parse().ok())
-        .collect();
-    let total = ticks.iter().sum();
-    let idle: u64 = ticks.iter().skip(3).take(2).sum();
-    (total - idle, total)
 }
 
 /// Bytes in a file or folder, and when any of it last changed.

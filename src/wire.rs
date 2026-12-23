@@ -104,6 +104,21 @@ impl Stamp {
     }
 }
 
+/// Busy and total processor time of the whole machine.
+pub fn machine_time() -> (u64, u64) {
+    let text = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+    let line = text.lines().next().unwrap_or("");
+    let ticks: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .take(8)
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    let total = ticks.iter().sum();
+    let idle: u64 = ticks.iter().skip(3).take(2).sum();
+    (total - idle, total)
+}
+
 /// One character per byte, so output that is not valid text survives JSON unchanged.
 pub fn bytes_to_text(bytes: &[u8]) -> String {
     bytes.iter().map(|b| char::from(*b)).collect()

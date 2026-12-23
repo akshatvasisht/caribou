@@ -20,7 +20,7 @@ const SCHEMA: &str = "
   CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, request TEXT UNIQUE NOT NULL,
     submitter TEXT NOT NULL, project TEXT NOT NULL, command TEXT NOT NULL, source TEXT,
     submitted INTEGER NOT NULL, fails INTEGER NOT NULL DEFAULT 0, outcome TEXT, closed INTEGER,
-    result TEXT, delivered INTEGER NOT NULL DEFAULT 0);
+    machine TEXT, result TEXT, delivered INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS attempts (job INTEGER NOT NULL, attempt INTEGER NOT NULL,
     machine TEXT NOT NULL, ended INTEGER NOT NULL, how TEXT NOT NULL, exit INTEGER, run_ms INTEGER,
     cpu_ms INTEGER, peak_mb INTEGER, busy_percent INTEGER, PRIMARY KEY (job, attempt)) WITHOUT ROWID;
@@ -81,6 +81,7 @@ struct NewJob<'a> {
     project: &'a str,
     command: &'a Value,
     source: Option<String>,
+    machine: Option<&'a str>,
 }
 
 /// A request for news that waits for its answer.
@@ -101,6 +102,13 @@ struct Coordinator {
     scale: u64,
     started: Instant,
     heard: HashMap<i64, Instant>,
+    loads: HashMap<i64, Value>,
+}
+
+/// What an open job was submitted with that the kernel does not need to know.
+struct Open {
+    submitter: String,
+    machine: Option<String>,
 }
 
 fn items(v: &Value) -> impl Iterator<Item = &Value> {
@@ -113,10 +121,22 @@ fn same(a: &Value, b: &Value) -> bool {
         .all(|k| a[k] == b[k])
 }
 
-fn could_run(node: &Value, job: &Value) -> bool {
-    items(&node["cap"])
-        .zip(items(&job["demand"]).zip(items(&job["each"])))
-        .all(|(cap, (demand, each))| cap.as_u64() >= demand.as_u64().max(each.as_u64()))
+/// Which machines a job may ever use, whatever is happening on them now.
+struct Rules {
+    open: HashMap<i64, Open>,
+    names: HashMap<i64, String>,
+}
+
+impl Rules {
+    fn could_run(&self, node: &Value, job: &Value) -> bool {
+        let name = node["id"].as_i64().and_then(|id| self.names.get(&id));
+        let wanted = job["id"].as_i64().and_then(|id| self.open.get(&id));
+        let wanted = wanted.and_then(|open| open.machine.as_ref());
+        let mut amounts = items(&node["cap"]).zip(items(&job["demand"]).zip(items(&job["each"])));
+        (wanted.is_none() || wanted == name)
+            && amounts
+                .all(|(cap, (demand, each))| cap.as_u64() >= demand.as_u64().max(each.as_u64()))
+    }
 }
 
 impl Coordinator {
@@ -156,6 +176,7 @@ impl Coordinator {
             scale,
             started: Instant::now(),
             heard: HashMap::new(),
+            loads: HashMap::new(),
         };
         c.clock()?;
         Ok(c)
@@ -194,8 +215,8 @@ impl Coordinator {
         let tx = self.db.transaction()?;
         if let Some(job) = new_job {
             tx.execute(
-                "INSERT INTO jobs (id, request, submitter, project, command, source, submitted)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO jobs (id, request, submitter, project, command, source, submitted, machine)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     job.id,
                     job.request,
@@ -203,7 +224,8 @@ impl Coordinator {
                     job.project,
                     job.command.to_string(),
                     job.source,
-                    now as i64
+                    now as i64,
+                    job.machine
                 ],
             )?;
         }
@@ -326,12 +348,7 @@ impl Coordinator {
     }
 
     /// Submitters take turns: fewest jobs placed or already ahead, then whose last job closed longest ago.
-    fn in_turn(&self) -> Res<Vec<&Value>> {
-        let submitters: HashMap<i64, String> = self
-            .db
-            .prepare("SELECT id, submitter FROM jobs WHERE closed IS NULL")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<_, _>>()?;
+    fn in_turn(&self, open: &HashMap<i64, Open>) -> Res<Vec<&Value>> {
         let last_closed: HashMap<String, Option<i64>> = self
             .db
             .prepare(
@@ -342,7 +359,9 @@ impl Coordinator {
             .collect::<Result<_, _>>()?;
         let mut turns: HashMap<Option<&String>, usize> = HashMap::new();
         let mut turn = |job: &Value| {
-            let submitter = job["id"].as_i64().and_then(|id| submitters.get(&id));
+            let submitter = job["id"]
+                .as_i64()
+                .and_then(|id| Some(&open.get(&id)?.submitter));
             let taken = turns.entry(submitter).or_default();
             *taken += 1;
             (*taken, submitter.and_then(|name| last_closed.get(name)))
@@ -363,17 +382,44 @@ impl Coordinator {
         up
     }
 
-    /// Machines without a GPU come first for a job that needs none.
-    fn preferred(&self, job: &Value) -> Vec<&Value> {
-        let gpu = items(&self.config["kinds"]).position(|kind| kind == "vram_mb");
-        let has = |amounts: &Value| gpu.is_some_and(|i| amounts[i].as_u64() > Some(0));
-        let mut up = self.up();
-        up.sort_by_key(|node| !has(&job["demand"]) && has(&node["cap"]));
-        up
+    fn open_jobs(&self) -> Res<HashMap<i64, Open>> {
+        let mut query = self
+            .db
+            .prepare("SELECT id, submitter, machine FROM jobs WHERE closed IS NULL")?;
+        let rows = query.query_map([], |r| {
+            let (submitter, machine) = (r.get(1)?, r.get(2)?);
+            Ok((r.get(0)?, Open { submitter, machine }))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The longest-waiting job that is overdue, and the machine kept clear until it can start.
-    fn hold(&self) -> Res<Option<(&Value, &Value)>> {
+    fn names(&self) -> Res<HashMap<i64, String>> {
+        let mut query = self.db.prepare("SELECT id, name FROM nodes")?;
+        let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    fn kind(&self, name: &str) -> Option<usize> {
+        items(&self.config["kinds"]).position(|kind| kind == name)
+    }
+
+    /// False while something outside the pool leaves too little memory or disk on the machine.
+    fn has_room_now(&self, node: &Value, job: &Value) -> Res<bool> {
+        let Some(load) = node["id"].as_i64().and_then(|id| self.loads.get(&id)) else {
+            return Ok(true);
+        };
+        let ram = self.kind("ram_mb").and_then(|i| job["demand"][i].as_u64());
+        let disk = self.settings.num("disk_reserve_mb")?;
+        Ok(load["ram_free_mb"]
+            .as_u64()
+            .is_none_or(|free| Some(free) >= ram)
+            && load["disk_free_mb"]
+                .as_u64()
+                .is_none_or(|free| free >= disk))
+    }
+
+    /// The machine a job waiting too long is promised, or nothing if it fits none that is up.
+    fn hold<'a>(&'a self, rules: &Rules) -> Res<Option<(&'a Value, &'a Value)>> {
         let patience = self.settings.num("hold_after_minutes")? * 60 * 1000;
         let cutoff = self.clock()?.saturating_sub(patience);
         for job in self.oldest_first() {
@@ -385,30 +431,78 @@ impl Coordinator {
             if submitted as u64 > cutoff {
                 break;
             }
-            if let Some(node) = self
-                .preferred(job)
-                .into_iter()
-                .find(|node| could_run(node, job))
-            {
+            let mut able = self.up();
+            able.retain(|node| rules.could_run(node, job));
+            able.sort_by_key(|node| self.wastes_gpu(node, job));
+            if let Some(node) = able.first() {
                 return Ok(Some((&job["id"], &node["id"])));
             }
         }
         Ok(None)
     }
 
+    fn wastes_gpu(&self, node: &Value, job: &Value) -> bool {
+        self.kind("vram_mb")
+            .is_some_and(|i| node["cap"][i].as_u64() > Some(0) && job["demand"][i] == 0)
+    }
+
+    /// Each job's machines, least busy first. Jobs earlier in the plan count as load for later ones.
     fn plan(&self) -> Res<Vec<Value>> {
-        let hold = self.hold()?;
-        let plan = self.in_turn()?.into_iter().map(|job| {
-            let open = self
-                .preferred(job)
-                .into_iter()
-                .map(|node| &node["id"])
-                .filter(|node| {
-                    hold.is_none_or(|(held_for, held)| *node != held || job["id"] == *held_for)
-                });
-            json!([job["id"], open.collect::<Vec<_>>()])
-        });
-        Ok(plan.filter(|entry| entry[1] != json!([])).collect())
+        let rules = Rules {
+            open: self.open_jobs()?,
+            names: self.names()?,
+        };
+        let hold = self.hold(&rules)?;
+        let cores = self.kind("cores").ok_or("kernel config")?;
+        let step = self.settings.num("load_step_percent")?.max(1);
+        let mut booked: HashMap<Option<i64>, Vec<u64>> = HashMap::new();
+        let book = |booked: &mut HashMap<_, Vec<u64>>, node: &Value, demand: &Value| {
+            let sum = booked.entry(node.as_i64()).or_default();
+            sum.resize(items(demand).count(), 0);
+            for (total, more) in sum.iter_mut().zip(items(demand)) {
+                *total += more.as_u64().unwrap_or(0);
+            }
+        };
+        for part in items(&self.state["alloc"]).flat_map(|a| items(&a["parts"])) {
+            book(&mut booked, &part["node"], &part["demand"]);
+        }
+        let mut plan = Vec::new();
+        for job in self.in_turn(&rules.open)? {
+            let mut able = Vec::new();
+            for node in self.up() {
+                let promised = hold
+                    .is_some_and(|(held_for, held)| node["id"] == *held && job["id"] != *held_for);
+                if !promised && rules.could_run(node, job) && self.has_room_now(node, job)? {
+                    able.push(node);
+                }
+            }
+            able.sort_by_cached_key(|node| {
+                let id = node["id"].as_i64();
+                let taken = booked.get(&id).map_or(0, |b| b[cores]);
+                let taken = taken * 100 / node["cap"][cores].as_u64().unwrap_or(0).max(1);
+                let seen = id.and_then(|id| self.loads.get(&id));
+                let busy = seen.and_then(|l| l["busy_percent"].as_u64()).unwrap_or(0);
+                (self.wastes_gpu(node, job), busy.max(taken) / step)
+            });
+            let fits = |node: &&&Value| {
+                let taken = booked.get(&node["id"].as_i64());
+                items(&node["cap"])
+                    .zip(items(&job["demand"]))
+                    .enumerate()
+                    .all(|(i, (cap, more))| {
+                        let taken = taken.map_or(0, |b| b[i]);
+                        cap.as_u64() >= more.as_u64().map(|more| more + taken)
+                    })
+            };
+            if let Some(node) = able.iter().find(fits) {
+                book(&mut booked, &node["id"], &job["demand"]);
+            }
+            if !able.is_empty() {
+                let ids: Vec<&Value> = able.iter().map(|node| &node["id"]).collect();
+                plan.push(json!([job["id"], ids]));
+            }
+        }
+        Ok(plan)
     }
 
     fn vector(&self, amounts: &Value) -> Value {
@@ -475,6 +569,9 @@ impl Coordinator {
                     json!({"type": "renew", "node": id, "running": request["running"]}),
                     None,
                 )?;
+                if request["load"].is_object() {
+                    self.loads.insert(id, request["load"].clone());
+                }
                 self.settle()?;
                 return self.assigned(id);
             }
@@ -526,6 +623,17 @@ impl Coordinator {
         if needs["cores"].as_u64().unwrap_or(0) == 0 || needs["ram_mb"].as_u64().unwrap_or(0) == 0 {
             return Err("a job needs at least 1 core and 1 MB of memory".into());
         }
+        let machine = request["on"].as_str();
+        let names = self.names()?;
+        if let Some(name) = machine
+            && !names.values().any(|known| known == name)
+        {
+            let mut known: Vec<String> = names.into_values().collect();
+            known.sort();
+            return Err(
+                format!("no machine is called {name}; there is {}", known.join(", ")).into(),
+            );
+        }
         let demand = self.vector(needs);
         let job = json!({"id": id, "demand": demand, "each": self.vector(&json!({"local": 1}))});
         let row = NewJob {
@@ -537,6 +645,7 @@ impl Coordinator {
             source: Some(&request["source"])
                 .filter(|s| s.is_object())
                 .map(Value::to_string),
+            machine,
         };
         self.event(json!({"type": "submit", "job": job}), Some(row))?;
         Ok(json!({"job": id}))
@@ -647,6 +756,7 @@ impl Coordinator {
             let heard = node["id"].as_i64().and_then(|id| self.heard.get(&id));
             nodes.push(
                 json!({"name": self.name(&node["id"])?, "mode": node["mode"],
+                "load": node["id"].as_i64().and_then(|id| self.loads.get(&id)),
                 "heard_seconds_ago": heard.map(|t| t.elapsed().as_secs())}),
             );
         }
@@ -672,7 +782,11 @@ impl Coordinator {
 
     /// One job, or every open one with the last few that closed.
     fn jobs(&self, only: Option<i64>) -> Res<Vec<Value>> {
-        let hold = self.hold()?;
+        let rules = Rules {
+            open: self.open_jobs()?,
+            names: self.names()?,
+        };
+        let hold = self.hold(&rules)?;
         let waiting: HashMap<Option<i64>, &Value> = items(&self.state["queue"])
             .map(|q| (q["id"].as_i64(), q))
             .collect();
@@ -709,9 +823,13 @@ impl Coordinator {
                 job["attempt"] = alloc["spec"]["attempts"].clone();
             } else if let Some(spec) = waiting.get(&Some(id)) {
                 let mut machines = items(&self.state["nodes"]).peekable();
-                let too_big = machines.peek().is_some() && !machines.any(|n| could_run(n, spec));
+                let too_big =
+                    machines.peek().is_some() && !machines.any(|n| rules.could_run(n, spec));
                 job["state"] = match hold {
-                    _ if too_big => "too big for any machine".into(),
+                    _ if too_big => match rules.open.get(&id).and_then(|o| o.machine.as_ref()) {
+                        Some(name) => format!("too big for {name}").into(),
+                        None => "too big for any machine".into(),
+                    },
                     Some((held_for, node)) if *held_for == id => {
                         format!("next on {}", self.name(node)?).into()
                     }

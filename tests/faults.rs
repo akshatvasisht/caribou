@@ -113,7 +113,7 @@ impl Pool {
             .collect();
         let settings = json!({"listen": format!("127.0.0.1:{port}"), "kernel": KERNEL, "data": "data",
             "keep_days": 30, "give_up_after": 3, "clock_error_seconds": 60,
-            "hold_after_minutes": 2, "ram_reserve_mb": 0, "machines": machines, "suspect_after_heartbeats": 4, "worker_hang_seconds": 80,
+            "hold_after_minutes": 2, "ram_reserve_mb": 0, "disk_reserve_mb": 0, "load_step_percent": 10, "machines": machines, "suspect_after_heartbeats": 4, "worker_hang_seconds": 80,
             "forget_copy_after_days": 30, "largest_result_mb": 1,
             "default_job": {"cores": 1, "ram_mb": 64, "vram_mb": 0}, "time_scale": scale});
         std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
@@ -1181,4 +1181,85 @@ fn an_idle_machine_starts_a_job_at_once() {
     let took = begun.elapsed();
     println!("took {took:?}");
     assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
+/// Joins as a machine that only exists in messages, and says how busy it is.
+fn pretend_machine(pool: &Pool, worker: usize, capacity: Value, load: Value) {
+    let name = pool.name(worker);
+    pool.send(&json!({"do": "join", "joins": 0, "worker": name, "capacity": capacity}));
+    pool.send(&json!({"do": "renew", "worker": name, "running": [], "load": load}));
+}
+
+fn load(busy: u32, ram: u32, disk: u32) -> Value {
+    json!({"busy_percent": busy, "ram_free_mb": ram, "disk_free_mb": disk})
+}
+
+#[test]
+fn a_job_goes_to_the_least_busy_machine_with_room() {
+    let pool = Pool::coordinator(&[], 1);
+    pool.set("disk_reserve_mb", 1000.into());
+    let mut pool = pool;
+    pool.kill_coordinator();
+    pool.restart_coordinator();
+    pool.wait("coordinator", |p| p.run(&["status"]).0);
+    let size = json!({"cores": 10, "ram_mb": 8000, "local": 10});
+    pretend_machine(&pool, 0, size.clone(), load(90, 8000, 9000));
+    pretend_machine(&pool, 1, size.clone(), load(20, 8000, 9000));
+    pretend_machine(&pool, 2, size.clone(), load(0, 100, 9000));
+    pretend_machine(&pool, 3, size, load(0, 8000, 900));
+    let place = |args: &[&str]| {
+        let job = pool.submit(&[args, &["--ram-mb", "500", "--", "true"]].concat());
+        let status = pool.run(&["status", &job]).1;
+        (0..4).find(|w| status.lines().next().unwrap().contains(&pool.name(*w)))
+    };
+    assert_eq!(place(&["--cores", "3"]), Some(1));
+    assert_eq!(place(&["--cores", "7"]), Some(1));
+    assert_eq!(place(&[]), Some(0), "a full machine was chosen");
+    let shown = pool.run(&["status"]).1;
+    assert!(shown.contains("90% busy, 8000 MB of memory"), "{shown}");
+}
+
+#[test]
+fn jobs_submitted_together_spread_over_idle_machines() {
+    let pool = Pool::coordinator(&[], 1);
+    for _ in 0..4 {
+        pool.submit(&["--", "true"]);
+    }
+    let size = json!({"cores": 4, "ram_mb": 8000, "local": 4});
+    for worker in 0..2 {
+        pretend_machine(&pool, worker, size.clone(), load(0, 8000, 9000));
+    }
+    for _ in 0..4 {
+        pool.submit(&["--", "true"]);
+    }
+    let shown = pool.run(&["status"]).1;
+    for worker in 0..2 {
+        let on = format!("placed on {}", pool.name(worker));
+        assert_eq!(shown.matches(&on).count(), 4, "{shown}");
+    }
+}
+
+#[test]
+fn a_job_can_name_its_machine() {
+    let pool = Pool::coordinator(&[], 1);
+    let small = json!({"cores": 1, "ram_mb": 8000, "local": 1});
+    let large = json!({"cores": 4, "ram_mb": 8000, "local": 4});
+    pretend_machine(&pool, 0, small, load(90, 8000, 9000));
+    pretend_machine(&pool, 1, large, load(0, 8000, 9000));
+    let name = pool.name(0);
+    let state = |job: &str| {
+        pool.run(&["status", job])
+            .1
+            .lines()
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let first = pool.submit(&["--on", &name, "--", "true"]);
+    assert!(state(&first).contains(&format!("placed on {name}")));
+    let second = pool.submit(&["--on", &name, "--", "true"]);
+    assert!(state(&second).contains("waiting"), "it went elsewhere");
+    let third = pool.submit(&["--on", &name, "--cores", "2", "--", "true"]);
+    assert!(state(&third).contains(&format!("too big for {name}")));
+    assert!(!pool.run(&["submit", "--on", "nowhere", "--", "true"]).0);
 }

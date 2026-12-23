@@ -11,6 +11,8 @@
   "suspect_after_heartbeats": 4,
   "hold_after_minutes": 60,
   "ram_reserve_mb": 2048,
+  "disk_reserve_mb": 5120,
+  "load_step_percent": 10,
   "default_job": { "cores": 1, "ram_mb": 1024, "vram_mb": 0 },
   "machines": {},
   "time_scale": 1
