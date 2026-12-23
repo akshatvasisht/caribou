@@ -187,7 +187,8 @@ impl Runner {
     /// A report that blames this machine, not the command, for an error if this machine is unwell.
     fn blame_machine(&self) -> Res<Option<Value>> {
         let gpu = self.job["booked"]["vram_mb"].as_u64() > Some(0);
-        let why = if disk_free_mb(&self.copy)? < self.settings.num("disk_reserve_mb")? {
+        let free = disk_free_mb(&self.copy).unwrap_or(u64::MAX);
+        let why = if free < self.settings.num("disk_reserve_mb")? {
             "its machine's disk is nearly full"
         } else if gpu && !gpu_answers() {
             "its machine's GPU does not answer"

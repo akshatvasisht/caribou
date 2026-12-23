@@ -675,7 +675,9 @@ impl Worker {
         let news = self.news.clone();
         std::thread::spawn(move || listen_for_news(settings, name, news));
         loop {
-            sleep(POLL);
+            if self.ready.is_empty() {
+                sleep(POLL);
+            }
             still_alive()?;
             self.stop_if_lease_ran_out()?;
             self.collect_finished()?;

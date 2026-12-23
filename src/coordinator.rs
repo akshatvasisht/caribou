@@ -390,7 +390,10 @@ impl Coordinator {
     }
 
     fn look_at_disk(&mut self) -> Res<()> {
-        let free = wire::disk_free_mb(&self.data)?;
+        let measured = wire::disk_free_mb(&self.data).inspect_err(|e| {
+            println!("disk not measured: {e}");
+        });
+        let free = measured.unwrap_or(u64::MAX);
         let full = free < self.settings.num("disk_reserve_mb")?;
         if full != self.full.swap(full, Ordering::Relaxed) {
             println!("{free} MB of disk is free");
