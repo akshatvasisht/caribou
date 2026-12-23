@@ -1243,6 +1243,12 @@ fn the_coordinator_comes_back_by_itself_even_with_a_broken_database() {
     pool.wait_for(&job, "completed");
     std::thread::sleep(Duration::from_secs(3));
     assert!(restarts("3"), "a healthy coordinator was restarted");
+
+    systemctl(&["stop", &pool.service()]);
+    pool.db().pragma_update(None, "user_version", 7).unwrap();
+    let out = pool.command(&["coordinator", "here"]).output().unwrap();
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(said.contains("another version"), "{said}");
 }
 
 #[test]

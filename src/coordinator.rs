@@ -165,15 +165,28 @@ fn same(a: &Value, b: &Value) -> bool {
         .all(|k| a[k] == b[k])
 }
 
-fn use_database(path: &Path) -> rusqlite::Result<Connection> {
+/// A number that changes with the schema, so that a database from another version is noticed.
+fn schema_number() -> i32 {
+    let mix = |sum: i32, byte| sum.wrapping_mul(31).wrapping_add(i32::from(byte));
+    SCHEMA.bytes().fold(1, mix)
+}
+
+fn use_database(path: &Path) -> Res<Connection> {
     let db = Connection::open(path)?;
+    let made_by: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let tables: i64 = db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
+    if tables > 0 && made_by != schema_number() {
+        let path = path.display();
+        return Err(format!("{path} is from another version of pool: move it away").into());
+    }
+    db.pragma_update(None, "user_version", schema_number())?;
     db.pragma_update(None, "journal_mode", "WAL")?;
     db.pragma_update(None, "synchronous", "FULL")?;
     db.execute_batch(SCHEMA)?;
     let found: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
     if found != "ok" {
         let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
-        return Err(rusqlite::Error::SqliteFailure(code, Some(found)));
+        return Err(rusqlite::Error::SqliteFailure(code, Some(found)).into());
     }
     Ok(db)
 }
@@ -184,8 +197,10 @@ fn open_database(data: &Path) -> Res<Connection> {
     let path = data.join("pool.db");
     use_database(&path).or_else(|e| {
         let broken = [ErrorCode::DatabaseCorrupt, ErrorCode::NotADatabase];
-        if !e.sqlite_error_code().is_some_and(|c| broken.contains(&c)) {
-            return Err(e.into());
+        let code = e.downcast_ref::<rusqlite::Error>();
+        let code = code.and_then(rusqlite::Error::sqlite_error_code);
+        if !code.is_some_and(|c| broken.contains(&c)) {
+            return Err(e);
         }
         let aside = data.join(format!("{BROKEN}{}", wire::now_ms(1)));
         println!("the database is broken: {e}");
@@ -196,7 +211,7 @@ fn open_database(data: &Path) -> Res<Connection> {
                 std::fs::rename(old, aside.join(name))?;
             }
         }
-        Ok(use_database(&path)?)
+        use_database(&path)
     })
 }
 
