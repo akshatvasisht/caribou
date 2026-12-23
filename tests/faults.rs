@@ -294,13 +294,13 @@ fn wait_for_saves(db: &rusqlite::Connection, saves: i64) {
     while last() < first + saves && begun.elapsed() < Duration::from_millis(500) {}
 }
 
-/// Records each start, and any moment two copies of a job overlap. Every fourth job fails once.
+/// Records each start, and any moment two copies of a job overlap. Every fourth job is killed once.
 fn tracked_script(pool: &Pool, seconds: f32) -> String {
     let dir = pool.dir.display().to_string();
     format!(
         "exec 9> {dir}/lock-$POOL_JOB; flock -n 9 || echo >> {dir}/overlap
          echo $POOL_JOB-$POOL_ATTEMPT >> {dir}/started; sleep {seconds}
-         test $((POOL_JOB % 4)) != 0 || test $POOL_ATTEMPT -ge 1"
+         test $((POOL_JOB % 4)) != 0 || test $POOL_ATTEMPT -ge 1 || kill -KILL $$"
     )
 }
 
@@ -374,14 +374,26 @@ fn cancel_stops_the_whole_job() {
 }
 
 #[test]
-fn a_job_that_always_fails_is_given_up() {
+fn a_job_that_is_always_killed_is_given_up() {
     let pool = Pool::start();
-    let job = pool.submit(&["--", "sh", "-c", "echo broken; exit 7"]);
+    let job = pool.submit(&["--", "sh", "-c", "kill -KILL $$"]);
     let status = pool.wait_for(&job, "gave up");
+    assert!(status.contains("fails: 3"), "{status}");
+}
+
+#[test]
+fn a_command_that_exits_with_an_error_is_finished() {
+    let pool = Pool::start();
+    let mark = pool.dir.join("ran");
+    let script = format!("echo >> {}; echo broken; exit 7", mark.display());
+    let job = pool.submit(&["--", "sh", "-c", &script]);
+    let status = pool.wait_for(&job, "failed");
     assert!(
-        status.contains("fails: 3") && status.contains("exit: 7"),
+        status.contains("exit: 7") && status.contains("tail: broken"),
         "{status}"
     );
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(lines(&mark), 1);
 }
 
 fn assert_history_gives_saved_state(pool: &Pool) {
@@ -447,7 +459,10 @@ fn a_large_job_is_not_starved_by_small_ones() {
 fn a_retried_job_keeps_its_place() {
     let pool = Pool::with(json!({"cores": 1}));
     let order = pool.dir.join("order");
-    let first = format!("echo first >> {}; test $POOL_ATTEMPT = 1", order.display());
+    let first = format!(
+        "echo first >> {}; test $POOL_ATTEMPT = 1 || kill -KILL $$",
+        order.display()
+    );
     let second = format!("echo second >> {}", order.display());
     pool.submit(&["--", "sh", "-c", &first]);
     let last = pool.submit(&["--", "sh", "-c", &second]);
@@ -520,8 +535,11 @@ fn a_job_over_its_memory_is_stopped_without_hurting_others() {
     let pool = Pool::with(json!({"cores": 2}));
     let neighbour = pool.submit(&["--", "sleep", "3"]);
     let greedy = pool.submit(&["--", "python3", "-c", "x = bytearray(300 * 1024 * 1024)"]);
-    let status = pool.wait_for(&greedy, "gave up");
-    assert!(status.contains("more memory than it booked"), "{status}");
+    let status = pool.wait_for(&greedy, "out of memory");
+    assert!(
+        status.contains("more memory than it booked (64 MB)") && status.contains("fails: 0"),
+        "{status}"
+    );
     assert!(pool.wait_for(&neighbour, "completed").contains("fails: 0"));
 }
 

@@ -189,10 +189,11 @@ impl Coordinator {
             params![next.to_string(), tx.last_insert_rowid()],
         )?;
         for id in items(&next["done"]).take(newly_closed) {
-            let outcome = if event["type"] == "complete" {
-                "completed"
-            } else {
-                "cancelled"
+            let outcome = match event["type"].as_str() {
+                Some("complete") if event["out_of_memory"] == true => "out of memory",
+                Some("complete") if event["exit"] == 0 => "completed",
+                Some("complete") => "failed",
+                _ => "cancelled",
             };
             tx.execute(
                 "UPDATE jobs SET closed = ?2, outcome = CASE WHEN ?3 = 'cancelled' AND fails >= ?4

@@ -316,20 +316,26 @@ impl Worker {
         let _ = std::fs::remove_file(self.log(attempt));
     }
 
-    fn report(&mut self, kind: &str, attempt: Attempt, exit: Option<i32>) {
+    fn report(&mut self, kind: &str, attempt: Attempt, exit: Option<i32>, out_of_memory: bool) {
         let report = json!({"do": kind, "worker": self.name, "job": attempt.0,
-            "attempt": attempt.1, "exit": exit});
+            "attempt": attempt.1, "exit": exit, "out_of_memory": out_of_memory});
         self.reports.push_back((attempt, report));
     }
 
-    fn note_memory_kill(&self, attempt: Attempt) -> Res<()> {
+    fn ran_out_of_memory(&self, attempt: Attempt) -> Res<bool> {
         let unit = self.unit(attempt);
-        if systemctl(&["show", "--property=Result", "--value", &unit])?.trim() == "oom-kill" {
-            let mut log = File::options().append(true).open(self.log(attempt))?;
-            writeln!(log, "pool: stopped for using more memory than it booked")?;
-            systemctl(&["reset-failed", &unit])?;
+        let show = |what: &str| systemctl(&["show", what, "--value", &unit]);
+        if show("--property=Result")?.trim() != "oom-kill" {
+            return Ok(false);
         }
-        Ok(())
+        let booked = show("--property=MemoryMax")?.trim().parse::<u64>()? >> 20;
+        let mut log = File::options().append(true).open(self.log(attempt))?;
+        writeln!(
+            log,
+            "pool: stopped for using more memory than it booked ({booked} MB)"
+        )?;
+        systemctl(&["reset-failed", &unit])?;
+        Ok(true)
     }
 
     fn collect_finished(&mut self) -> Res<()> {
@@ -341,9 +347,11 @@ impl Worker {
         }
         for (attempt, status) in finished {
             self.stop(vec![attempt])?;
-            self.note_memory_kill(attempt)?;
-            let kind = if status.success() { "complete" } else { "fail" };
-            self.report(kind, attempt, Some(status.code().unwrap_or(-1)));
+            let out_of_memory = self.ran_out_of_memory(attempt)?;
+            let ended_by_itself = out_of_memory || status.code().is_some();
+            let kind = if ended_by_itself { "complete" } else { "fail" };
+            let exit = status.code().unwrap_or(-1);
+            self.report(kind, attempt, Some(exit), out_of_memory);
         }
         Ok(())
     }
@@ -401,7 +409,8 @@ impl Worker {
         if self.lease.elapsed(self.scale)? >= self.setting("workerLease")? {
             let lost: Vec<Attempt> = self.running.keys().copied().collect();
             self.stop(lost.clone())?;
-            lost.into_iter().for_each(|a| self.report("fail", a, None));
+            lost.into_iter()
+                .for_each(|a| self.report("fail", a, None, false));
             self.ready.clear();
         }
         Ok(())
