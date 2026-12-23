@@ -258,8 +258,9 @@ impl Worker {
         sleep(self.settings.pause());
     }
 
+    /// Leaves most of `stopTime` for the one request that may be timing out when the lease ends.
     fn grace(&self) -> Duration {
-        Duration::from_millis(self.config["stopTime"].as_u64().unwrap_or(0) / self.scale / 2)
+        Duration::from_millis(self.config["stopTime"].as_u64().unwrap_or(0) / self.scale / 3)
     }
 
     fn stop_units(
@@ -593,6 +594,15 @@ impl Worker {
         Ok(())
     }
 
+    fn send_new_output(&mut self) -> Contact {
+        for attempt in self.running.keys().copied().collect::<Vec<_>>() {
+            if self.send_output(attempt).is_err() {
+                return Contact::Lost;
+            }
+        }
+        Contact::Fine
+    }
+
     fn send_reports(&mut self) -> Contact {
         while let Some((attempt, report)) = self.reports.front().cloned() {
             match self.send_rest_of_output(attempt) {
@@ -704,13 +714,11 @@ impl Worker {
             if self.owner.load(Ordering::Relaxed) != self.joined_with_owner {
                 self.join()?;
             }
-            for attempt in self.running.keys().copied().collect::<Vec<_>>() {
-                if self.send_output(attempt).is_err() {
-                    break;
-                }
-            }
-            let contact = match self.send_reports() {
-                Contact::Fine => self.heartbeat()?,
+            let contact = match self.send_new_output() {
+                Contact::Fine => match self.send_reports() {
+                    Contact::Fine => self.heartbeat()?,
+                    other => other,
+                },
                 other => other,
             };
             match contact {

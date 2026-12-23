@@ -14,6 +14,8 @@ and 0 on rented ones. -/
 def kinds : List String := ["cores", "ram_mb", "vram_mb", "bandwidth_mbps", "disk_mb", "local"]
 
 abbrev Kind := Fin kinds.length
+def cores : Kind := ⟨kinds.idxOf "cores", by decide⟩
+def vram : Kind := ⟨kinds.idxOf "vram_mb", by decide⟩
 
 -- All times in milliseconds.
 /-- A worker that has gone this long without a heartbeat reply kills its own jobs. -/

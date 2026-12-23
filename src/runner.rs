@@ -162,6 +162,14 @@ impl Runner {
 
     fn run(&self) -> Res<Value> {
         let scope = Arc::new(Scope::own()?);
+        let peak = Arc::new(AtomicU64::new(0));
+        let (sampled, scope_again) = (peak.clone(), scope.clone());
+        std::thread::spawn(move || {
+            loop {
+                sampled.fetch_max(scope_again.memory(), Ordering::Relaxed);
+                std::thread::sleep(SAMPLE);
+            }
+        });
         self.fetch()?;
         if let Some(status) = self.set_up()? {
             let killed = scope.number("memory.events", "oom_kill") > 0;
@@ -177,14 +185,6 @@ impl Runner {
             .filter_map(Value::as_str)
             .collect();
 
-        let peak = Arc::new(AtomicU64::new(0));
-        let (sampled, scope_again) = (peak.clone(), scope.clone());
-        std::thread::spawn(move || {
-            loop {
-                sampled.fetch_max(scope_again.memory(), Ordering::Relaxed);
-                std::thread::sleep(SAMPLE);
-            }
-        });
         let started = SystemTime::now();
         let (begun, cpu) = (Instant::now(), scope.number("cpu.stat", "usage_usec"));
         let (busy, total) = machine_time();

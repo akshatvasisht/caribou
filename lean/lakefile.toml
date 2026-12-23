@@ -6,7 +6,7 @@ warningAsError = true   # `sorry` is a warning, so this makes it fail the build
 
 [[lean_lib]]
 name = "PoolLib"
-roots = ["Kernel", "Perf", "Config", "Audit"]
+roots = ["Kernel", "Perf", "Order", "Closed", "Config", "Audit"]
 
 [[lean_exe]]
 name = "poolkernel"

@@ -53,9 +53,6 @@ fn insist(settings: &Settings, request: &Value) -> Res<Value> {
 fn submit(settings: &Settings, args: &[String]) -> Res<(Value, Value)> {
     let split = args.iter().position(|a| a == "--").ok_or(USAGE)?;
     let mut needs = json!({});
-    for (_, kind) in NEEDS {
-        needs[kind] = settings.num(&format!("default_job.{kind}"))?.into();
-    }
     let mut out = Vec::new();
     let mut machine = Value::Null;
     for pair in args[..split].chunks(2) {

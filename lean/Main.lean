@@ -1,5 +1,7 @@
 import Lean.Data.Json
 import Config
+import Order
+import Closed
 
 /-!
 # The kernel as a program
@@ -49,18 +51,35 @@ instance : ToJson (Alloc Kind) := ⟨fun a => .mkObj
   [("spec", toJson a.spec), ("parts", toJson a.parts)]⟩
 instance : FromJson (Alloc Kind) := ⟨fun j => do return ⟨← get j "spec", ← get j "parts"⟩⟩
 
-instance : ToJson (State Kind) := ⟨fun s => .mkObj
+/-- What is saved between events: every job number below `next` was used, and the closed jobs are
+left out, which `Closed.lean` proves safe. -/
+structure Saved where
+  state : State Kind := .empty
+  next : Nat := 0
+
+instance : ToJson Saved := ⟨fun ⟨s, next⟩ => .mkObj
   [("nodes", toJson s.nodes), ("queue", toJson s.queue), ("alloc", toJson s.alloc),
-   ("done", toJson s.done), ("clock", toJson s.clock)]⟩
-instance : FromJson (State Kind) := ⟨fun j => do
-  return ⟨← get j "nodes", ← get j "queue", ← get j "alloc", ← get j "done", ← get j "clock"⟩⟩
+   ("next", toJson next), ("clock", toJson s.clock)]⟩
+instance : FromJson Saved := ⟨fun j => do
+  return ⟨⟨← get j "nodes", ← get j "queue", ← get j "alloc", [], ← get j "clock"⟩, ← get j "next"⟩⟩
+
+instance : FromJson Ask := ⟨fun j => do
+  return ⟨← get j "job", ← get j "who", ← get j "since", ← get j "overdue", ← get j "only",
+    ← get j "runs"⟩⟩
+instance : FromJson (Seen Kind) := ⟨fun j => do
+  return ⟨← get j "node", ← get j "busy", ← get j "free"⟩⟩
+instance : FromJson (Facts Kind) := ⟨fun j => do
+  return ⟨← get j "asks", ← get j "placed", ← get j "seen", Config.cores, Config.vram,
+    ← get j "step", ← get j "margin"⟩⟩
 
 /-- Every request advances the clock first, so an expired lease can never be renewed. -/
-def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind) := do
-  let s := step coordinatorLease s (.tick now)
-  let run (e : Event Kind) : Except String (State Kind) := return step coordinatorLease s e
+def apply (now : Nat) (saved : Saved) (j : Json) : Except String Saved := do
+  let s := step coordinatorLease saved.state (.tick now)
+  let run (e : Event Kind) : Except String Saved := do
+    unless isNew saved.next e do throw s!"job numbers must go up, and {saved.next} is next"
+    return ⟨step coordinatorLease s e, nextAfter saved.next e⟩
   match ← (get j "type" : Except String String) with
-  | "tick" => return s
+  | "tick" => return { saved with state := s }
   | "submit" => run (.submit (← get j "job"))
   | "cancel" => run (.cancel (← get j "job"))
   | "join" => run (.join (← get j "node"))
@@ -72,7 +91,7 @@ def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind) :
   | "place" => run (.place (← get j "job") (← get j "split"))
   | "complete" => run (.complete (← get j "job") (← get j "attempt"))
   | "fail" => run (.fail (← get j "job") (← get j "attempt"))
-  | "fill" => return fill coordinatorLease (← get j "plan") s
+  | "fill" => return { saved with state := fill coordinatorLease (← get j "facts") s }
   | t => throw s!"unknown event {t}"
 
 /-- `pick` over a list of costs, returning the position of the winner. -/
@@ -103,10 +122,15 @@ def handle (j : Json) : Except String Json := do
     let r := split (← get p "layers") (← ms.mapM (get · "perLayer")) (← ms.mapM (get · "fixed"))
       (← ms.mapM (get · "maxLayers")) (← get p "stream")
     return .mkObj [("layers", toJson (r.map (·.1))), ("cost", toJson (r.map (·.2)))]
-  let s : State Kind ← match j.getObjVal? "state" with
-    | .ok .null | .error _ => pure State.empty
+  let saved : Saved ← match j.getObjVal? "state" with
+    | .ok .null | .error _ => pure {}
     | .ok v => fromJson? v
-  return .mkObj [("state", toJson (← apply (← get j "now") s (← j.getObjVal? "event")))]
+  let event ← j.getObjVal? "event"
+  let now ← apply (← get j "now") saved event
+  let told ← match (get event "facts" : Except String (Facts Kind)) with
+    | .ok f => pure [("promise", toJson (promise f now.state)), ("tooBig", toJson (tooBig f now.state))]
+    | .error _ => pure []
+  return .mkObj ([("state", toJson now), ("closed", toJson now.state.done)] ++ told)
 
 partial def loop (i o : IO.FS.Stream) : IO Unit := do
   let line ← i.getLine

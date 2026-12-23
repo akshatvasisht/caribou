@@ -876,11 +876,6 @@ def tryJob (L j : Nat) : List Nat → State ι → State ι
   | n :: ns, s =>
     if j ∈ (placeOn L s j n).queue.map (·.id) then tryJob L j ns s else placeOn L s j n
 
-/-- The planner's order: jobs most important first, each with its machines most preferred first. -/
-def fill (L : Nat) : List (Nat × List Nat) → State ι → State ι
-  | [], s => s
-  | (j, ns) :: rest, s => fill L rest (tryJob L j ns s)
-
 theorem queue_unique {s : State ι} (h : Inv s) {a b : Spec ι} (ha : a ∈ s.queue) (hb : b ∈ s.queue)
     (e : a.id = b.id) : a = b := by
   have hi := h.ids
@@ -968,15 +963,6 @@ theorem tryJob_mono (L j : Nat) : ∀ (ns : List Nat) (s : State ι),
     · exact tryJob_mono L j ns s
     · exact placeOn_mono L s j n
 
-theorem fill_mono (L : Nat) : ∀ (plan : List (Nat × List Nat)) (s : State ι),
-    (fill L plan s).nodes = s.nodes ∧ (fill L plan s).queue.Sublist s.queue ∧
-    s.alloc.Sublist (fill L plan s).alloc
-  | [], s => ⟨rfl, .refl _, .refl _⟩
-  | (j, ns) :: rest, s => by
-    have h1 := tryJob_mono L j ns s
-    have h2 := fill_mono L rest (tryJob L j ns s)
-    exact ⟨h2.1.trans h1.1, h2.2.1.trans h1.2.1, h1.2.2.trans h2.2.2⟩
-
 theorem tryJob_inv (L : Nat) (hL : 0 < L) (j : Nat) :
     ∀ (ns : List Nat) (s : State ι), Inv s → Inv (tryJob L j ns s)
   | [], _, h => h
@@ -984,12 +970,6 @@ theorem tryJob_inv (L : Nat) (hL : 0 < L) (j : Nat) :
     unfold tryJob; split
     · exact tryJob_inv L hL j ns s h
     · exact placeOn_inv h L hL j n
-
-/-- Filling is safe for any plan. -/
-theorem fill_inv (L : Nat) (hL : 0 < L) :
-    ∀ (plan : List (Nat × List Nat)) (s : State ι), Inv s → Inv (fill L plan s)
-  | [], _, h => h
-  | (j, ns) :: rest, s, h => fill_inv L hL rest _ (tryJob_inv L hL j ns s h)
 
 theorem Fits.anti {s s' : State ι} {q : Spec ι} {nd : Node ι} (ha : s.alloc.Sublist s'.alloc)
     (h : Fits s' q nd) : Fits s q nd :=
@@ -1013,22 +993,6 @@ theorem tryJob_blocked (L j : Nat) {s : State ι} (h : Inv s) :
       · exact tryJob_blocked L q.id h ns q hq rfl nd hnd hm hup
     · rw [ite_eq_right hs] at hq
       exact absurd (List.mem_map.mpr ⟨q, hq, rfl⟩) hs
-
-/-- **Nothing usable is left idle.** After filling, any planned job that is still waiting fits on
-none of the available machines the planner offered it. -/
-theorem fill_leaves_nothing_idle (L : Nat) (hL : 0 < L) :
-    ∀ (plan : List (Nat × List Nat)) (s : State ι), Inv s → ∀ x ∈ plan,
-      ∀ q ∈ (fill L plan s).queue, q.id = x.1 →
-      ∀ nd ∈ s.nodes, nd.id ∈ x.2 → nd.mode = Mode.up → ¬ Fits (fill L plan s) q nd
-  | [], _, _, x, hx, _, _, _, _, _, _, _ => by simp at hx
-  | (j, ns) :: rest, s, h, x, hx, q, hq, hqx, nd, hnd, hmem, hup => by
-    have h1 := tryJob_mono L j ns s
-    have h2 := fill_mono L rest (tryJob L j ns s)
-    rcases List.mem_cons.mp hx with rfl | hx
-    · intro hf
-      exact tryJob_blocked L _ h ns q (h2.2.1.subset hq) hqx nd hnd hmem hup (hf.anti h2.2.2)
-    · exact fill_leaves_nothing_idle L hL rest _ (tryJob_inv L hL j ns s h) x hx q hq hqx nd
-        (by rw [h1.1]; exact hnd) hmem hup
 
 end main
 end Pool

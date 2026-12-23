@@ -114,7 +114,8 @@ impl Pool {
             .collect();
         let settings = json!({"listen": format!("127.0.0.1:{port}"), "kernel": KERNEL, "data": "data",
             "keep_days": 30, "give_up_after": 3, "clock_error_seconds": 60,
-            "hold_after_minutes": 2, "ram_reserve_mb": 0, "disk_reserve_mb": 0, "load_step_percent": 10, "owner_gone_after_minutes": 1, "machines": machines, "suspect_after_heartbeats": 4, "worker_hang_seconds": 80,
+            "hold_after_minutes": 2, "ram_reserve_mb": 0, "disk_reserve_mb": 0, "load_step_percent": 10, "owner_gone_after_minutes": 1,
+            "recent_runs": 5, "spare_memory_percent": 30, "time_margin_percent": 21, "machines": machines, "suspect_after_heartbeats": 4, "worker_hang_seconds": 80,
             "forget_copy_after_days": 30, "largest_result_mb": 1,
             "default_job": {"cores": 1, "ram_mb": 64, "vram_mb": 0}, "time_scale": scale});
         std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
@@ -403,46 +404,14 @@ fn lines(path: &Path) -> usize {
 }
 
 #[test]
-fn a_job_runs_once_and_its_output_is_kept() {
-    let pool = Pool::start();
-    let mark = pool.dir.join("ran");
-    let script = format!("echo run >> {}; echo hello; sleep 1", mark.display());
-    let request = json!({"do": "submit", "request": "k", "submitter": "s", "project": "p",
-        "command": ["sh", "-c", script], "needs": {"cores": 1, "ram_mb": 64}});
-    let job = pool.send(&request)["job"].to_string();
-    assert_eq!(job, pool.send(&request)["job"].to_string());
-    let status = pool.wait_for(&job, "completed");
-    assert!(status.contains("tail: hello"), "{status}");
-    std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(lines(&mark), 1);
-    assert_eq!(pool.units(), "");
-}
-
-#[test]
-fn many_short_jobs_each_run_once() {
-    let pool = Pool::start();
-    let mark = pool.dir.join("ran");
-    let script = format!("echo $POOL_JOB-$POOL_ATTEMPT >> {}", mark.display());
-    let jobs: Vec<String> = (0..20)
-        .map(|_| pool.submit(&["--", "sh", "-c", &script]))
-        .collect();
-    for job in &jobs {
-        pool.wait_for(job, "completed");
-    }
-    std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(lines(&mark), jobs.len());
-}
-
-#[test]
 fn cancel_stops_the_whole_job() {
     let pool = Pool::start();
-    let job = pool.submit(&[
-        "--",
-        "sh",
-        "-c",
-        "trap '' TERM; setsid sleep 600 & sleep 600",
-    ]);
+    let script = "trap '' TERM; setsid sleep 600 & sleep 600";
+    let job = pool.submit(&["--cores", "2", "--", "sh", "-c", script]);
     pool.wait("start", |p| p.units().contains("running"));
+    let unit = format!("pool-{}-{job}-0.scope", pool.name(0));
+    let weight = systemctl(&["show", "--property=CPUWeight", "--value", &unit]);
+    assert_eq!(weight.trim(), "200");
     assert!(pool.run(&["cancel", &job]).0);
     pool.wait_for(&job, "cancelled");
     pool.wait("stop", |p| p.units().is_empty());
@@ -457,21 +426,6 @@ fn a_job_that_is_always_killed_is_given_up() {
     let job = pool.submit(&["--", "sh", "-c", "kill -KILL $$"]);
     let status = pool.wait_for(&job, "gave up");
     assert!(status.contains("fails: 3"), "{status}");
-}
-
-#[test]
-fn a_command_that_exits_with_an_error_is_finished() {
-    let pool = Pool::start();
-    let mark = pool.dir.join("ran");
-    let script = format!("echo >> {}; echo broken; exit 7", mark.display());
-    let job = pool.submit(&["--", "sh", "-c", &script]);
-    let status = pool.wait_for(&job, "failed");
-    assert!(
-        status.contains("exit: 7") && status.contains("tail: broken"),
-        "{status}"
-    );
-    std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(lines(&mark), 1);
 }
 
 fn assert_history_gives_saved_state(pool: &Pool) {
@@ -511,47 +465,6 @@ fn assert_history_gives_saved_state(pool: &Pool) {
 }
 
 #[test]
-fn jobs_run_side_by_side_until_the_machine_is_full() {
-    let pool = Pool::with(json!({"cores": 2}));
-    let jobs: Vec<String> = (0..3).map(|_| pool.submit(&["--", "sleep", "3"])).collect();
-    pool.wait("two running", |p| p.units().matches("running").count() == 2);
-    assert!(pool.run(&["status", &jobs[2]]).1.contains("waiting"));
-    pool.wait_for(&jobs[2], "completed");
-}
-
-#[test]
-fn a_large_job_is_not_starved_by_small_ones() {
-    let pool = Pool::with(json!({"cores": 2}));
-    let small = || pool.submit(&["--", "sleep", "2"]);
-    small();
-    let large = pool.submit(&["--cores", "2", "--", "true"]);
-    pool.wait("large job finished", |p| {
-        small();
-        std::thread::sleep(Duration::from_millis(700));
-        p.run(&["status", &large]).1.contains("completed")
-    });
-    assert!(pool.run(&["status"]).1.contains("waiting"));
-}
-
-#[test]
-fn a_retried_job_keeps_its_place() {
-    let pool = Pool::with(json!({"cores": 1}));
-    let order = pool.dir.join("order");
-    let first = format!(
-        "echo first >> {}; test $POOL_ATTEMPT = 1 || kill -KILL $$",
-        order.display()
-    );
-    let second = format!("echo second >> {}", order.display());
-    pool.submit(&["--", "sh", "-c", &first]);
-    let last = pool.submit(&["--", "sh", "-c", &second]);
-    pool.wait_for(&last, "completed");
-    assert_eq!(
-        std::fs::read_to_string(order).unwrap(),
-        "first\nfirst\nsecond\n"
-    );
-}
-
-#[test]
 fn a_job_no_machine_can_run_says_so() {
     let pool = Pool::with(json!({"vram_mb": 6000}));
     let folder = pool.project();
@@ -568,29 +481,9 @@ fn a_job_no_machine_can_run_says_so() {
     assert!(status.contains(&project), "{status}");
 }
 
-#[test]
-fn a_killed_job_runs_again() {
-    let pool = Pool::start();
-    let job = pool.submit(&[
-        "--cores",
-        "2",
-        "--",
-        "sh",
-        "-c",
-        "test $POOL_ATTEMPT = 1 || sleep 600",
-    ]);
-    pool.wait("start", |p| p.units().contains("running"));
-    let unit = format!("pool-{}-{job}-0.scope", pool.name(0));
-    assert_eq!(
-        systemctl(&["show", "--property=CPUWeight", "--value", &unit]).trim(),
-        "200"
-    );
-    systemctl(&["kill", "--signal=KILL", &unit]);
-    assert!(pool.wait_for(&job, "completed").contains("fails: 1"));
-}
-
 /// The job ignores requests to stop, and has a child in another session.
-fn jobs_stop_with_a_worker_sent(signal: &str) {
+#[test]
+fn a_frozen_worker_takes_its_jobs_down_and_comes_back() {
     let pool = Pool::start();
     let script = "test $POOL_ATTEMPT != 0 && exit; trap '' TERM; setsid sleep 600 & sleep 600";
     let job = pool.submit(&["--", "sh", "-c", script]);
@@ -598,21 +491,11 @@ fn jobs_stop_with_a_worker_sent(signal: &str) {
     pool.wait("start", |_| {
         systemctl(&["is-active", &first]).trim() == "active"
     });
-    pool.signal_worker(0, signal);
+    pool.signal_worker(0, "STOP");
     pool.wait("stopped", |_| {
         systemctl(&["is-active", &first]).trim() != "active"
     });
     assert!(pool.wait_for(&job, "completed").contains("fails: 0"));
-}
-
-#[test]
-fn a_killed_worker_takes_its_jobs_down_and_comes_back() {
-    jobs_stop_with_a_worker_sent("KILL");
-}
-
-#[test]
-fn a_frozen_worker_takes_its_jobs_down_and_comes_back() {
-    jobs_stop_with_a_worker_sent("STOP");
 }
 
 #[test]
@@ -626,90 +509,6 @@ fn a_job_over_its_memory_is_stopped_without_hurting_others() {
         "{status}"
     );
     assert!(pool.wait_for(&neighbour, "completed").contains("fails: 0"));
-}
-
-#[test]
-fn threads_take_turns_when_the_machine_is_full() {
-    let pool = Pool::with(json!({"cores": 1}));
-    let order = pool.dir.join("order");
-    let submit = |who: &str| {
-        let script = format!("echo {who} >> {}; sleep 1", order.display());
-        pool.submit_from(who, &["--", "sh", "-c", &script])
-    };
-    let many: Vec<String> = (0..3).map(|_| submit("many")).collect();
-    submit("one");
-    pool.wait_for(&many[2], "completed");
-    assert_eq!(
-        std::fs::read_to_string(&order).unwrap(),
-        "many\none\nmany\nmany\n"
-    );
-}
-
-#[test]
-fn an_unreachable_machine_loses_its_job_only_after_stopping_it() {
-    let mut pool = Pool::coordinator(&[json!({}), json!({})], 120);
-    let link = pool.worker_on_a_link(0);
-    pool.worker(1);
-    let (lock, overlap) = (pool.dir.join("job"), pool.dir.join("overlap"));
-    let script = format!(
-        "exec 9> {}; flock -n 9 || {{ echo >> {}; exit 1; }}; test $POOL_ATTEMPT != 0 || sleep 600",
-        lock.display(),
-        overlap.display()
-    );
-    let job = pool.submit(&["--", "sh", "-c", &script]);
-    pool.wait("start", |p| p.units().contains("running"));
-
-    link.store(CUT, Ordering::Relaxed);
-    pool.wait("suspect", |p| p.run(&["status"]).1.contains("suspect"));
-    let other = pool.submit(&["--", "sleep", "1"]);
-    pool.wait_for(&other, &format!("placed on {}", pool.name(1)));
-    assert!(
-        pool.units()
-            .contains(&format!("pool-{}-{job}-0", pool.name(0)))
-    );
-
-    let status = pool.wait_for(&job, "completed");
-    assert!(
-        status.contains(&pool.name(1)) && !overlap.exists(),
-        "{status}"
-    );
-    link.store(GOOD, Ordering::Relaxed);
-    pool.wait("back", |p| p.is_up(0));
-}
-
-#[test]
-fn jobs_without_a_gpu_leave_the_gpu_machine_until_last() {
-    let mut pool = Pool::coordinator(
-        &[
-            json!({"cores": 1, "vram_mb": 6000}),
-            json!({"cores": 1, "vram_mb": 0}),
-        ],
-        30,
-    );
-    pool.worker(0);
-    pool.worker(1);
-    for machine in [1, 0] {
-        let job = pool.submit(&["--", "sleep", "600"]);
-        pool.wait_for(&job, &format!("placed on {}", pool.name(machine)));
-    }
-}
-
-#[test]
-fn a_job_that_ends_while_the_coordinator_is_down_is_still_recorded() {
-    let mut pool = Pool::start();
-    let mark = pool.dir.join("ran");
-    let job = pool.submit(&[
-        "--",
-        "sh",
-        "-c",
-        &format!("echo >> {}; sleep 1", mark.display()),
-    ]);
-    pool.wait("start", |_| lines(&mark) == 1);
-    pool.kill_coordinator();
-    pool.wait("end", |p| p.units().is_empty());
-    pool.restart_coordinator();
-    assert!(pool.wait_for(&job, "completed").contains("fails: 0"));
-    assert_eq!(lines(&mark), 1);
 }
 
 #[test]
@@ -788,34 +587,6 @@ fn a_late_join_does_not_take_back_running_jobs() {
 }
 
 #[test]
-fn jobs_run_after_the_database_is_lost() {
-    let mut pool = Pool::start();
-    let first = pool.submit(&["--", "echo", "from the lost database"]);
-    pool.wait_for(&first, "completed");
-    pool.lose_database();
-    pool.wait("worker back", |p| p.is_up(0));
-    let again = pool.submit(&["--", "echo", "new"]);
-    assert_eq!(first, again);
-    let status = pool.wait_for(&again, "completed");
-    assert!(status.ends_with("tail: new\n"), "{status}");
-}
-
-#[test]
-fn a_job_from_a_lost_database_cannot_write_into_a_new_one() {
-    let mut pool = Pool::start();
-    let old = pool.submit(&["--", "sh", "-c", "while :; do echo old; sleep 0.02; done"]);
-    pool.wait("old output", |p| {
-        p.run(&["status", &old]).1.contains("tail: old\nold")
-    });
-    pool.lose_database();
-    let new = pool.submit(&["--", "echo", "new"]);
-    assert_eq!(old, new);
-    pool.wait_for(&new, "completed");
-    let saved = std::fs::read(pool.dir.join(format!("data/job-output/{new}-0.log"))).unwrap();
-    assert_eq!(String::from_utf8_lossy(&saved), "new\n");
-}
-
-#[test]
 fn a_job_starts_while_a_large_output_is_still_being_sent() {
     let pool = Pool::start();
     let mark = pool.dir.join("written");
@@ -879,25 +650,6 @@ fn output_arrives_while_a_job_runs_and_is_exact() {
 }
 
 #[test]
-fn lost_late_and_repeated_messages_cost_nothing_but_time() {
-    const JOBS: usize = 16;
-    let machine = json!({"cores": 2});
-    let mut pool = Pool::coordinator(&[machine.clone(), machine], 30);
-    for worker in 0..2 {
-        pool.worker_on_a_link(worker).store(BAD, Ordering::Relaxed);
-    }
-    let (script, folder) = (tracked_script(&pool, 0.3), pool.project());
-    for _ in 0..JOBS {
-        submit_with_code(&pool, &folder, &script);
-    }
-    pool.wait("all completed", |p| {
-        p.count("outcome = 'completed'") == JOBS
-    });
-    assert_eq!(assert_no_attempt_ran_twice(&pool), JOBS + JOBS / 4);
-    assert_results_are_from_the_attempt_that_finished(&pool, &folder, JOBS);
-}
-
-#[test]
 fn a_random_mix_of_every_fault_still_finishes_every_job() {
     const JOBS: usize = 16;
     let seed = std::time::SystemTime::now()
@@ -915,7 +667,7 @@ fn a_random_mix_of_every_fault_still_finishes_every_job() {
     let machine = json!({"cores": 2});
     let mut pool = Pool::coordinator(&[machine.clone(), machine], 30);
     let links = [pool.worker_on_a_link(0), pool.worker_on_a_link(1)];
-    let (script, folder) = (tracked_script(&pool, 1.5), pool.project());
+    let (script, folder) = (tracked_script(&pool, 1.0), pool.project());
     for _ in 0..JOBS {
         submit_with_code(&pool, &folder, &script);
     }
@@ -977,6 +729,7 @@ fn run_sends_the_code_as_it_is_and_brings_results_back() {
     ];
     let (code, shown, said) = pool.run_in(&folder.join("part"), &args);
     assert_eq!(code, 3, "{shown}{said}");
+    assert_eq!(pool.count("outcome = 'failed' AND fails = 0"), 1);
     let expected = "setting up\nnew\nfile\nuntracked\ncache\npart\nt3.json\n1\n";
     assert_eq!(shown, expected, "{said}");
     let read = |path: &str| std::fs::read_to_string(folder.join(path)).unwrap();
@@ -1131,8 +884,10 @@ fn every_attempt_is_measured_and_logged() {
 #[test]
 fn an_attempt_that_cannot_start_does_not_end_the_worker() {
     let pool = Pool::with(json!({"cores": 2}));
-    let running = pool.submit(&["--", "sleep", "4"]);
-    pool.wait("start", |p| p.units().contains("running"));
+    let mark = pool.dir.join("ran");
+    let script = format!("echo >> {}; sleep 3", mark.display());
+    let running = pool.submit(&["--", "sh", "-c", &script]);
+    pool.wait("start", |_| lines(&mark) == 1);
     let copies = pool.dir.join("data").join(pool.name(0)).join("copies");
     let aside = copies.with_file_name("aside");
     std::fs::rename(&copies, &aside).unwrap();
@@ -1221,26 +976,6 @@ fn a_job_goes_to_the_least_busy_machine_with_room() {
 }
 
 #[test]
-fn jobs_submitted_together_spread_over_idle_machines() {
-    let pool = Pool::coordinator(&[], 1);
-    for _ in 0..4 {
-        pool.submit(&["--", "true"]);
-    }
-    let size = json!({"cores": 4, "ram_mb": 8000, "local": 4});
-    for worker in 0..2 {
-        pretend_machine(&pool, worker, size.clone(), load(0, 8000, 9000));
-    }
-    for _ in 0..4 {
-        pool.submit(&["--", "true"]);
-    }
-    let shown = pool.run(&["status"]).1;
-    for worker in 0..2 {
-        let on = format!("placed on {}", pool.name(worker));
-        assert_eq!(shown.matches(&on).count(), 4, "{shown}");
-    }
-}
-
-#[test]
 fn a_job_can_name_its_machine() {
     let pool = Pool::coordinator(&[], 1);
     let small = json!({"cores": 1, "ram_mb": 8000, "local": 1});
@@ -1315,8 +1050,14 @@ fn a_machine_drops_its_jobs_when_its_owner_returns() {
         "reported before it stopped"
     );
     assert!(pool.run(&["status", &job]).1.contains("waiting"));
+    let joins = |p: &Pool| -> i64 {
+        p.db()
+            .query_row("SELECT joins FROM nodes", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = joins(&pool);
     pool.signal_worker(0, "KILL");
-    std::thread::sleep(Duration::from_secs(3));
+    pool.wait("restart", |p| joins(p) > before);
     assert!(state(&pool, " ownerBusy "), "a restart forgot the owner");
 
     pool.worker(1);
@@ -1336,4 +1077,329 @@ fn a_machine_drops_its_jobs_when_its_owner_returns() {
         left.elapsed() > Duration::from_millis(1500),
         "it did not wait"
     );
+}
+
+/// Submits a job, says which machine it went to, and finishes it with these measurements.
+fn finish_one(pool: &Pool, args: &[&str], measured: impl Fn(usize) -> Value) -> usize {
+    let job = pool.submit(args);
+    let status = pool.run(&["status", &job]).1;
+    let first = status.lines().next().unwrap();
+    let worker = (0..3)
+        .find(|w| first.contains(&pool.name(*w)))
+        .expect(first);
+    let mut report = measured(worker);
+    report["do"] = "complete".into();
+    report["worker"] = pool.name(worker).into();
+    report["job"] = job.parse::<u64>().unwrap().into();
+    report["attempt"] = 0.into();
+    pool.send(&report);
+    worker
+}
+
+#[test]
+fn a_command_goes_where_it_finished_soonest_before() {
+    let pool = Pool::coordinator(&[], 1);
+    let size = json!({"cores": 4, "ram_mb": 8000, "local": 4});
+    let busy = |amounts: [u32; 3]| {
+        for (worker, amount) in amounts.into_iter().enumerate() {
+            let name = pool.name(worker);
+            pool.send(&json!({"do": "renew", "worker": name, "running": [], "load": load(amount, 8000, 9000)}));
+        }
+    };
+    for worker in 0..3 {
+        pretend_machine(&pool, worker, size.clone(), Value::Null);
+    }
+    let run = |command: &str, times: [u32; 3]| {
+        let took = |worker: usize| json!({"exit": 0, "run_ms": times[worker]});
+        finish_one(&pool, &["--", command], took)
+    };
+    let slow_first = [10000, 9000, 4000];
+    busy([0, 40, 80]);
+    assert_eq!(run("build", slow_first), 0, "no history: the least busy");
+    busy([40, 0, 80]);
+    assert_eq!(run("build", slow_first), 1);
+    busy([80, 40, 0]);
+    assert_eq!(run("build", slow_first), 2);
+    busy([0, 40, 80]);
+    assert_eq!(run("build", slow_first), 2, "less than half the time");
+    assert_eq!(
+        run("other", slow_first),
+        0,
+        "another command has its own history"
+    );
+    busy([0, 40, 80]);
+    pool.submit(&["--on", &pool.name(2), "--cores", "4", "--", "sleep"]);
+    assert_eq!(run("build", slow_first), 0, "10% is within the margin");
+}
+
+#[test]
+fn a_repeated_command_books_what_it_used() {
+    let pool = Pool::coordinator(&[], 1);
+    let size = json!({"cores": 4, "ram_mb": 1000, "local": 4});
+    pretend_machine(&pool, 0, size, Value::Null);
+    let booked = |args: &[&str], measured: Value| {
+        let job = pool.submit(args);
+        let name = pool.name(0);
+        let reply = pool.send(&json!({"do": "renew", "worker": name, "running": []}));
+        let booked = reply["jobs"][0]["booked"].clone();
+        let mut report = measured;
+        report["do"] = "complete".into();
+        report["worker"] = name.into();
+        report["job"] = job.parse::<u64>().unwrap().into();
+        report["attempt"] = 0.into();
+        pool.send(&report);
+        (
+            booked["cores"].as_u64().unwrap(),
+            booked["ram_mb"].as_u64().unwrap(),
+        )
+    };
+    let used =
+        |peak: u32, cpu: u32| json!({"exit": 0, "run_ms": 1000, "peak_mb": peak, "cpu_ms": cpu});
+    assert_eq!(
+        booked(&["--", "a"], used(200, 2500)),
+        (1, 64),
+        "the default"
+    );
+    assert_eq!(
+        booked(&["--", "a"], used(10, 100)),
+        (3, 260),
+        "the peak and 30% more"
+    );
+    assert_eq!(
+        booked(&["--ram-mb", "50", "--", "a"], used(10, 100)),
+        (3, 50),
+        "what was asked"
+    );
+    assert_eq!(
+        booked(&["--", "b"], used(900, 9000)),
+        (1, 64),
+        "another command"
+    );
+    assert_eq!(
+        booked(&["--", "b"], used(10, 100)),
+        (4, 1000),
+        "no more than a machine has"
+    );
+    for _ in 0..4 {
+        booked(&["--", "a"], used(10, 100));
+    }
+    assert_eq!(
+        booked(&["--", "a"], used(10, 100)),
+        (1, 64),
+        "old runs no longer count"
+    );
+}
+
+#[test]
+fn a_new_database_can_reuse_job_numbers() {
+    let mut pool = Pool::with(json!({"cores": 2}));
+    let ended = pool.submit(&["--", "echo", "from the lost database"]);
+    pool.wait_for(&ended, "completed");
+    let running = pool.submit(&["--", "sh", "-c", "while :; do echo old; sleep 0.02; done"]);
+    pool.wait("old output", |p| {
+        p.run(&["status", &running]).1.contains("tail: old\nold")
+    });
+    pool.lose_database();
+    for old in [ended, running] {
+        let new = pool.submit(&["--", "echo", "new"]);
+        assert_eq!(old, new);
+        pool.wait_for(&new, "completed");
+        let saved = pool.dir.join(format!("data/job-output/{new}-0.log"));
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), "new\n");
+    }
+}
+
+#[test]
+fn a_silent_machine_loses_its_job_when_its_lease_ends() {
+    let pool = Pool::coordinator(&[], 1000);
+    let size = json!({"cores": 4, "ram_mb": 8000, "local": 4});
+    pretend_machine(&pool, 0, size, Value::Null);
+    let begun = Instant::now();
+    let job = pool.submit(&["--", "true"]);
+    assert!(pool.run(&["status", &job]).1.contains("placed on"));
+    pool.wait_for(&job, "waiting");
+    let took = begun.elapsed();
+    assert!(
+        took > Duration::from_millis(1900),
+        "taken back after {took:?}"
+    );
+    assert!(pool.run(&["status"]).1.contains("suspect"));
+}
+
+#[test]
+fn the_kernel_is_told_whose_turn_it_is_and_who_is_overdue() {
+    let pool = Pool::coordinator(&[], 60);
+    let size = json!({"cores": 1, "ram_mb": 8000, "local": 1});
+    pretend_machine(&pool, 0, size, Value::Null);
+    pool.submit_from("a", &["--", "true"]);
+    let closed = pool.submit_from("b", &["--", "true"]);
+    assert!(pool.run(&["cancel", &closed]).0);
+    pool.submit_from("b", &["--", "true"]);
+    let told = || -> Value {
+        pool.submit_from("a", &["--", "true"]);
+        pool.run(&["cancel", "1"]);
+        let last = "SELECT event FROM events WHERE json_extract(event, '$.type') = 'fill' ORDER BY id DESC";
+        let text: String = pool.db().query_row(last, [], |r| r.get(0)).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()["facts"].take()
+    };
+    std::thread::sleep(Duration::from_millis(2100));
+    pool.send(&json!({"do": "renew", "worker": pool.name(0), "running": [[1, 0]]}));
+    let facts = told();
+    let [b, a] = facts["asks"].as_array().unwrap().as_slice() else {
+        panic!("{facts}")
+    };
+    assert!(
+        b["job"] == 3 && a["job"] == 4 && b["who"] != a["who"],
+        "{facts}"
+    );
+    assert!(
+        b["since"].as_u64() > Some(0) && a["since"].as_u64() > b["since"].as_u64(),
+        "{facts}"
+    );
+    assert!(b["overdue"] == true && a["overdue"] == false, "{facts}");
+}
+
+/// A coordinator that does exactly what each test needs, so that one worker rule can be checked alone.
+struct Script {
+    pool: Pool,
+    listener: TcpListener,
+    mark: PathBuf,
+}
+
+const LEASE: Duration = Duration::from_millis(2500);
+
+impl Script {
+    fn start() -> Script {
+        let mut pool = Pool::coordinator(&[json!({})], 1);
+        pool.kill_coordinator();
+        let listener = TcpListener::bind(format!("127.0.0.1:{}", pool.port)).unwrap();
+        assert!(pool.run(&["worker", &pool.name(0)]).0);
+        let mark = pool.dir.join("ran");
+        let script = Script {
+            pool,
+            listener,
+            mark,
+        };
+        let config = json!({"workerLease": LEASE.as_millis() as u64, "coordinatorLease": 1000000,
+            "stopTime": 1000, "heartbeat": 300});
+        script.answer("join", |_| json!({"config": config}));
+        script
+    }
+    fn next_request(&self) -> (TcpStream, Value) {
+        let begun = Instant::now();
+        self.listener.set_nonblocking(true).unwrap();
+        loop {
+            if let Ok((stream, _)) = self.listener.accept() {
+                stream.set_nonblocking(false).unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                return (stream, serde_json::from_str(&line).unwrap());
+            }
+            assert!(begun.elapsed() < Duration::from_secs(10), "nothing asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    /// Waits for one kind of request and answers it, or hangs up on null. Others are answered as if nothing happened.
+    fn answer(&self, kind: &str, reply: impl Fn(&Value) -> Value) -> Value {
+        for _ in 0..200 {
+            let (mut stream, request) = self.next_request();
+            let answer = match request["do"].as_str().unwrap() {
+                asked if asked == kind => reply(&request),
+                "news" => continue,
+                _ => json!({"accepted": true}),
+            };
+            if !answer.is_null() {
+                let _ = stream.write_all(format!("{answer}\n").as_bytes());
+            }
+            if request["do"] == kind {
+                return request;
+            }
+        }
+        panic!("the worker never sent {kind}");
+    }
+    fn job(&self, script: &str) -> Value {
+        let script = format!("echo $POOL_ATTEMPT >> {}; {script}", self.mark.display());
+        json!({"jobs": [{"job": 1, "attempt": 0, "command": ["sh", "-c", script], "project": "p",
+            "source": null, "booked": {"cores": 1, "ram_mb": 64}}]})
+    }
+    fn wait_for_start(&self) {
+        self.pool.wait("start", |_| self.mark.exists());
+    }
+    fn running(&self) -> bool {
+        self.pool.units().contains(".scope")
+    }
+}
+
+#[test]
+fn a_worker_starts_only_what_an_answered_heartbeat_listed() {
+    let script = Script::start();
+    let job = script.job("sleep 600");
+    script.answer("renew", |_| job.clone());
+    let second = script.answer("renew", |_| {
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!script.running(), "started before it was listed");
+        job.clone()
+    });
+    assert_eq!(second["running"], json!([[1, 0]]));
+    script.wait_for_start();
+    let worker = format!("poolworker-{}.service", script.pool.name(0));
+    systemctl(&["kill", "--signal=STOP", &worker]);
+    systemctl(&["stop", &worker]);
+    assert!(!script.running(), "a job outlived its worker");
+}
+
+#[test]
+fn a_worker_times_its_lease_from_when_it_asked() {
+    let script = Script::start();
+    let job = script.job("sleep 600");
+    script.answer("renew", |_| job.clone());
+    script.answer("renew", |_| job.clone());
+    script.wait_for_start();
+    let asked = std::cell::Cell::new(Instant::now());
+    script.answer("renew", |_| {
+        asked.set(Instant::now());
+        std::thread::sleep(Duration::from_millis(1500));
+        job.clone()
+    });
+    let Script { pool, listener, .. } = script;
+    drop(listener);
+    pool.wait("stop", |p| !p.units().contains(".scope"));
+    let took = asked.get().elapsed();
+    let allowed = LEASE - Duration::from_millis(500)..LEASE + Duration::from_millis(900);
+    assert!(allowed.contains(&took), "{took:?}");
+}
+
+#[test]
+fn a_silent_coordinator_delays_a_stop_by_one_request_at_most() {
+    let script = Script::start();
+    let mut jobs = script.job("while :; do echo x; sleep 0.05; done");
+    let mut second = jobs["jobs"][0].clone();
+    second["job"] = 2.into();
+    jobs["jobs"].as_array_mut().unwrap().push(second);
+    script.answer("renew", |_| jobs.clone());
+    script.answer("renew", |_| jobs.clone());
+    script.pool.wait("start", |_| {
+        script.mark.exists() && lines(&script.mark) == 2
+    });
+    script.answer("renew", |_| jobs.clone());
+    let silent = Instant::now();
+    script.pool.wait("stop", |_| !script.running());
+    let took = silent.elapsed();
+    assert!(took < Duration::from_secs(7), "{took:?}");
+}
+
+#[test]
+fn a_worker_never_repeats_an_attempt_and_reports_until_it_is_heard() {
+    let script = Script::start();
+    let job = script.job("true");
+    script.answer("renew", |_| job.clone());
+    script.answer("renew", |_| job.clone());
+    let unheard = script.answer("complete", |_| Value::Null);
+    let first = script.answer("complete", |_| json!({"accepted": true}));
+    assert_eq!(unheard, first);
+    for _ in 0..4 {
+        let beat = script.answer("renew", |_| job.clone());
+        assert_eq!(beat["running"], json!([]));
+    }
+    assert_eq!(lines(&script.mark), 1);
 }

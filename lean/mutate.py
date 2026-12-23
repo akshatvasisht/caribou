@@ -1,9 +1,10 @@
 """Breaks the project on purpose, one way at a time. Every break must fail `lake build`.
 Run after changing any definition: python3 mutate.py"""
 import os, shutil, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-K, P, C = "Kernel.lean", "Perf.lean", "Config.lean"
+K, P, O, D, C = "Kernel.lean", "Perf.lean", "Order.lean", "Closed.lean", "Config.lean"
 MUTATIONS = [
     ("over-commit a machine", K, "(∀ nd ∈ s.nodes, Res.le (load (a :: s.alloc) nd.id) nd.cap)", "True"),
     ("place on a machine that is not up", K, "nd.id = p.node ∧ nd.mode = Mode.up)", "nd.id = p.node)"),
@@ -20,6 +21,21 @@ MUTATIONS = [
     ("cancel leaves the job running", K, "alloc := s.alloc.filter (fun a => a.spec.id != jid)\n", "alloc := s.alloc\n"),
     ("cancel forgets the job", K, "             done := jid :: s.done }\n  else s", "             done := s.done }\n  else s"),
     ("filling gives up after the first machine", K, "then tryJob L j ns s else", "then s else"),
+    ("one submitter goes first every time", O, "turns (a.who :: placed) rest", "turns placed rest"),
+    ("whoever just had a job closed goes first", O, "x.2.since ≤ y.2.since", "y.2.since ≤ x.2.since"),
+    ("an overdue job is promised nothing", O, "guard a.overdue", "guard false"),
+    ("a promised machine takes other work", O, "m != nd.id || j == a.job", "m == m || j == a.job"),
+    ("ignore the machine that was named", O, "(a.only.isNone || a.only == some nd.id)", "true"),
+    ("ignore work outside the pool", O, "decide (Res.le q.demand m.free)", "true"),
+    ("take the GPU machine first", O, "(wastesGpu f q nd).toNat", "(!wastesGpu f q nd).toNat"),
+    ("ignore what is booked", O, "Nat.max reported (load s.alloc nd.id f.cores * 100 / nd.cap f.cores)", "reported"),
+    ("ignore what is reported", O, "Nat.max reported (load", "Nat.max 0 (load"),
+    ("ignore past runs", O, "if past nd = [] then some nd else", "if true then some nd else"),
+    ("ignore how far runs stray", O, "marginFor m (past nd)) f.margin", "m) f.margin"),
+    ("margin rounded down", O, "(100 * p * p + q * q - 1) / (q * q)", "(100 * p * p) / (q * q)"),
+    ("say every waiting job is too big", O, "s.nodes.all fun nd => !couldRun a q nd", "s.nodes.any fun nd => !couldRun a q nd"),
+    ("a used job number counts as new", D, "decide (next ≤ sp.id)", "decide (next ≤ sp.id + 1)"),
+    ("forget the highest job number", D, "max next (sp.id + 1)", "next"),
     ("prefer the slower option", P, "if f o * (100 + m) ≤ f best * 100 then o else best", "if f best * 100 ≤ f o * (100 + m) then o else best"),
     ("skip the last layer count when splitting", P, "(List.range (n + 1))", "(List.range n)"),
     ("lease margin reversed", P, "L * M * b + σ * a * b ≤ (L + δ) * M * a", "(L + δ) * M * a ≤ L * M * b + σ * a * b"),
@@ -47,14 +63,18 @@ with tempfile.TemporaryDirectory() as d:
         fh.write(toml.replace("[leanOptions]\n", "[leanOptions]\nlinter.all = false\n"))
     if not builds(d):
         sys.exit("the unmodified project does not build")
-    survived = 0
-    for name, f, old, new in MUTATIONS:
-        path = os.path.join(d, f)
-        src = open(path).read()
+
+    def survives(mutation):
+        name, f, old, new = mutation
+        src = open(os.path.join(d, f)).read()
         assert src.count(old) == 1, f"pattern for '{name}' occurs {src.count(old)} times in {f}"
-        open(path, "w").write(src.replace(old, new))
-        ok = builds(d)
-        survived += ok
-        print("SURVIVED" if ok else "caught  ", name, flush=True)
-        open(path, "w").write(src)
+        with tempfile.TemporaryDirectory() as mine:
+            shutil.copytree(d, mine, dirs_exist_ok=True)
+            open(os.path.join(mine, f), "w").write(src.replace(old, new))
+            survived = builds(mine)
+        print("SURVIVED" if survived else "caught  ", name, flush=True)
+        return survived
+
+    with ThreadPoolExecutor(max(1, os.cpu_count() // 2)) as pool:
+        survived = sum(pool.map(survives, MUTATIONS))
 sys.exit(f"{survived} survived" if survived else 0)

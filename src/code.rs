@@ -36,7 +36,7 @@ impl Git<'_> {
         }
         Ok(String::from_utf8(out.stdout)?.trim_end().into())
     }
-    /// Runs a transfer with the store, waiting for as long as the coordinator cannot be reached.
+    /// Runs a transfer with the store, waiting for as long as the coordinator does not answer.
     fn transfer(&self, settings: &Settings, args: &[&str]) -> Res<()> {
         let mut told = false;
         let mut tries = 0;
@@ -50,10 +50,10 @@ impl Git<'_> {
             if out.status.success() {
                 return Ok(());
             }
-            match wire::connect(settings) {
+            match wire::call(settings, &json!({"do": "status", "job": 0})) {
                 Ok(_) => tries += 1,
                 Err(e) if !told => {
-                    eprintln!("pool: waiting for the {e}");
+                    eprintln!("pool: waiting for an answer: {e}");
                     told = true;
                 }
                 Err(_) => {}

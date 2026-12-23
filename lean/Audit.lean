@@ -2,6 +2,8 @@ import Lean
 import Kernel
 import Perf
 import Config
+import Order
+import Closed
 
 /-! # Build gate: approved axioms only, and scenarios showing the theorems are about something -/
 
@@ -9,7 +11,7 @@ import Config
 open Lean Elab Command in
 #eval show CommandElabM Unit from do
   let env ← getEnv
-  let ours := [`Kernel, `Perf, `Config]
+  let ours := [`Kernel, `Perf, `Order, `Closed, `Config]
   let ok := [``propext, ``Classical.choice, ``Quot.sound]
   let mut n := 0
   for (m, d) in env.header.moduleNames.zip env.header.moduleData do
@@ -61,9 +63,52 @@ example : waiting (run [owned 1 4, job 7 4 1, .place 7 [(1, r 4 1)], .fail 7 0, 
     = [(7, 1)] := by decide
 example : (run [owned 1 4, job 7 4 1, .place 7 [(1, r 4 1)], .cancel 7, .complete 7 0, job 7 4 1]).done
     = [7] := by decide
--- Filling uses the machine order given.
-example : running (fill 100 [(7, [2, 1]), (8, [2, 1])] (run [owned 1 4, owned 2 4, job 7 4 1, job 8 4 1]))
-    = [(8, [1]), (7, [2])] := by decide
+
+/-! Filling. Three kinds here: cores, GPU memory, `local`. -/
+def c (cores gpu : Nat) : Res (Fin 3) := fun i => if i = 0 then cores else if i = 1 then gpu else 0
+def machine (n cores gpu : Nat) : Event (Fin 3) := .join ⟨n, c cores gpu, .up⟩
+def work (j cores : Nat) : Event (Fin 3) := .submit ⟨j, c cores 0, fun _ => 0, 0⟩
+def after (es : List (Event (Fin 3))) : State (Fin 3) := es.foldl (step 100) State.empty
+def ask (j : Nat) (who := 0) (since := 0) (overdue := false) (only : Option Nat := none)
+    (runs : List (Nat × List Nat) := []) : Ask := ⟨j, who, since, overdue, only, runs⟩
+def facts (asks : List Ask) (placed : List Nat := []) (seen : List (Seen (Fin 3)) := []) :
+    Facts (Fin 3) := ⟨asks, placed, seen, 0, 1, 10, 21⟩
+def placed (f : Facts (Fin 3)) (es : List (Event (Fin 3))) :=
+  (fill 100 f (after es)).alloc.reverse.map fun a => (a.spec.id, a.parts.map (·.node))
+def two := [machine 1 4 0, machine 2 4 0]
+
+-- One submitter with many jobs does not block another, and a tie goes to who has waited longest.
+#guard (inTurn (facts [ask 1, ask 2, ask 3 1, ask 4 1])).map (·.2.job) = [1, 3, 2, 4]
+#guard (inTurn (facts [ask 1, ask 2, ask 3 1] [0])).map (·.2.job) = [3, 1, 2]
+#guard (inTurn (facts [ask 1 0 9, ask 2 1 5])).map (·.2.job) = [2, 1]
+-- A smaller job uses what an older one cannot, until the older one is overdue.
+#guard placed (facts [ask 2, ask 3]) [machine 1 4 0, work 1 1, .place 1 [(1, c 1 0)], work 2 4, work 3 1]
+    = [(1, [1]), (3, [1])]
+#guard placed (facts [ask 2 (overdue := true), ask 3])
+    [machine 1 4 0, work 1 1, .place 1 [(1, c 1 0)], work 2 4, work 3 1] = [(1, [1])]
+-- Only one machine is kept clear.
+#guard placed (facts [ask 2 (overdue := true), ask 3])
+    ([machine 1 4 0, work 1 1, .place 1 [(1, c 1 0)], machine 2 2 0, work 2 4, work 3 1])
+    = [(1, [1]), (3, [2])]
+-- Jobs arriving together spread out. The least busy comes first, and close loads count as equal.
+#guard placed (facts [ask 1, ask 2]) (two ++ [work 1 1, work 2 1]) = [(1, [2]), (2, [1])]
+#guard placed (facts [ask 1] [] [⟨2, 50, c 9 9⟩, ⟨1, 9, c 9 9⟩]) (two ++ [work 1 1]) = [(1, [1])]
+-- A machine with too little room right now is passed over.
+#guard placed (facts [ask 1] [] [⟨2, 0, c 0 0⟩, ⟨1, 90, c 9 9⟩]) (two ++ [work 1 1]) = [(1, [1])]
+-- A GPU machine comes last for a job that needs none, but is used.
+#guard placed (facts [ask 1, ask 2]) [machine 1 4 0, machine 2 4 8, work 1 4, work 2 4]
+    = [(1, [1]), (2, [2])]
+-- A named machine is the only one used.
+#guard placed (facts [ask 1 (only := some 1), ask 2 (only := some 1)]) (two ++ [work 1 4, work 2 4])
+    = [(1, [1])]
+#guard tooBig (facts [ask 1 (only := some 1), ask 2]) (after [machine 1 1 0, machine 2 4 0, work 1 2, work 2 2])
+    = [1]
+-- Past runs decide when they differ enough. The least busy machine is tried when it has no history.
+def past (a b : List Nat) := facts [ask 1 (runs := [(2, a), (1, b)])]
+#guard placed (past [10] [4]) (two ++ [work 1 1]) = [(1, [1])]
+#guard placed (past [10] [9]) (two ++ [work 1 1]) = [(1, [2])]
+#guard placed (past [] [4]) (two ++ [work 1 1]) = [(1, [2])]
+#guard placed (past [5, 10, 30] [7, 7, 7]) (two ++ [work 1 1]) = [(1, [2])]
 
 -- A 21% margin covers 10% error and 20% does not.
 example : 11 * 11 * 100 ≤ 10 * 10 * (100 + 21) ∧ ¬ 11 * 11 * 100 ≤ 10 * 10 * (100 + 20) := by decide
