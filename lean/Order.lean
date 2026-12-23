@@ -21,6 +21,9 @@ structure Ask where
   since : Nat
   overdue : Bool
   only : Option Nat
+  /-- Where its earlier attempts failed or were lost, one entry for each, and when the last one was. -/
+  failed : List Nat
+  lastFailed : Nat
   /-- How long the last completed runs of the same command took, for each machine, sorted. -/
   runs : List (Nat × List Nat)
 
@@ -40,6 +43,14 @@ structure Facts (ι : Type) where
   /-- Loads closer than this count as equal. -/
   step : Nat
   margin : Nat
+  now : Nat
+  /-- How long a job waits after its first failure. -/
+  pause : Nat
+  /-- For each machine, how many different jobs in a row could not run there, and when the last was. -/
+  trouble : List (Nat × Nat × Nat)
+  /-- A machine is avoided for `rest` once this many jobs in a row could not run there. -/
+  tooMany : Nat
+  rest : Nat
 
 /-! ## Order: submitters take turns -/
 
@@ -84,22 +95,58 @@ def wastesGpu (f : Facts ι) (q : Spec ι) (nd : Node ι) : Bool :=
 
 def specOf (s : State ι) (a : Ask) : Option (Spec ι) := s.queue.find? (·.id == a.job)
 
+def hasRoom (f : Facts ι) (q : Spec ι) (nd : Node ι) : Bool :=
+  f.seen.all fun m => m.node != nd.id || decide (Res.le q.demand m.free)
+
+/-! ### After a failure -/
+
+/-- The wait doubles with each failure, up to 64 times the first. -/
+def wait (pause : Nat) : Nat → Nat
+  | 0 => 0
+  | n + 1 => pause * 2 ^ min n 6
+
+def pausing (f : Facts ι) (a : Ask) : Bool :=
+  decide (f.now < a.lastFailed + wait f.pause a.failed.length)
+
+def resting (f : Facts ι) (n : Nat) : Bool :=
+  f.trouble.any fun (m, jobs, last) => m == n && decide (f.tooMany ≤ jobs ∧ f.now < last + f.rest)
+
+def doubtful (f : Facts ι) (a : Ask) (nd : Node ι) : Bool := a.failed.contains nd.id || resting f nd.id
+
+def canTake (f : Facts ι) (a : Ask) (q : Spec ι) (nd : Node ι) : Bool :=
+  nd.mode == .up && couldRun a q nd && hasRoom f q nd
+
+/-- Open to this job, and not doubtful unless every machine open to it is. -/
+def suits (f : Facts ι) (nodes : List (Node ι)) (a : Ask) (q : Spec ι) (nd : Node ι) : Bool :=
+  canTake f a q nd && (!doubtful f a nd || !nodes.any fun m => canTake f a q m && !doubtful f a m)
+
+theorem suits_open {f : Facts ι} {nodes : List (Node ι)} {a : Ask} {q : Spec ι} {nd : Node ι}
+    (h : suits f nodes a q nd = true) : canTake f a q nd = true := by
+  simp only [suits, Bool.and_eq_true] at h; exact h.1
+
+/-- **No job waits for ever because of its failures.** -/
+theorem wait_le (pause n : Nat) : wait pause n ≤ pause * 64 := by
+  cases n with
+  | zero => simp [wait]
+  | succ n =>
+    have : 2 ^ min n 6 ≤ 2 ^ 6 := Nat.pow_le_pow_right (by decide) (Nat.min_le_right n 6)
+    exact Nat.mul_le_mul_left _ this
+
 /-- The oldest overdue job that some machine can run, and the machine kept clear for it. -/
 def promise (f : Facts ι) (s : State ι) : Option (Nat × Nat) :=
   f.asks.findSome? fun a => do
-    guard a.overdue
+    guard (a.overdue && !pausing f a)
     let q ← specOf s a
-    let able := s.nodes.filter fun nd => nd.mode == .up && couldRun a q nd
+    let kept := s.nodes.filter fun nd => nd.mode == .up && couldRun a q nd
+    let trusted := kept.filter (!doubtful f a ·)
+    let able := if trusted.isEmpty then kept else trusted
     let nd ← (able.find? (!wastesGpu f q ·)).or able.head?
     return (a.job, nd.id)
-
-def hasRoom (f : Facts ι) (q : Spec ι) (nd : Node ι) : Bool :=
-  f.seen.all fun m => m.node != nd.id || decide (Res.le q.demand m.free)
 
 /-- `kept` is the promise. -/
 def able (f : Facts ι) (kept : Option (Nat × Nat)) (nodes : List (Node ι)) (a : Ask) (q : Spec ι) :
     List (Node ι) :=
-  nodes.filter fun nd => nd.mode == .up && couldRun a q nd && hasRoom f q nd &&
+  nodes.filter fun nd => suits f nodes a q nd && !pausing f a &&
     kept.all fun (j, m) => m != nd.id || j == a.job
 
 /-- **A promised machine takes no other work,** so an overdue job cannot be starved. -/
@@ -115,14 +162,46 @@ theorem able_allowed {f : Facts ι} {k : Option (Nat × Nat)} {nodes : List (Nod
     {q : Spec ι} {nd : Node ι} (h : nd ∈ able f k nodes a q) :
     (∀ n, a.only = some n → nd.id = n) ∧
     ∀ m ∈ f.seen, m.node = nd.id → Res.le q.demand m.free := by
-  simp only [able, couldRun, hasRoom, List.mem_filter, Bool.and_eq_true, List.all_eq_true,
-    Bool.or_eq_true, decide_eq_true_eq] at h
+  simp only [able, List.mem_filter, Bool.and_eq_true] at h
+  have ho := suits_open h.2.1.1
+  simp only [canTake, couldRun, hasRoom, Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true,
+    decide_eq_true_eq] at ho
   refine ⟨fun n hn => ?_, fun m hm e => ?_⟩
-  · have := h.2.1.1.2.2
+  · have := ho.1.2.2
     simp [hn] at this
     exact this.symm
-  · have := h.2.1.2 m hm
+  · have := ho.2 m hm
     simpa [e] using this
+
+/-- **A doubtful machine is the last resort:** it is used only if every machine open to the job is. -/
+theorem doubt_is_kept {f : Facts ι} {k : Option (Nat × Nat)} {nodes : List (Node ι)} {a : Ask}
+    {q : Spec ι} {nd : Node ι} (h : nd ∈ able f k nodes a q) (hd : doubtful f a nd = true) :
+    ∀ m ∈ nodes, canTake f a q m = true → doubtful f a m = true := by
+  intro m hm ho
+  simp only [able, suits, List.mem_filter, Bool.and_eq_true] at h
+  have := h.2.1.1.2
+  simp only [hd, Bool.not_true, Bool.false_or, Bool.not_eq_true', List.any_eq_false] at this
+  simpa [ho] using this m hm
+
+/-- **Doubt never strands a job.** If any machine is open to it, some machine will have it. -/
+theorem never_stranded {f : Facts ι} {nodes : List (Node ι)} {a : Ask} {q : Spec ι} {nd : Node ι}
+    (hm : nd ∈ nodes) (ho : canTake f a q nd = true) (hp : pausing f a = false) :
+    able f none nodes a q ≠ [] := by
+  intro he
+  have none_of : ∀ m ∈ nodes, suits f nodes a q m = false := by
+    intro m hm
+    have := List.filter_eq_nil_iff.mp he m hm
+    simpa [hp] using this
+  have hall : ∀ m ∈ nodes, canTake f a q m = true → doubtful f a m = true := by
+    intro m hm ho
+    have := none_of m hm
+    simp only [suits, ho, Bool.true_and, Bool.or_eq_false_iff, Bool.not_eq_false'] at this
+    exact this.1
+  have := none_of nd hm
+  simp only [suits, ho, Bool.true_and, Bool.or_eq_false_iff, Bool.not_eq_false', List.any_eq_true,
+    Bool.and_eq_true, Bool.not_eq_true'] at this
+  obtain ⟨m, hmem, hom, hd⟩ := this.2
+  simp [hall m hmem hom] at hd
 
 /-! ## Which of those machines is best -/
 
@@ -297,7 +376,9 @@ theorem serveAll_leaves_nothing_idle (L : Nat) (hL : 0 < L) (f : Facts ι) (k : 
       have hup : nd.mode = Mode.up := by
         have := (List.mem_filter.mp hnd).2
         simp only [Bool.and_eq_true] at this
-        exact eq_of_beq this.1.1.1
+        have := suits_open this.1.1
+        simp only [canTake, Bool.and_eq_true] at this
+        exact eq_of_beq this.1.1
       refine tryJob_blocked L a.job h _ q hq1 hqa nd (List.mem_filter.mp hnd).1
         (mem_arrange.mpr ⟨nd, hnd, rfl⟩) hup ?_
       rw [← hserve]

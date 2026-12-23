@@ -155,6 +155,9 @@ fn status(settings: &Settings, args: &[String]) -> Res<()> {
     if !job.is_null() && jobs.is_empty() {
         return Err("no such job".into());
     }
+    if !text(&reply["trouble"]).is_empty() {
+        println!("jobs cannot be placed: {}", text(&reply["trouble"]));
+    }
     if job.is_null() {
         for node in reply["nodes"].as_array().into_iter().flatten() {
             let heard = match node["heard_seconds_ago"].as_u64() {
@@ -169,9 +172,14 @@ fn status(settings: &Settings, args: &[String]) -> Res<()> {
                 ),
             };
             println!(
-                "machine {:<12} {:<10} {heard}{load}",
+                "machine {:<12} {:<10} {heard}{load}{}",
                 text(&node["name"]),
-                text(&node["mode"])
+                text(&node["mode"]),
+                if node["resting"] == true {
+                    ", avoided: the last jobs could not run there"
+                } else {
+                    ""
+                }
             );
         }
     }

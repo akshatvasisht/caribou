@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 const SCHEMA: &str = "
@@ -22,20 +22,43 @@ const SCHEMA: &str = "
     submitted INTEGER NOT NULL, fails INTEGER NOT NULL DEFAULT 0, outcome TEXT, closed INTEGER,
     machine TEXT, result TEXT, delivered INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS attempts (job INTEGER NOT NULL, attempt INTEGER NOT NULL,
-    machine TEXT NOT NULL, ended INTEGER NOT NULL, how TEXT NOT NULL, exit INTEGER, run_ms INTEGER,
+    machine TEXT NOT NULL, ended INTEGER NOT NULL, how TEXT NOT NULL,
+    fault TEXT, exit INTEGER, run_ms INTEGER,
     cpu_ms INTEGER, peak_mb INTEGER, busy_percent INTEGER, PRIMARY KEY (job, attempt)) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS attempts_there ON attempts (machine, fault, ended);
   CREATE INDEX IF NOT EXISTS jobs_open ON jobs (id) WHERE closed IS NULL;
   CREATE INDEX IF NOT EXISTS jobs_owed ON jobs (result) WHERE result IS NOT NULL AND delivered = 0;
   CREATE INDEX IF NOT EXISTS jobs_closed ON jobs (closed);
   CREATE INDEX IF NOT EXISTS jobs_alike ON jobs (project, command);
   CREATE INDEX IF NOT EXISTS jobs_turns ON jobs (submitter, closed);";
 
+/// Two of these fit in the time a worker waits for an answer.
+const KERNEL_TIMEOUT: Duration = Duration::from_secs(2);
 const TAIL_BYTES: u64 = 2000;
 const NEWS_BYTES: u64 = 128 * 1024;
 
 struct Kernel {
     path: PathBuf,
-    process: Option<(Child, ChildStdin, BufReader<ChildStdout>)>,
+    process: Option<(Child, Sender<String>, Receiver<String>)>,
+}
+
+/// Passes lines to the kernel and back, so that a kernel that hangs only holds up this thread.
+fn talk(
+    mut input: ChildStdin,
+    output: ChildStdout,
+    lines: Receiver<String>,
+    replies: Sender<String>,
+) {
+    let mut output = BufReader::new(output);
+    for line in lines {
+        let mut reply = String::new();
+        let talked = input
+            .write_all(line.as_bytes())
+            .and_then(|()| output.read_line(&mut reply));
+        if talked.is_err() || replies.send(reply).is_err() {
+            return;
+        }
+    }
 }
 
 impl Kernel {
@@ -43,7 +66,7 @@ impl Kernel {
         let line = format!("{request}\n");
         let reply = self.exchange(&line).or_else(|_| {
             self.stop();
-            self.exchange(&line)
+            self.exchange(&line).inspect_err(|_| self.stop())
         })?;
         match reply["error"].as_str() {
             Some(e) => Err(format!("kernel: {e}").into()),
@@ -58,13 +81,16 @@ impl Kernel {
                 .spawn()
                 .map_err(|e| format!("{}: {e}", self.path.display()))?;
             let input = child.stdin.take().ok_or("kernel stdin")?;
-            let output = BufReader::new(child.stdout.take().ok_or("kernel stdout")?);
-            self.process = Some((child, input, output));
+            let output = child.stdout.take().ok_or("kernel stdout")?;
+            let ((lines, to_send), (to_reply, replies)) = (mpsc::channel(), mpsc::channel());
+            std::thread::spawn(move || talk(input, output, to_send, to_reply));
+            self.process = Some((child, lines, replies));
         }
-        let (_, input, output) = self.process.as_mut().ok_or("kernel")?;
-        input.write_all(line.as_bytes())?;
-        let mut reply = String::new();
-        output.read_line(&mut reply)?;
+        let (_, lines, replies) = self.process.as_ref().ok_or("kernel")?;
+        lines.send(line.into())?;
+        let reply = replies
+            .recv_timeout(KERNEL_TIMEOUT)
+            .map_err(|_| "the kernel did not answer")?;
         Ok(serde_json::from_str(&reply)?)
     }
     fn stop(&mut self) {
@@ -104,8 +130,10 @@ struct Coordinator {
     started: Instant,
     heard: HashMap<i64, Instant>,
     loads: HashMap<i64, Value>,
-    promise: Value,
-    too_big: Value,
+    /// What the kernel last said about filling: `promise`, `tooBig`, `pausing` and `resting`.
+    told: Value,
+    /// Why jobs cannot be placed right now, or empty.
+    trouble: String,
 }
 
 /// What the kernel needs to know about an open job but does not keep.
@@ -165,8 +193,8 @@ impl Coordinator {
             started: Instant::now(),
             heard: HashMap::new(),
             loads: HashMap::new(),
-            promise: Value::Null,
-            too_big: Value::Null,
+            told: Value::Null,
+            trouble: String::new(),
         };
         c.clock()?;
         Ok(c)
@@ -197,8 +225,7 @@ impl Coordinator {
         }
         let changed = !same(&self.state, &next);
         if event["type"] == "fill" {
-            self.promise = reply["promise"].clone();
-            self.too_big = reply["tooBig"].clone();
+            self.told = reply.clone();
         }
         if event["type"] == "fill" && !changed {
             return Ok(false);
@@ -230,25 +257,26 @@ impl Coordinator {
              ON CONFLICT (one) DO UPDATE SET json = excluded.json, last_event = excluded.last_event",
             params![next.to_string(), tx.last_insert_rowid()],
         )?;
-        let outcome = match event["type"].as_str() {
-            Some("complete") if event["out_of_memory"] == true => "out of memory",
-            Some("complete") if event["exit"] == 0 => "completed",
-            Some("complete") => "failed",
-            Some("cancel") => "cancelled",
-            Some("fail") => event["why"].as_str().unwrap_or("killed"),
-            Some("join") if event["node"]["mode"] == "ownerBusy" => "its machine's owner came back",
-            _ => "its machine was lost",
+        let lost = ("its machine was lost", Some("lost"));
+        let (outcome, fault) = match event["type"].as_str() {
+            Some("complete") if event["out_of_memory"] == true => ("out of memory", Some("job")),
+            Some("complete") if event["exit"] == 0 => ("completed", Some("job")),
+            Some("complete") => ("failed", Some("job")),
+            Some("cancel") if event["gave_up"] == true => ("gave up", None),
+            Some("cancel") => ("cancelled", None),
+            Some("fail") if event["exit"].is_null() => {
+                (event["why"].as_str().unwrap_or(lost.0), lost.1)
+            }
+            Some("fail") => (event["why"].as_str().unwrap_or("killed"), Some("unknown")),
+            Some("join") if event["node"]["mode"] == "ownerBusy" => {
+                ("its machine's owner came back", None)
+            }
+            _ => lost,
         };
         for id in items(&reply["closed"]) {
             tx.execute(
-                "UPDATE jobs SET closed = ?2, outcome = CASE WHEN ?3 = 'cancelled' AND fails >= ?4
-                   THEN 'gave up' ELSE ?3 END WHERE id = ?1",
-                params![
-                    id.as_i64(),
-                    now as i64,
-                    outcome,
-                    self.settings.num("give_up_after")? as i64
-                ],
+                "UPDATE jobs SET closed = ?2, outcome = ?3 WHERE id = ?1",
+                params![id.as_i64(), now as i64, outcome],
             )?;
         }
         if changed && matches!(event["type"].as_str(), Some("complete" | "fail")) {
@@ -268,21 +296,25 @@ impl Coordinator {
         let still: HashSet<_> = items(&next["alloc"]).map(key).collect();
         for ended in items(&self.state["alloc"]).filter(|a| !still.contains(&key(a))) {
             let (job, attempt) = key(ended);
-            let number = |name: &str| event[name].as_i64();
+            let node = &ended["parts"][0]["node"];
+            let named = event["job"] == ended["spec"]["id"] || event["node"]["id"] == *node;
+            let (outcome, fault) = if named { (outcome, fault) } else { lost };
+            let number = |name: &str| event[name].as_i64().filter(|_| named);
             tx.execute(
-                "INSERT INTO attempts SELECT ?1, ?2, name, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+                "INSERT INTO attempts SELECT ?1, ?2, name, ?4, ?5, ?11, ?6, ?7, ?8, ?9, ?10
                  FROM nodes WHERE id = ?3",
                 params![
                     job,
                     attempt,
-                    ended["parts"][0]["node"].as_i64(),
+                    node.as_i64(),
                     now as i64,
                     outcome,
                     number("exit"),
                     number("run_ms"),
                     number("cpu_ms"),
                     number("peak_mb"),
-                    number("busy_percent")
+                    number("busy_percent"),
+                    fault
                 ],
             )?;
         }
@@ -304,15 +336,19 @@ impl Coordinator {
         self.settle()
     }
 
-    fn settle(&mut self) -> Res<()> {
+    fn place_jobs(&mut self) -> Res<()> {
         let limit = self.settings.num("give_up_after")? as i64;
+        let most_lost = self.settings.num("give_up_after_lost")? as i64;
         let hopeless: Vec<i64> = self
             .db
-            .prepare("SELECT id FROM jobs WHERE closed IS NULL AND fails >= ?1")?
-            .query_map([limit], |r| r.get(0))?
+            .prepare(
+                "SELECT id FROM jobs WHERE closed IS NULL AND (fails >= ?1 OR ?2 <=
+                   (SELECT count(*) FROM attempts WHERE job = id AND fault = 'lost'))",
+            )?
+            .query_map([limit, most_lost], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         for id in hopeless {
-            self.event(json!({"type": "cancel", "job": id}), None)?;
+            self.event(json!({"type": "cancel", "job": id, "gave_up": true}), None)?;
         }
         let facts = self.facts()?;
         self.event(json!({"type": "fill", "facts": facts}), None)?;
@@ -334,6 +370,11 @@ impl Coordinator {
             let job = open
                 .get(&id)
                 .ok_or("a waiting job is not in the database")?;
+            let failures = self.failures_of(id)?;
+            let failed: Vec<i64> = failures
+                .iter()
+                .map(|(name, _)| ids.get(name).copied().unwrap_or(0))
+                .collect();
             let runs: Vec<Value> = self
                 .runs_like(id)?
                 .into_iter()
@@ -341,6 +382,7 @@ impl Coordinator {
                 .collect();
             asks.push(json!({"job": id, "who": job.who, "since": job.since,
                 "overdue": job.submitted <= cutoff, "runs": runs,
+                "failed": failed, "lastFailed": failures.iter().map(|f| f.1).max().unwrap_or(0),
                 "only": job.machine.as_ref().and_then(|name| ids.get(name))}));
         }
         let placed: Vec<usize> = items(&self.state["alloc"])
@@ -365,7 +407,30 @@ impl Coordinator {
         }
         Ok(json!({"asks": asks, "placed": placed, "seen": seen,
             "step": self.settings.num("load_step_percent")?.max(1),
-            "margin": self.settings.num("time_margin_percent")?}))
+            "margin": self.settings.num("time_margin_percent")?,
+            "now": self.clock()?, "pause": self.settings.num("retry_after_seconds")? * 1000,
+            "trouble": self.machines_in_trouble()?, "tooMany": self.settings.num("give_up_after")?,
+            "rest": self.settings.num("machine_rest_minutes")? * 60 * 1000}))
+    }
+
+    /// Where and when a job's attempts failed or were lost.
+    fn failures_of(&self, job: i64) -> Res<Vec<(String, i64)>> {
+        let mut query = self.db.prepare(
+            "SELECT machine, ended FROM attempts WHERE job = ?1 AND fault IN ('unknown', 'lost')",
+        )?;
+        let rows = query.query_map([job], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// For each machine, how many different jobs could not run there since one last finished.
+    fn machines_in_trouble(&self) -> Res<Vec<(i64, (i64, i64))>> {
+        let mut query = self.db.prepare(
+            "SELECT nodes.id, count(DISTINCT job), max(ended) FROM nodes JOIN attempts ON machine = name
+             WHERE fault = 'unknown' AND ended > (SELECT coalesce(max(ended), 0) FROM attempts
+               WHERE machine = name AND fault = 'job') GROUP BY nodes.id",
+        )?;
+        let rows = query.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     fn silent(&self, limit: Duration) -> Vec<Value> {
@@ -563,6 +628,20 @@ impl Coordinator {
         Ok(reply)
     }
 
+    /// Placing waiting jobs. If that fails, running jobs and other requests go on.
+    fn settle(&mut self) -> Res<()> {
+        let trouble = match self.place_jobs() {
+            Err(e) if is_fatal(&*e) => return Err(e),
+            Err(e) => e.to_string(),
+            Ok(()) => String::new(),
+        };
+        if trouble != self.trouble && !trouble.is_empty() {
+            println!("jobs cannot be placed: {trouble}");
+        }
+        self.trouble = trouble;
+        Ok(())
+    }
+
     fn submit(&mut self, request: &Value) -> Res<Value> {
         let key = request["request"].as_str().ok_or("request key missing")?;
         let known: Option<i64> = self
@@ -719,6 +798,7 @@ impl Coordinator {
             let heard = node["id"].as_i64().and_then(|id| self.heard.get(&id));
             nodes.push(
                 json!({"name": self.name(&node["id"])?, "mode": node["mode"],
+                "resting": items(&self.told["resting"]).any(|one| *one == node["id"]),
                 "load": node["id"].as_i64().and_then(|id| self.loads.get(&id)),
                 "heard_seconds_ago": heard.map(|t| t.elapsed().as_secs())}),
             );
@@ -735,7 +815,7 @@ impl Coordinator {
                 job["tail"] = String::from_utf8_lossy(&tail).into();
             }
         }
-        Ok(json!({"nodes": nodes, "jobs": jobs}))
+        Ok(json!({"nodes": nodes, "jobs": jobs, "trouble": self.trouble}))
     }
 
     fn name(&self, node: &Value) -> Res<String> {
@@ -777,11 +857,13 @@ impl Coordinator {
                 job["state"] = format!("placed on {name}").into();
                 job["attempt"] = alloc["spec"]["attempts"].clone();
             } else if job["closed"] == false {
-                job["state"] = if items(&self.too_big).any(|big| *big == id) {
+                job["state"] = if items(&self.told["tooBig"]).any(|big| *big == id) {
                     let machine = text(16)?.unwrap_or("any machine".into());
                     format!("too big for {machine}").into()
-                } else if self.promise[0] == id {
-                    format!("next on {}", self.name(&self.promise[1])?).into()
+                } else if items(&self.told["pausing"]).any(|one| *one == id) {
+                    "waiting to try again".into()
+                } else if self.told["promise"][0] == id {
+                    format!("next on {}", self.name(&self.told["promise"][1])?).into()
                 } else {
                     "waiting".into()
                 };
@@ -840,10 +922,14 @@ fn serve(stream: TcpStream, store: &Path, queue: Sender<(Value, Sender<Value>)>)
     wire::write_message(&stream, &reply.recv()?)
 }
 
+fn is_fatal(e: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    e.is::<Fatal>() || e.is::<rusqlite::Error>()
+}
+
 /// A broken database or clock ends the coordinator. Anything else is only this request's problem.
 fn answer(result: Res<Value>) -> Res<Value> {
     match result {
-        Err(e) if e.is::<Fatal>() || e.is::<rusqlite::Error>() => Err(e),
+        Err(e) if is_fatal(&*e) => Err(e),
         Err(e) => Ok(json!({"error": e.to_string()})),
         Ok(answer) => Ok(answer),
     }
@@ -875,11 +961,17 @@ pub fn run(settings: &Settings) -> Res<()> {
     println!("coordinator ready on {}", settings.text("listen")?);
     loop {
         if cleaned.is_none_or(|t| t.elapsed() > Duration::from_millis(DAY_MS)) {
-            coordinator.forget_old_history()?;
+            if let Some(e) =
+                answer(coordinator.forget_old_history().map(|()| Value::Null))?["error"].as_str()
+            {
+                println!("old history not deleted: {e}");
+            }
             cleaned = Some(Instant::now());
         }
         if ticked.elapsed() >= beat {
-            coordinator.tick()?;
+            if let Some(e) = answer(coordinator.tick().map(|()| Value::Null))?["error"].as_str() {
+                println!("missed a beat: {e}");
+            }
             ticked = Instant::now();
         }
         let mut wait = beat.saturating_sub(ticked.elapsed());

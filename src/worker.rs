@@ -1,4 +1,4 @@
-use crate::wire::{self, Res, Settings, Stamp};
+use crate::wire::{self, Refused, Res, Settings, Stamp};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -37,6 +37,8 @@ struct Worker {
     ended: HashSet<Attempt>,
     sent: HashMap<Attempt, u64>,
     reports: VecDeque<(Attempt, Value)>,
+    /// The coordinator refused a report, so the rest wait for the next heartbeat.
+    refused: bool,
 }
 
 enum Contact {
@@ -444,8 +446,14 @@ impl Worker {
         let at = self.sent.get(&attempt).copied().unwrap_or(0);
         let mut bytes = Vec::new();
         if let Ok(mut file) = File::open(self.log(attempt)) {
-            file.seek(SeekFrom::Start(at))?;
-            file.take(OUTPUT_BYTES).read_to_end(&mut bytes)?;
+            let read = file.seek(SeekFrom::Start(at));
+            if let Err(e) = read.and_then(|_| file.take(OUTPUT_BYTES).read_to_end(&mut bytes)) {
+                println!(
+                    "job {} attempt {}: output not read: {e}",
+                    attempt.0, attempt.1
+                );
+                return Ok(false);
+            }
         }
         if bytes.is_empty() {
             return Ok(false);
@@ -604,7 +612,9 @@ impl Worker {
     }
 
     fn send_reports(&mut self) -> Contact {
-        while let Some((attempt, report)) = self.reports.front().cloned() {
+        while let Some((attempt, report)) = self.reports.front().cloned()
+            && !self.refused
+        {
             match self.send_rest_of_output(attempt) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -615,6 +625,15 @@ impl Worker {
             }
             match wire::call(&self.settings, &report) {
                 Ok(reply) if reply["join"] == true => return Contact::Rejoin,
+                Err(e) if e.is::<Refused>() => {
+                    println!(
+                        "job {} attempt {}: report refused: {e}",
+                        attempt.0, attempt.1
+                    );
+                    self.reports.rotate_left(1);
+                    self.refused = true;
+                    return Contact::Fine;
+                }
                 Ok(_) => {
                     self.forget_output(attempt);
                     self.reports.pop_front();
@@ -645,9 +664,13 @@ impl Worker {
         if !self.heartbeat_due()? {
             return Ok(Contact::Fine);
         }
-        self.measure_load()?;
+        if let Err(e) = self.measure_load() {
+            println!("load not measured: {e}");
+            self.load = Value::Null;
+        }
         let sent = Stamp::now()?;
         self.last_beat = Some(sent);
+        self.refused = false;
         self.news.store(false, Ordering::Relaxed);
         let running: Vec<&Attempt> = self.running.keys().chain(self.ready.keys()).collect();
         let request =
@@ -768,6 +791,7 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
         ended: HashSet::new(),
         sent: HashMap::new(),
         reports: VecDeque::new(),
+        refused: false,
     }
     .work()
 }

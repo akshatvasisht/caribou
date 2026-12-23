@@ -17,6 +17,18 @@ impl std::fmt::Display for Fatal {
 
 impl std::error::Error for Fatal {}
 
+/// The coordinator answered, and the answer was no.
+#[derive(Debug)]
+pub struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 const MAX_MESSAGE: u64 = 1 << 20;
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest the coordinator keeps a request for news open.
@@ -163,7 +175,7 @@ pub fn call(settings: &Settings, message: &Value) -> Res<Value> {
     write_message(&stream, message)?;
     let reply = read_message(&mut BufReader::new(&stream))?;
     match reply["error"].as_str() {
-        Some(e) => Err(e.into()),
+        Some(e) => Err(Refused(e.into()).into()),
         None => Ok(reply),
     }
 }

@@ -65,12 +65,13 @@ instance : FromJson Saved := ⟨fun j => do
 
 instance : FromJson Ask := ⟨fun j => do
   return ⟨← get j "job", ← get j "who", ← get j "since", ← get j "overdue", ← get j "only",
-    ← get j "runs"⟩⟩
+    ← get j "failed", ← get j "lastFailed", ← get j "runs"⟩⟩
 instance : FromJson (Seen Kind) := ⟨fun j => do
   return ⟨← get j "node", ← get j "busy", ← get j "free"⟩⟩
 instance : FromJson (Facts Kind) := ⟨fun j => do
   return ⟨← get j "asks", ← get j "placed", ← get j "seen", Config.cores, Config.vram,
-    ← get j "step", ← get j "margin"⟩⟩
+    ← get j "step", ← get j "margin", ← get j "now", ← get j "pause", ← get j "trouble",
+    ← get j "tooMany", ← get j "rest"⟩⟩
 
 /-- Every request advances the clock first, so an expired lease can never be renewed. -/
 def apply (now : Nat) (saved : Saved) (j : Json) : Except String Saved := do
@@ -128,7 +129,9 @@ def handle (j : Json) : Except String Json := do
   let event ← j.getObjVal? "event"
   let now ← apply (← get j "now") saved event
   let told ← match (get event "facts" : Except String (Facts Kind)) with
-    | .ok f => pure [("promise", toJson (promise f now.state)), ("tooBig", toJson (tooBig f now.state))]
+    | .ok f => pure [("promise", toJson (promise f now.state)), ("tooBig", toJson (tooBig f now.state)),
+        ("pausing", toJson ((f.asks.filter (pausing f)).map (·.job))),
+        ("resting", toJson ((now.state.nodes.map (·.id)).filter (resting f)))]
     | .error _ => pure []
   return .mkObj ([("state", toJson now), ("closed", toJson now.state.done)] ++ told)
 

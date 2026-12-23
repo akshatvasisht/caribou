@@ -113,7 +113,7 @@ impl Pool {
             })
             .collect();
         let settings = json!({"listen": format!("127.0.0.1:{port}"), "kernel": KERNEL, "data": "data",
-            "keep_days": 30, "give_up_after": 3, "clock_error_seconds": 60,
+            "keep_days": 30, "give_up_after": 3, "give_up_after_lost": 10, "retry_after_seconds": 60, "machine_rest_minutes": 10, "clock_error_seconds": 60,
             "hold_after_minutes": 2, "ram_reserve_mb": 0, "disk_reserve_mb": 0, "load_step_percent": 10, "owner_gone_after_minutes": 1,
             "recent_runs": 5, "spare_memory_percent": 30, "time_margin_percent": 21, "machines": machines, "suspect_after_heartbeats": 4, "worker_hang_seconds": 80,
             "forget_copy_after_days": 30, "largest_result_mb": 1,
@@ -1259,6 +1259,110 @@ fn the_kernel_is_told_whose_turn_it_is_and_who_is_overdue() {
     assert!(b["overdue"] == true && a["overdue"] == false, "{facts}");
 }
 
+#[test]
+fn a_job_that_failed_on_one_machine_goes_to_another() {
+    let pool = Pool::coordinator(&[], 1);
+    pool.set("retry_after_seconds", 0.into());
+    let mut pool = pool;
+    pool.kill_coordinator();
+    pool.restart_coordinator();
+    pool.wait("coordinator", |p| p.run(&["status"]).0);
+    let size = json!({"cores": 4, "ram_mb": 8000, "local": 4});
+    pretend_machine(&pool, 0, size.clone(), load(0, 8000, 90000));
+    pretend_machine(&pool, 1, size, load(90, 8000, 90000));
+    let state = |job: &str| pool.run(&["status", job]).1;
+    let jobs: Vec<String> = (0..3).map(|_| pool.submit(&["--", "true"])).collect();
+    for job in &jobs {
+        assert!(state(job).contains(&format!("placed on {}", pool.name(0))));
+    }
+    for job in &jobs {
+        let number: u64 = job.parse().unwrap();
+        pool.send(
+            &json!({"do": "fail", "worker": pool.name(0), "job": number, "attempt": 0,
+            "exit": -1, "why": "could not start"}),
+        );
+        assert!(state(job).contains(&format!("placed on {}", pool.name(1))));
+    }
+    assert!(pool.run(&["status"]).1.contains("avoided"));
+    let new = pool.submit(&["--", "true"]);
+    assert!(state(&new).contains(&format!("placed on {}", pool.name(1))));
+}
+
+#[test]
+fn a_job_lost_with_its_machine_too_often_is_given_up() {
+    let mut pool = Pool::coordinator(&[], 1);
+    pool.set("retry_after_seconds", 0.into());
+    pool.set("give_up_after_lost", 2.into());
+    pool.kill_coordinator();
+    pool.restart_coordinator();
+    pool.wait("coordinator", |p| p.run(&["status"]).0);
+    let join = |joins: u32, mode: &str| {
+        pool.send(
+            &json!({"do": "join", "joins": joins, "worker": pool.name(0), "mode": mode,
+            "capacity": {"cores": 4, "ram_mb": 8000, "local": 4}}),
+        )
+    };
+    join(0, "up");
+    let job = pool.submit(&["--", "true"]);
+    let mut joins = 1;
+    for (mode, expected) in [
+        ("ownerBusy", "waiting"),
+        ("up", "placed on"),
+        ("ownerBusy", "waiting"),
+        ("up", "placed on"),
+        ("up", "placed on"),
+        ("up", "gave up"),
+    ] {
+        join(joins, mode);
+        joins += 1;
+        let shown = pool.run(&["status", &job]).1;
+        assert!(shown.contains(expected), "{joins} {mode}: {shown}");
+    }
+}
+
+/// Stands between the coordinator and the kernel, to refuse to fill or to hang once.
+const BAD_KERNEL: &str = r#"#!/bin/sh
+while read -r line; do
+    if [ -e DIR/hang ]; then rm DIR/hang; exec sleep 600; fi
+    case "$line" in *'"type":"fill"'*)
+        if [ -e DIR/refuse ]; then echo '{"error":"broken on purpose"}'; continue; fi;;
+    esac
+    printf '%s\n' "$line" | KERNEL
+done"#;
+
+#[test]
+fn a_kernel_that_hangs_or_refuses_does_not_stop_running_jobs() {
+    let mut pool = Pool::coordinator(&[], 1);
+    pool.kill_coordinator();
+    let path = pool.dir.join("bad-kernel");
+    let text = BAD_KERNEL.replace("DIR", pool.dir.to_str().unwrap());
+    std::fs::write(&path, text.replace("KERNEL", KERNEL)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    pool.set("kernel", path.to_str().unwrap().into());
+    pool.restart_coordinator();
+    pool.wait("coordinator", |p| p.run(&["status"]).0);
+    let size = json!({"cores": 4, "ram_mb": 8000, "local": 4});
+    pretend_machine(&pool, 0, size, load(0, 8000, 90000));
+    pool.submit(&["--", "true"]);
+    let beat = || pool.send(&json!({"do": "renew", "worker": pool.name(0), "running": [[1, 0]]}));
+    std::fs::write(pool.dir.join("refuse"), "").unwrap();
+    assert_eq!(beat()["jobs"][0]["job"], 1);
+    let waiting = pool.submit(&["--", "true"]);
+    let shown = pool.run(&["status"]).1;
+    assert!(
+        shown.contains("cannot be placed: kernel: broken on purpose"),
+        "{shown}"
+    );
+    std::fs::remove_file(pool.dir.join("refuse")).unwrap();
+    std::fs::write(pool.dir.join("hang"), "").unwrap();
+    assert_eq!(beat()["jobs"].as_array().unwrap().len(), 2);
+    let shown = pool.run(&["status", &waiting]).1;
+    assert!(
+        shown.contains("placed on") && !shown.contains("cannot be placed"),
+        "{shown}"
+    );
+}
+
 /// A coordinator that does exactly what each test needs, so that one worker rule can be checked alone.
 struct Script {
     pool: Pool,
@@ -1402,4 +1506,22 @@ fn a_worker_never_repeats_an_attempt_and_reports_until_it_is_heard() {
         assert_eq!(beat["running"], json!([]));
     }
     assert_eq!(lines(&script.mark), 1);
+}
+
+#[test]
+fn a_refused_report_does_not_stop_heartbeats() {
+    let script = Script::start();
+    let mut jobs = script.job("true");
+    let mut second = script.job("sleep 600")["jobs"][0].clone();
+    second["job"] = 2.into();
+    jobs["jobs"].as_array_mut().unwrap().push(second);
+    script.answer("renew", |_| jobs.clone());
+    script.answer("renew", |_| jobs.clone());
+    for _ in 0..3 {
+        let report = script.answer("complete", |_| json!({"error": "broken on purpose"}));
+        assert_eq!(report["job"], 1);
+        let beat = script.answer("renew", |_| jobs.clone());
+        assert_eq!(beat["running"], json!([[2, 0]]));
+    }
+    assert!(script.running());
 }
