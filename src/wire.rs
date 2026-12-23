@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,6 +18,10 @@ impl std::fmt::Display for Fatal {
 impl std::error::Error for Fatal {}
 
 const MAX_MESSAGE: u64 = 1 << 20;
+const TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest the coordinator keeps a request for news open.
+pub const HOLD: Duration = Duration::from_secs(20);
+pub const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 #[derive(Clone)]
 pub struct Settings {
@@ -54,6 +58,10 @@ impl Settings {
         self.json[key]
             .as_str()
             .ok_or(format!("settings: {key} is missing").into())
+    }
+    /// How long to wait before asking again.
+    pub fn pause(&self) -> Duration {
+        Duration::from_millis(1000 / self.num("time_scale").unwrap_or(1).max(1))
     }
     pub fn path(&self, key: &str) -> Res<PathBuf> {
         Ok(self.dir.join(self.text(key)?))
@@ -105,11 +113,11 @@ pub fn text_to_bytes(text: &str) -> Vec<u8> {
     text.chars().map(|c| c as u8).collect()
 }
 
-pub fn read_message(stream: &TcpStream) -> Res<Value> {
+pub fn read_message(input: &mut impl BufRead) -> Res<Value> {
     let mut line = String::new();
-    BufReader::new(stream.take(MAX_MESSAGE)).read_line(&mut line)?;
+    input.take(MAX_MESSAGE).read_line(&mut line)?;
     if !line.ends_with('\n') {
-        return Err(std::io::Error::new(ErrorKind::UnexpectedEof, "incomplete message").into());
+        return Err(Error::new(ErrorKind::UnexpectedEof, "incomplete message").into());
     }
     Ok(serde_json::from_str(&line)?)
 }
@@ -118,19 +126,27 @@ pub fn write_message(mut stream: &TcpStream, message: &Value) -> Res<()> {
     Ok(stream.write_all(format!("{message}\n").as_bytes())?)
 }
 
-pub fn call(settings: &Settings, message: &Value) -> Res<Value> {
-    let timeout = Duration::from_secs(5);
+pub fn connect(settings: &Settings) -> Res<TcpStream> {
     let listen = settings.text("listen")?;
     let address = listen
         .to_socket_addrs()?
         .next()
         .ok_or("bad listen address")?;
-    let stream = TcpStream::connect_timeout(&address, timeout)
-        .map_err(|e| format!("coordinator at {listen}: {e}"))?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
+    let stream = TcpStream::connect_timeout(&address, TIMEOUT)
+        .map_err(|e| Error::new(e.kind(), format!("coordinator at {listen}: {e}")))?;
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    Ok(stream)
+}
+
+/// Fails with an `io::Error` only when it is unknown whether the request arrived.
+pub fn call(settings: &Settings, message: &Value) -> Res<Value> {
+    let stream = connect(settings)?;
+    if message["do"] == "news" {
+        stream.set_read_timeout(Some(HOLD + TIMEOUT))?;
+    }
     write_message(&stream, message)?;
-    let reply = read_message(&stream)?;
+    let reply = read_message(&mut BufReader::new(&stream))?;
     match reply["error"].as_str() {
         Some(e) => Err(e.into()),
         None => Ok(reply),

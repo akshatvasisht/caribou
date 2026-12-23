@@ -19,6 +19,23 @@ const BAD: u8 = 2;
 
 /// Passes one message on. A bad link loses requests, loses replies, repeats and delays.
 fn carry(mut near: TcpStream, port: u32, mode: u8, number: usize) -> Option<()> {
+    let mut request = String::new();
+    let mut input = BufReader::new(near.try_clone().ok()?);
+    input.read_line(&mut request).ok()?;
+    if request.contains(r#""do":"git""#) {
+        let refused = mode == CUT || (mode == BAD && number % 5 < 3);
+        let mut far = TcpStream::connect(format!("127.0.0.1:{port}")).ok()?;
+        far.write_all(request.as_bytes()).ok()?;
+        let mut back = far.try_clone().ok()?;
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut back, &mut near);
+            let _ = near.shutdown(std::net::Shutdown::Both);
+        });
+        if !refused {
+            let _ = std::io::copy(&mut input, &mut far);
+        }
+        return far.shutdown(std::net::Shutdown::Write).ok();
+    }
     let deliver = |request: &str| {
         let mut far = TcpStream::connect(format!("127.0.0.1:{port}")).ok()?;
         far.write_all(request.as_bytes()).ok()?;
@@ -26,10 +43,6 @@ fn carry(mut near: TcpStream, port: u32, mode: u8, number: usize) -> Option<()> 
         BufReader::new(far).read_line(&mut reply).ok()?;
         Some(reply)
     };
-    let mut request = String::new();
-    BufReader::new(near.try_clone().ok()?)
-        .read_line(&mut request)
-        .ok()?;
     let fault = if mode == BAD { number % 6 } else { 5 };
     match (mode, fault) {
         (CUT, _) | (_, 0) => {}
@@ -56,6 +69,13 @@ fn systemctl(args: &[&str]) -> String {
         .output()
         .unwrap();
     String::from_utf8(out.stdout).unwrap()
+}
+
+fn git(folder: &Path, args: &[&str]) {
+    let who = ["-c", "user.name=test", "-c", "user.email=test"];
+    let mut command = Command::new("git");
+    command.current_dir(folder).args(who).args(args);
+    assert!(command.status().unwrap().success());
 }
 
 struct Pool {
@@ -94,6 +114,7 @@ impl Pool {
         let settings = json!({"listen": format!("127.0.0.1:{port}"), "kernel": KERNEL, "data": "data",
             "keep_days": 30, "give_up_after": 3, "clock_error_seconds": 60,
             "hold_after_minutes": 2, "ram_reserve_mb": 0, "machines": machines, "suspect_after_heartbeats": 4, "worker_hang_seconds": 80,
+            "forget_copy_after_days": 30, "largest_result_mb": 1,
             "default_job": {"cores": 1, "ram_mb": 64, "vram_mb": 0}, "time_scale": scale});
         std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
         let mut pool = Pool {
@@ -183,6 +204,7 @@ impl Pool {
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_pool"));
         c.args(args)
+            .current_dir(&self.dir)
             .env_remove("T3CODE_THREAD_ID")
             .env("POOL_SETTINGS", self.dir.join("settings.json"));
         c
@@ -195,11 +217,45 @@ impl Pool {
         let out = self.command(args).output().unwrap();
         (out.status.success(), String::from_utf8(out.stdout).unwrap())
     }
-    fn send(&self, message: &Value) {
+    fn send(&self, message: &Value) -> Value {
         let mut stream = TcpStream::connect(format!("127.0.0.1:{}", self.port)).unwrap();
         stream.write_all(format!("{message}\n").as_bytes()).unwrap();
         let mut answer = String::new();
         BufReader::new(stream).read_line(&mut answer).unwrap();
+        serde_json::from_str(&answer).unwrap()
+    }
+    /// A project with a committed file, an ignored one, and changes that are not committed.
+    fn project(&self) -> PathBuf {
+        let folder = self.dir.join("project");
+        std::fs::create_dir_all(folder.join("part")).unwrap();
+        git(&folder, &["init", "--quiet"]);
+        std::fs::write(folder.join(".gitignore"), "made\ncache\n").unwrap();
+        std::fs::write(folder.join("part/file"), "old\n").unwrap();
+        std::fs::write(folder.join("gone"), "").unwrap();
+        git(&folder, &["add", "--all"]);
+        git(&folder, &["commit", "--quiet", "-m", "first"]);
+        std::fs::write(folder.join("part/file"), "new\n").unwrap();
+        std::fs::write(folder.join("part/untracked"), "").unwrap();
+        std::fs::write(folder.join("cache"), "").unwrap();
+        std::fs::remove_file(folder.join("gone")).unwrap();
+        folder
+    }
+    /// `pool run` in a folder: its exit code, what it printed, and what pool said about it.
+    fn run_in(&self, folder: &Path, args: &[&str]) -> (i32, String, String) {
+        let mut command = self.command(&[&["run"], args].concat());
+        let out = command.current_dir(folder).output().unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    }
+    fn set(&self, key: &str, value: Value) {
+        let path = self.dir.join("settings.json");
+        let mut settings: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        settings[key] = value;
+        std::fs::write(path, settings.to_string()).unwrap();
     }
     fn lose_database(&mut self) {
         self.kill_coordinator();
@@ -294,14 +350,36 @@ fn wait_for_saves(db: &rusqlite::Connection, saves: i64) {
     while last() < first + saves && begun.elapsed() < Duration::from_millis(500) {}
 }
 
-/// Records each start, and any moment two copies of a job overlap. Every fourth job is killed once.
+/// Records each start in a result too, and any moment two copies of a job overlap. Every fourth job is killed once.
 fn tracked_script(pool: &Pool, seconds: f32) -> String {
     let dir = pool.dir.display().to_string();
     format!(
         "exec 9> {dir}/lock-$POOL_JOB; flock -n 9 || echo >> {dir}/overlap
-         echo $POOL_JOB-$POOL_ATTEMPT >> {dir}/started; sleep {seconds}
+         echo $POOL_JOB-$POOL_ATTEMPT | tee made >> {dir}/started; sleep {seconds}
          test $((POOL_JOB % 4)) != 0 || test $POOL_ATTEMPT -ge 1 || kill -KILL $$"
     )
+}
+
+fn submit_with_code(pool: &Pool, folder: &Path, script: &str) {
+    let mut command = pool.command(&["submit", "--out", "made", "--", "sh", "-c", script]);
+    let status = command.current_dir(folder).stdout(Stdio::null()).status();
+    assert!(status.unwrap().success());
+}
+
+fn assert_results_are_from_the_attempt_that_finished(pool: &Pool, folder: &Path, jobs: usize) {
+    for job in 1..=jobs as i64 {
+        assert!(pool.run(&["attach", &job.to_string()]).0);
+        let finished: i64 = pool
+            .db()
+            .query_row(
+                "SELECT attempt FROM attempts WHERE job = ?1 AND how = 'completed'",
+                [job],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let made = std::fs::read_to_string(folder.join("made")).unwrap();
+        assert_eq!(made, format!("{job}-{finished}\n"));
+    }
 }
 
 fn assert_no_attempt_ran_twice(pool: &Pool) -> usize {
@@ -328,11 +406,10 @@ fn a_job_runs_once_and_its_output_is_kept() {
     let pool = Pool::start();
     let mark = pool.dir.join("ran");
     let script = format!("echo run >> {}; echo hello; sleep 1", mark.display());
-    let job = pool.submit(&["--request", "k", "--", "sh", "-c", &script]);
-    assert_eq!(
-        job,
-        pool.submit(&["--request", "k", "--", "sh", "-c", &script])
-    );
+    let request = json!({"do": "submit", "request": "k", "submitter": "s", "project": "p",
+        "command": ["sh", "-c", script], "needs": {"cores": 1, "ram_mb": 64}});
+    let job = pool.send(&request)["job"].to_string();
+    assert_eq!(job, pool.send(&request)["job"].to_string());
     let status = pool.wait_for(&job, "completed");
     assert!(status.contains("tail: hello"), "{status}");
     std::thread::sleep(Duration::from_secs(3));
@@ -476,10 +553,17 @@ fn a_retried_job_keeps_its_place() {
 #[test]
 fn a_job_no_machine_can_run_says_so() {
     let pool = Pool::with(json!({"vram_mb": 6000}));
-    let job = pool.submit_from("a-thread", &["--vram-mb", "6001", "--", "true"]);
+    let folder = pool.project();
+    let submitted = pool
+        .command(&["submit", "--vram-mb", "6001", "--", "true"])
+        .current_dir(folder.join("part"))
+        .env("T3CODE_THREAD_ID", "a-thread")
+        .status();
+    assert!(submitted.unwrap().success());
+    let job = "1".to_string();
     let status = pool.wait_for(&job, "too big for any machine");
     assert!(status.contains("submitter: a-thread"), "{status}");
-    let project = format!("project: {}\n", env!("CARGO_MANIFEST_DIR"));
+    let project = format!("project: {}\n", folder.display());
     assert!(status.contains(&project), "{status}");
 }
 
@@ -633,13 +717,20 @@ fn an_unanswered_submit_can_be_repeated_safely() {
     pool.kill_coordinator();
     let listener = TcpListener::bind(format!("127.0.0.1:{}", pool.port)).unwrap();
     let client = pool
-        .command(&["submit", "--request", "k", "--", "true"])
-        .stderr(Stdio::piped())
+        .command(&["submit", "--", "true"])
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    drop(listener.accept().unwrap());
-    let error = String::from_utf8(client.wait_with_output().unwrap().stderr).unwrap();
-    assert!(error.contains("--request k"), "{error}");
+    let mut first = String::new();
+    BufReader::new(listener.accept().unwrap().0)
+        .read_line(&mut first)
+        .unwrap();
+    drop(listener);
+    pool.restart_coordinator();
+    let printed = client.wait_with_output().unwrap().stdout;
+    assert_eq!(String::from_utf8(printed).unwrap(), "job 1\n");
+    pool.send(&serde_json::from_str(&first).unwrap());
+    assert_eq!(pool.count("1"), 1);
 }
 
 #[test]
@@ -649,7 +740,7 @@ fn killing_the_coordinator_and_kernel_at_any_moment_loses_nothing() {
     pool.worker(0);
     pool.worker(1);
     let script = tracked_script(&pool, 0.3);
-    let mut unsent: Vec<String> = (0..JOBS).map(|n| n.to_string()).collect();
+    let mut clients: Vec<Child> = Vec::new();
     let db = pool.db();
     let begun = Instant::now();
     let mut round = 0;
@@ -659,18 +750,11 @@ fn killing_the_coordinator_and_kernel_at_any_moment_loses_nothing() {
             "{}",
             pool.run(&["status"]).1
         );
-        let sending: Vec<(String, Child)> = unsent
-            .drain(..unsent.len().min(3))
-            .map(|key| {
-                let client = pool
-                    .command(&["submit", "--request", &key, "--", "sh", "-c", &script])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .unwrap();
-                (key, client)
-            })
-            .collect();
+        for _ in 0..(JOBS - clients.len()).min(3) {
+            let mut client = pool.command(&["submit", "--", "sh", "-c", &script]);
+            client.stdout(Stdio::null()).stderr(Stdio::null());
+            clients.push(client.spawn().unwrap());
+        }
         wait_for_saves(&db, 1 + round % 4);
         if round % 3 == 0 {
             pool.kill_kernel();
@@ -678,12 +762,10 @@ fn killing_the_coordinator_and_kernel_at_any_moment_loses_nothing() {
             pool.kill_coordinator();
             pool.restart_coordinator();
         }
-        for (key, mut client) in sending {
-            if !client.wait().unwrap().success() {
-                unsent.push(key);
-            }
-        }
         round += 1;
+    }
+    for mut client in clients {
+        assert!(client.wait().unwrap().success());
     }
     assert_eq!(assert_no_attempt_ran_twice(&pool), JOBS + JOBS / 4);
     assert_eq!(pool.count("1"), JOBS);
@@ -790,7 +872,8 @@ fn output_arrives_while_a_job_runs_and_is_exact() {
     pool.send(&json!({"do": "output", "worker": pool.name(0), "job": 1, "attempt": 0, "at": 0, "text": "early\n"}));
     assert!(saved == std::fs::read(pool.dir.join(format!("data/job-output/{job}-0.log"))).unwrap());
     assert!(saved == [b"early\n", written.as_slice()].concat());
-    let left = std::fs::read_dir(pool.dir.join("data").join(pool.name(0))).unwrap();
+    let left =
+        std::fs::read_dir(pool.dir.join("data").join(pool.name(0)).join("attempts")).unwrap();
     assert_eq!(left.count(), 0);
 }
 
@@ -802,14 +885,15 @@ fn lost_late_and_repeated_messages_cost_nothing_but_time() {
     for worker in 0..2 {
         pool.worker_on_a_link(worker).store(BAD, Ordering::Relaxed);
     }
-    let script = tracked_script(&pool, 0.3);
+    let (script, folder) = (tracked_script(&pool, 0.3), pool.project());
     for _ in 0..JOBS {
-        pool.submit(&["--", "sh", "-c", &script]);
+        submit_with_code(&pool, &folder, &script);
     }
     pool.wait("all completed", |p| {
         p.count("outcome = 'completed'") == JOBS
     });
     assert_eq!(assert_no_attempt_ran_twice(&pool), JOBS + JOBS / 4);
+    assert_results_are_from_the_attempt_that_finished(&pool, &folder, JOBS);
 }
 
 #[test]
@@ -830,9 +914,9 @@ fn a_random_mix_of_every_fault_still_finishes_every_job() {
     let machine = json!({"cores": 2});
     let mut pool = Pool::coordinator(&[machine.clone(), machine], 30);
     let links = [pool.worker_on_a_link(0), pool.worker_on_a_link(1)];
-    let script = tracked_script(&pool, 1.5);
+    let (script, folder) = (tracked_script(&pool, 1.5), pool.project());
     for _ in 0..JOBS {
-        pool.submit(&["--", "sh", "-c", &script]);
+        submit_with_code(&pool, &folder, &script);
     }
     let db = pool.db();
     let mut killable = 1;
@@ -873,6 +957,228 @@ fn a_random_mix_of_every_fault_still_finishes_every_job() {
         "{}",
         pool.run(&["status"]).1
     );
+    assert_results_are_from_the_attempt_that_finished(&pool, &folder, JOBS);
     pool.kill_coordinator();
     assert_history_gives_saved_state(&pool);
+}
+
+#[test]
+fn run_sends_the_code_as_it_is_and_brings_results_back() {
+    let pool = Pool::start();
+    let folder = pool.project();
+    let setup = json!({"scripts": [{"name": "Dev", "command": "false"},
+        {"name": "Setup", "command": "echo setting up; echo >> cache", "runOnWorktreeCreate": true}]});
+    std::fs::write(folder.join("t3.json"), setup.to_string()).unwrap();
+    let script = "cat file; ls; ls ..; wc -l < ../cache; touch left; mkdir -p ../made/deep
+        printf '1\\r\\n' > ../made/deep/result; echo changed > file; exit 3";
+    let args = [
+        "--out", "../made", "--out", "file", "--", "sh", "-c", script,
+    ];
+    let (code, shown, said) = pool.run_in(&folder.join("part"), &args);
+    assert_eq!(code, 3, "{shown}{said}");
+    let expected = "setting up\nnew\nfile\nuntracked\ncache\npart\nt3.json\n1\n";
+    assert_eq!(shown, expected, "{said}");
+    let read = |path: &str| std::fs::read_to_string(folder.join(path)).unwrap();
+    assert_eq!(read("made/deep/result"), "1\r\n");
+    assert_eq!(read("part/file"), "changed\n");
+    assert!(!folder.join("part/left").exists());
+
+    let (code, shown, said) = pool.run_in(&folder, &["--", "sh", "-c", "ls . part; wc -l < cache"]);
+    let expected = ".:\ncache\nmade\npart\nt3.json\n\npart:\nfile\nuntracked\n1\n";
+    assert_eq!((code, shown.as_str()), (0, expected), "{said}");
+    let staged = Command::new("git")
+        .args(["diff", "--cached", "--name-only"])
+        .current_dir(&folder)
+        .output()
+        .unwrap();
+    assert!(staged.stdout.is_empty(), "the project's index changed");
+}
+
+#[test]
+fn a_failed_setup_is_reported_and_tried_again() {
+    let pool = Pool::start();
+    let folder = pool.project();
+    let setup = |command: &str| {
+        let config = json!({"scripts": [{"command": command, "runOnWorktreeCreate": true}]});
+        std::fs::write(folder.join("t3.json"), config.to_string()).unwrap();
+    };
+    setup("exit 5");
+    let (code, shown, _) = pool.run_in(&folder, &["--", "echo", "ran"]);
+    assert_eq!(code, 5);
+    assert!(shown.contains("the setup script in t3.json failed") && !shown.contains("ran\n"));
+    setup("echo ready");
+    let (code, shown, _) = pool.run_in(&folder, &["--", "echo", "ran"]);
+    assert_eq!((code, shown.as_str()), (0, "ready\nran\n"));
+}
+
+#[test]
+fn jobs_at_the_same_time_never_share_a_copy() {
+    let pool = Pool::with(json!({"cores": 2}));
+    let folder = pool.project();
+    let script = "test ! -e cache; echo $?; touch cache; sleep 2; pwd";
+    let run = || pool.run_in(&folder, &["--", "sh", "-c", script]).1;
+    let (first, second) = std::thread::scope(|s| {
+        let (a, b) = (s.spawn(run), s.spawn(run));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(first.starts_with("0\n") && second.starts_with("0\n") && first != second);
+    assert!(run().starts_with("1\n"), "a free copy was not used again");
+}
+
+#[test]
+fn a_job_outlives_whoever_follows_it() {
+    let mut pool = Pool::start();
+    let folder = pool.project();
+    let script = "echo one; sleep 2; echo two; echo result > made";
+    let mut run = pool
+        .command(&["run", "--out", "made", "--", "sh", "-c", script])
+        .current_dir(&folder)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(run.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "one\n");
+    run.kill().unwrap();
+    run.wait().unwrap();
+    pool.wait_for("1", "completed");
+    assert!(!folder.join("made").exists());
+
+    pool.kill_coordinator();
+    let attach = pool
+        .command(&["attach", "1"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    pool.restart_coordinator();
+    let out = attach.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "one\ntwo\n");
+    let made = folder.join("made");
+    assert_eq!(std::fs::read_to_string(&made).unwrap(), "result\n");
+
+    std::fs::write(&made, "edited since").unwrap();
+    assert!(pool.run(&["attach", "1"]).0);
+    assert_eq!(std::fs::read_to_string(&made).unwrap(), "edited since");
+}
+
+#[test]
+fn only_the_attempt_that_finished_gives_results() {
+    let pool = Pool::start();
+    let folder = pool.project();
+    let script = "echo $POOL_ATTEMPT | tee made; test $POOL_ATTEMPT = 1 || kill -KILL $$";
+    let (code, shown, said) = pool.run_in(&folder, &["--out", "made", "--", "sh", "-c", script]);
+    assert_eq!((code, shown.as_str()), (0, "0\n1\n"), "{said}");
+    assert!(said.contains("ended early (killed)"), "{said}");
+    assert_eq!(std::fs::read_to_string(folder.join("made")).unwrap(), "1\n");
+}
+
+#[test]
+fn a_result_that_is_too_large_stays_where_it_was_made() {
+    let pool = Pool::start();
+    let folder = pool.project();
+    let script = "head -c 2000000 /dev/zero > made";
+    let (code, shown, _) = pool.run_in(&folder, &["--out", "made", "--", "sh", "-c", script]);
+    assert_eq!(code, 0);
+    assert!(!folder.join("made").exists());
+    let kept = shown.trim().rsplit(' ').next().unwrap();
+    let size = Path::new(kept).join("made").metadata().unwrap().len();
+    assert_eq!(size, 2000000, "{shown}");
+}
+
+#[test]
+fn every_attempt_is_measured_and_logged() {
+    let pool = Pool::start();
+    let script = "test $POOL_ATTEMPT = 1 || kill -KILL $$
+        exec python3 -c 'import time; x = b\"1\" * (40 << 20); time.sleep(1)'";
+    let job = pool.submit(&["--", "sh", "-c", script]);
+    pool.wait_for(&job, "completed");
+    let db = pool.db();
+    let mut query = db
+        .prepare("SELECT how, exit, run_ms, peak_mb, cpu_ms, busy_percent, machine FROM attempts")
+        .unwrap();
+    type Row = (String, i64, i64, i64, i64, i64, String);
+    let rows: Vec<Row> = query
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let [killed, completed] = rows.as_slice() else {
+        panic!("{rows:?}")
+    };
+    assert!(killed.0 == "killed" && killed.1 == -1, "{rows:?}");
+    assert!(completed.0 == "completed" && completed.1 == 0, "{rows:?}");
+    assert!((1000..3000).contains(&completed.2), "{rows:?}");
+    assert!((40..64).contains(&completed.3), "{rows:?}");
+    assert!(completed.4 > 0 && completed.5 <= 100, "{rows:?}");
+    assert_eq!(completed.6, pool.name(0));
+}
+
+#[test]
+fn an_attempt_that_cannot_start_does_not_end_the_worker() {
+    let pool = Pool::with(json!({"cores": 2}));
+    let running = pool.submit(&["--", "sleep", "4"]);
+    pool.wait("start", |p| p.units().contains("running"));
+    let copies = pool.dir.join("data").join(pool.name(0)).join("copies");
+    let aside = copies.with_file_name("aside");
+    std::fs::rename(&copies, &aside).unwrap();
+    std::fs::write(&copies, "").unwrap();
+    let job = pool.submit(&["--", "true"]);
+    let status = pool.wait_for(&job, "gave up");
+    assert!(status.contains("could not start"), "{status}");
+    std::fs::remove_file(&copies).unwrap();
+    std::fs::rename(&aside, &copies).unwrap();
+    assert!(pool.wait_for(&running, "completed").contains("fails: 0"));
+}
+
+#[test]
+fn unused_copies_and_sent_code_are_deleted() {
+    let mut pool = Pool::coordinator(&[json!({})], 30);
+    pool.set("forget_copy_after_days", 0.into());
+    pool.set("keep_days", 0.into());
+    pool.worker(0);
+    let folder = pool.project();
+    assert_eq!(pool.run_in(&folder, &["--", "touch", "cache"]).0, 0);
+    assert_eq!(
+        pool.run_in(&folder, &["--", "test", "!", "-e", "cache"]).0,
+        0
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    pool.kill_coordinator();
+    pool.restart_coordinator();
+    pool.wait("coordinator", |p| p.run(&["status"]).0);
+    let refs = Command::new("git")
+        .args(["for-each-ref"])
+        .current_dir(pool.dir.join("data/code.git"))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(refs.stdout).unwrap(), "");
+}
+
+#[test]
+fn an_idle_machine_starts_a_job_at_once() {
+    let pool = Pool::coordinator(&[json!({})], 1);
+    let name = pool.name(0);
+    assert!(pool.run(&["worker", &name]).0);
+    pool.wait("worker", |p| p.is_up(0));
+    let folder = pool.project();
+    pool.run_in(&folder, &["--", "true"]);
+    let begun = Instant::now();
+    assert_eq!(pool.run_in(&folder, &["--", "true"]).0, 0);
+    let took = begun.elapsed();
+    println!("took {took:?}");
+    assert!(took < Duration::from_secs(3), "{took:?}");
 }

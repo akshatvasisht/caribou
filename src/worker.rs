@@ -2,13 +2,15 @@ use crate::wire::{self, Res, Settings, Stamp};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 type Attempt = (u64, u64);
 
@@ -25,6 +27,8 @@ struct Worker {
     last_beat: Option<Stamp>,
     ready: HashMap<Attempt, Value>,
     running: HashMap<Attempt, Child>,
+    copies: HashMap<Attempt, PathBuf>,
+    news: Arc<AtomicBool>,
     ended: HashSet<Attempt>,
     sent: HashMap<Attempt, u64>,
     reports: VecDeque<(Attempt, Value)>,
@@ -90,6 +94,34 @@ fn capacity(settings: &Settings, name: &str) -> Res<Value> {
     Ok(found)
 }
 
+fn older_than(path: &Path, days: u64, scale: u64) -> bool {
+    let changed = path.metadata().and_then(|m| m.modified());
+    let age = changed.map(|t| SystemTime::now().duration_since(t).unwrap_or_default());
+    age.is_ok_and(|age| age.as_millis() as u64 * scale >= days * wire::DAY_MS)
+}
+
+fn entries(folder: &Path) -> Res<Vec<PathBuf>> {
+    let list = std::fs::read_dir(folder)?;
+    list.map(|e| Ok(e?.path())).collect()
+}
+
+/// Tells the main loop to send a heartbeat as soon as the coordinator has something new for it.
+fn listen_for_news(settings: Settings, name: String, news: Arc<AtomicBool>) {
+    let mut seen = Value::Null;
+    loop {
+        let request = json!({"do": "news", "worker": name, "seen": seen});
+        match wire::call(&settings, &request) {
+            Ok(reply) => {
+                if reply["seen"] != seen {
+                    seen = reply["seen"].clone();
+                    news.store(true, Ordering::Relaxed);
+                }
+            }
+            Err(_) => sleep(settings.pause()),
+        }
+    }
+}
+
 fn worker_unit(name: &str) -> String {
     format!("poolworker-{name}.service")
 }
@@ -138,8 +170,11 @@ impl Worker {
     fn unit(&self, (job, attempt): Attempt) -> String {
         format!("pool-{}-{job}-{attempt}.scope", self.name)
     }
-    fn log(&self, (job, attempt): Attempt) -> PathBuf {
-        self.dir.join(format!("{job}-{attempt}.log"))
+    fn file(&self, (job, attempt): Attempt, kind: &str) -> PathBuf {
+        self.dir.join(format!("attempts/{job}-{attempt}.{kind}"))
+    }
+    fn log(&self, attempt: Attempt) -> PathBuf {
+        self.file(attempt, "log")
     }
     fn units(&self) -> Res<Vec<String>> {
         let pattern = format!("pool-{}-*.scope", self.name);
@@ -163,7 +198,7 @@ impl Worker {
     }
 
     fn wait_to_retry(&self) {
-        sleep(Duration::from_millis(1000 / self.scale));
+        sleep(self.settings.pause());
     }
 
     fn grace(&self) -> Duration {
@@ -223,7 +258,70 @@ impl Worker {
                 stopping.insert(attempt, child);
             }
         }
-        self.stop_units(&mut stopping, Some(&names))
+        let stopped: Vec<Attempt> = stopping.keys().copied().collect();
+        self.stop_units(&mut stopping, Some(&names))?;
+        for attempt in stopped {
+            self.copies.remove(&attempt);
+        }
+        Ok(())
+    }
+
+    /// Deleting can take minutes, so the main loop only moves the folder out of the way.
+    fn throw_away(&self, path: Option<&Path>) -> Res<()> {
+        let trash = self.dir.join("trash");
+        std::fs::create_dir_all(&trash)?;
+        if let Some(path) = path {
+            let age = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
+            std::fs::rename(path, trash.join(age.as_nanos().to_string()))?;
+        }
+        std::thread::spawn(move || {
+            for old in entries(&trash).unwrap_or_default() {
+                let _ = std::fs::remove_dir_all(old);
+            }
+        });
+        Ok(())
+    }
+
+    /// The project's most recently used copy that no running job has, or a new one.
+    fn free_copy(&self, project: &str) -> Res<PathBuf> {
+        let root = self.dir.join("copies");
+        std::fs::create_dir_all(&root)?;
+        let unused_days = self.settings.num("forget_copy_after_days")?;
+        let mut best: Option<(SystemTime, PathBuf)> = None;
+        for copy in entries(&root)? {
+            if self.copies.values().any(|used| *used == copy) {
+                continue;
+            }
+            let label = copy.join("project");
+            if older_than(&label, unused_days, self.scale) {
+                self.throw_away(Some(&copy))?;
+            } else if std::fs::read_to_string(&label).is_ok_and(|p| p == project) {
+                let used = label.metadata()?.modified()?;
+                best = best.max(Some((used, copy)));
+            }
+        }
+        let copy = match best {
+            Some((_, copy)) => copy,
+            None => (0..)
+                .map(|n| root.join(n.to_string()))
+                .find(|path| !path.exists())
+                .ok_or("no free folder name")?,
+        };
+        std::fs::create_dir_all(&copy)?;
+        std::fs::write(copy.join("project"), project)?;
+        Ok(copy)
+    }
+
+    /// Results too large to send. The time keeps them apart when a new database reuses job numbers.
+    fn kept(&self, (job, attempt): Attempt) -> Res<PathBuf> {
+        let root = self.dir.join("kept");
+        std::fs::create_dir_all(&root)?;
+        for old in entries(&root)? {
+            if older_than(&old, self.settings.num("keep_days")?, self.scale) {
+                self.throw_away(Some(&old))?;
+            }
+        }
+        Ok(root.join(format!("{job}-{attempt}-{}", wire::now_ms(1))))
     }
 
     fn start(&mut self, attempt: Attempt, job: &Value) -> Res<()> {
@@ -231,11 +329,16 @@ impl Worker {
             .create(true)
             .append(true)
             .open(self.log(attempt))?;
-        let words = job["command"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str);
+        let copy = self.free_copy(
+            job["project"]
+                .as_str()
+                .ok_or("coordinator sent no project")?,
+        )?;
+        let mut order = job.clone();
+        order["machine"] = self.name.clone().into();
+        order["copy"] = copy.display().to_string().into();
+        order["kept"] = self.kept(attempt)?.display().to_string().into();
+        std::fs::write(self.file(attempt, "order"), order.to_string())?;
         let booked = |kind: &str| {
             job["booked"][kind]
                 .as_u64()
@@ -243,7 +346,11 @@ impl Worker {
         };
         let owner = worker_unit(&self.name);
         let child = Command::new("systemd-run")
-            .args(["--user", "--scope", "--quiet", "--property=MemorySwapMax=0"])
+            .args(["--user", "--scope", "--quiet"])
+            .args([
+                "--property=MemorySwapMax=0",
+                "--property=OOMPolicy=continue",
+            ])
             .arg(format!("--unit={}", self.unit(attempt)))
             .arg(format!("--property=MemoryMax={}M", booked("ram_mb")?))
             .arg(format!(
@@ -257,7 +364,10 @@ impl Worker {
                 self.grace().as_millis()
             ))
             .arg("--")
-            .args(words)
+            .arg(format!("/proc/{}/exe", std::process::id()))
+            .arg("job")
+            .arg(self.file(attempt, "order"))
+            .arg(self.file(attempt, "report"))
             .env("POOL_JOB", attempt.0.to_string())
             .env("POOL_ATTEMPT", attempt.1.to_string())
             .stdin(Stdio::null())
@@ -267,6 +377,7 @@ impl Worker {
             .spawn()?;
         println!("job {} attempt {}: started", attempt.0, attempt.1);
         self.running.insert(attempt, child);
+        self.copies.insert(attempt, copy);
         Ok(())
     }
 
@@ -305,7 +416,9 @@ impl Worker {
     fn heartbeat_due(&self) -> Res<bool> {
         Ok(match self.last_beat {
             Some(t) => {
-                !self.ready.is_empty() || t.elapsed(self.scale)? >= self.setting("heartbeat")?
+                !self.ready.is_empty()
+                    || self.news.load(Ordering::Relaxed)
+                    || t.elapsed(self.scale)? >= self.setting("heartbeat")?
             }
             None => true,
         })
@@ -313,45 +426,38 @@ impl Worker {
 
     fn forget_output(&mut self, attempt: Attempt) {
         self.sent.remove(&attempt);
-        let _ = std::fs::remove_file(self.log(attempt));
-    }
-
-    fn report(&mut self, kind: &str, attempt: Attempt, exit: Option<i32>, out_of_memory: bool) {
-        let report = json!({"do": kind, "worker": self.name, "job": attempt.0,
-            "attempt": attempt.1, "exit": exit, "out_of_memory": out_of_memory});
-        self.reports.push_back((attempt, report));
-    }
-
-    fn ran_out_of_memory(&self, attempt: Attempt) -> Res<bool> {
-        let unit = self.unit(attempt);
-        let show = |what: &str| systemctl(&["show", what, "--value", &unit]);
-        if show("--property=Result")?.trim() != "oom-kill" {
-            return Ok(false);
+        for kind in ["log", "order", "report"] {
+            let _ = std::fs::remove_file(self.file(attempt, kind));
         }
-        let booked = show("--property=MemoryMax")?.trim().parse::<u64>()? >> 20;
-        let mut log = File::options().append(true).open(self.log(attempt))?;
-        writeln!(
-            log,
-            "pool: stopped for using more memory than it booked ({booked} MB)"
-        )?;
-        systemctl(&["reset-failed", &unit])?;
-        Ok(true)
+    }
+
+    fn report(&mut self, kind: &str, attempt: Attempt, mut report: Value) {
+        report["do"] = kind.into();
+        report["worker"] = self.name.clone().into();
+        report["job"] = attempt.0.into();
+        report["attempt"] = attempt.1.into();
+        self.reports.push_back((attempt, report));
     }
 
     fn collect_finished(&mut self) -> Res<()> {
         let mut finished = Vec::new();
         for (attempt, child) in &mut self.running {
-            if let Some(status) = child.try_wait()? {
-                finished.push((*attempt, status));
+            if child.try_wait()?.is_some() {
+                finished.push(*attempt);
             }
         }
-        for (attempt, status) in finished {
+        for attempt in finished {
             self.stop(vec![attempt])?;
-            let out_of_memory = self.ran_out_of_memory(attempt)?;
-            let ended_by_itself = out_of_memory || status.code().is_some();
-            let kind = if ended_by_itself { "complete" } else { "fail" };
-            let exit = status.code().unwrap_or(-1);
-            self.report(kind, attempt, Some(exit), out_of_memory);
+            let left = std::fs::read_to_string(self.file(attempt, "report"));
+            let mut report = left
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .unwrap_or(json!({"exit": null}));
+            let finished = report["exit"].is_i64() || report["out_of_memory"] == true;
+            if report["exit"].is_null() {
+                report["exit"] = (-1).into();
+            }
+            self.report(if finished { "complete" } else { "fail" }, attempt, report);
         }
         Ok(())
     }
@@ -371,12 +477,17 @@ impl Worker {
         self.stop(self.running.keys().copied().collect())?;
         self.stop_units(&mut HashMap::new(), None)?;
         systemctl(&["reset-failed", &format!("pool-{}-*.scope", self.name)])?;
+        self.copies.clear();
         self.reports.clear();
         self.ready.clear();
         self.ended.clear();
         self.sent.clear();
-        std::fs::remove_dir_all(&self.dir)?;
-        std::fs::create_dir(&self.dir)?;
+        let attempts = self.dir.join("attempts");
+        if attempts.exists() {
+            std::fs::remove_dir_all(&attempts)?;
+        }
+        std::fs::create_dir_all(&attempts)?;
+        self.throw_away(None)?;
         let mut request = json!({"do": "join", "joins": 0, "worker": self.name,
             "capacity": capacity(&self.settings, &self.name)?});
         let mut told = false;
@@ -409,8 +520,13 @@ impl Worker {
         if self.lease.elapsed(self.scale)? >= self.setting("workerLease")? {
             let lost: Vec<Attempt> = self.running.keys().copied().collect();
             self.stop(lost.clone())?;
-            lost.into_iter()
-                .for_each(|a| self.report("fail", a, None, false));
+            lost.into_iter().for_each(|a| {
+                self.report(
+                    "fail",
+                    a,
+                    json!({"why": "its machine lost the coordinator"}),
+                )
+            });
             self.ready.clear();
         }
         Ok(())
@@ -445,6 +561,7 @@ impl Worker {
         }
         let sent = Stamp::now()?;
         self.last_beat = Some(sent);
+        self.news.store(false, Ordering::Relaxed);
         let running: Vec<&Attempt> = self.running.keys().chain(self.ready.keys()).collect();
         let request = json!({"do": "renew", "worker": self.name, "running": running});
         let Ok(reply) = wire::call(&self.settings, &request) else {
@@ -483,7 +600,12 @@ impl Worker {
                 continue;
             }
             if listed.contains_key(&attempt) {
-                self.start(attempt, &job)?;
+                if let Err(e) = self.start(attempt, &job) {
+                    println!("job {} attempt {}: {e}", attempt.0, attempt.1);
+                    self.ended.insert(attempt);
+                    let why = format!("could not start: {e}");
+                    self.report("fail", attempt, json!({"exit": -1, "why": why}));
+                }
             } else {
                 self.ready.insert(attempt, job);
             }
@@ -493,6 +615,9 @@ impl Worker {
 
     fn work(&mut self) -> Res<()> {
         self.join()?;
+        let (settings, name) = (self.settings.clone(), self.name.clone());
+        let news = self.news.clone();
+        std::thread::spawn(move || listen_for_news(settings, name, news));
         loop {
             sleep(POLL);
             tell_systemd("WATCHDOG=1")?;
@@ -542,6 +667,8 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
         last_beat: None,
         ready: HashMap::new(),
         running: HashMap::new(),
+        copies: HashMap::new(),
+        news: Arc::new(AtomicBool::new(false)),
         ended: HashSet::new(),
         sent: HashMap::new(),
         reports: VecDeque::new(),

@@ -1,14 +1,21 @@
 #![deny(clippy::unwrap_used)]
 
+mod code;
 mod coordinator;
+mod runner;
 mod wire;
 mod worker;
 
 use serde_json::{Value, json};
+use std::io::Write;
+use std::path::Path;
 use wire::{Res, Settings, call};
 
 const USAGE: &str = "usage:
-  pool submit [--cores N] [--ram-mb N] [--vram-mb N] [--request KEY] -- COMMAND [ARGS...]
+  pool run [--cores N] [--ram-mb N] [--vram-mb N] [--out PATH] -- COMMAND [ARGS...]
+                            runs it, shows its output, exits with its code, brings back each --out
+  pool attach JOB           follows a job again; stopping run or attach does not stop the job
+  pool submit ...           like run, but only prints the job number
   pool status [JOB]
   pool cancel JOB
   pool coordinator
@@ -25,51 +32,117 @@ fn job_id(text: Option<&String>) -> Res<u64> {
         .ok_or("expected a job number".into())
 }
 
-/// The main Git folder, which every worktree of a project shares.
-fn project() -> Res<String> {
-    let git = std::process::Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output();
-    let folder = match git {
-        Ok(out) if out.status.success() => String::from_utf8(out.stdout)?,
-        _ => std::env::current_dir()?.display().to_string(),
-    };
-    Ok(folder.trim_end().trim_end_matches("/.git").into())
+/// Asks again until there is an answer, so the request must be safe to repeat.
+fn insist(settings: &Settings, request: &Value) -> Res<Value> {
+    let mut told = false;
+    loop {
+        match call(settings, request) {
+            Err(e) if e.is::<std::io::Error>() => {
+                if !told {
+                    eprintln!("pool: no answer yet, still trying: {e}");
+                    told = true;
+                }
+                std::thread::sleep(settings.pause());
+            }
+            done => return done,
+        }
+    }
 }
 
-fn submit(settings: &Settings, args: &[String]) -> Res<()> {
+/// The key makes a repeated request the same job, so it cannot run twice.
+fn submit(settings: &Settings, args: &[String]) -> Res<(Value, Value)> {
     let split = args.iter().position(|a| a == "--").ok_or(USAGE)?;
-    let project = project()?;
-    let mut request = json!({"do": "submit", "command": args[split + 1..],
-        "submitter": std::env::var("T3CODE_THREAD_ID").unwrap_or(project.clone()), "project": project,
-        "request": std::fs::read_to_string("/proc/sys/kernel/random/uuid")?.trim()});
+    let mut needs = json!({});
     for (_, kind) in NEEDS {
-        request["needs"][kind] = settings.num(&format!("default_job.{kind}"))?.into();
+        needs[kind] = settings.num(&format!("default_job.{kind}"))?.into();
     }
+    let mut out = Vec::new();
     for pair in args[..split].chunks(2) {
         match pair {
-            [flag, key] if flag == "--request" => request["request"] = key.as_str().into(),
+            [flag, path] if flag == "--out" => out.push(path.clone()),
             [flag, n] => match NEEDS.iter().find(|(f, _)| f == flag) {
-                Some((_, kind)) => request["needs"][kind] = n.parse::<u64>()?.into(),
+                Some((_, kind)) => needs[kind] = n.parse::<u64>()?.into(),
                 None => return Err(USAGE.into()),
             },
             _ => return Err(USAGE.into()),
         }
     }
-    let reply = call(settings, &request).map_err(|e| {
-        if e.is::<std::io::Error>() {
-            format!(
-                "no answer ({e}), so the job may or may not be queued.\n\
-                     Repeat the command with --request {} and it cannot run twice",
-                text(&request["request"])
+    let here = std::env::current_dir()?;
+    let project = code::project(&here);
+    let key = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+    let source = code::snapshot(settings, &here, &out)?;
+    if source.is_null() {
+        eprintln!("pool: this folder is not in Git, so the command starts in an empty one");
+    }
+    let request = json!({"do": "submit", "command": args[split + 1..], "needs": needs,
+        "submitter": std::env::var("T3CODE_THREAD_ID").unwrap_or(project.clone()),
+        "project": project, "source": source, "request": key.trim()});
+    let job = insist(settings, &request)?["job"].clone();
+    Ok((job, request["request"].clone()))
+}
+
+fn bring_back(settings: &Settings, job: &Value) -> Res<()> {
+    let Some(commit) = job["result"].as_str().filter(|_| job["delivered"] == false) else {
+        return Ok(());
+    };
+    let mut top = std::path::PathBuf::from(text(&job["source"]["top"]));
+    if !top.exists() {
+        let here = std::env::current_dir()?;
+        if job["project"] != code::project(&here) {
+            return Err(format!(
+                "{} is gone; attach from another folder of the project to get the results",
+                top.display()
             )
-            .into()
-        } else {
-            e
+            .into());
         }
-    })?;
-    println!("job {}", reply["job"]);
+        top = here;
+    }
+    code::bring_back(settings, &top, commit)?;
+    insist(settings, &json!({"do": "delivered", "job": job["job"]}))?;
+    for path in job["source"]["out"].as_array().into_iter().flatten() {
+        eprintln!(
+            "pool: brought back {}",
+            Path::new(&top).join(text(path)).display()
+        );
+    }
     Ok(())
+}
+
+/// Follows a job until it closes, and returns the code to exit with.
+fn attach(settings: &Settings, job: &Value, key: Value) -> Res<i32> {
+    let mut seen = json!({"do": "news", "job": job, "key": key});
+    loop {
+        let news = insist(settings, &seen)?;
+        if news["nothing"] == true {
+            continue;
+        }
+        if seen["attempt"].is_u64() && news["attempt"] != seen["attempt"] {
+            eprintln!(
+                "pool: the last attempt ended early ({}), so it starts again",
+                text(&news["last_attempt"])
+            );
+        }
+        if news["state"] != seen["state"] && news["closed"] == false {
+            eprintln!("pool: job {job} {}", text(&news["state"]));
+        }
+        let mut shown = std::io::stdout().lock();
+        shown.write_all(&wire::text_to_bytes(news["text"].as_str().unwrap_or("")))?;
+        shown.flush()?;
+        for key in ["key", "attempt", "at", "state"] {
+            seen[key] = news[key].clone();
+        }
+        if news["closed"] == true && news["text"] == "" {
+            bring_back(settings, &news)?;
+            let state = text(&news["state"]);
+            if state != "completed" {
+                eprintln!("pool: job {job} {state}");
+            }
+            return Ok(match (state.as_str(), news["exit"].as_i64()) {
+                ("completed" | "failed", Some(code)) => code as i32,
+                _ => 1,
+            });
+        }
+    }
 }
 
 fn status(settings: &Settings, args: &[String]) -> Res<()> {
@@ -117,6 +190,9 @@ fn status(settings: &Settings, args: &[String]) -> Res<()> {
                 "attempt",
                 "fails",
                 "exit",
+                "last_attempt",
+                "run_ms",
+                "peak_mb",
                 "output",
                 "tail",
             ] {
@@ -136,27 +212,41 @@ fn text(v: &Value) -> String {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = Settings::load().and_then(|settings| match args.first().map(String::as_str) {
-        Some("submit") => submit(&settings, &args[1..]),
-        Some("status") => status(&settings, &args[1..]),
+        Some("run") => {
+            let (job, key) = submit(&settings, &args[1..])?;
+            eprintln!("pool: job {job}, to follow it again: pool attach {job}");
+            attach(&settings, &job, key)
+        }
+        Some("attach") => attach(&settings, &job_id(args.get(1))?.into(), Value::Null),
+        Some("submit") => {
+            println!("job {}", submit(&settings, &args[1..])?.0);
+            Ok(0)
+        }
+        Some("git") => code::connect(&settings, args.get(1).map_or("", String::as_str)).map(|_| 0),
+        Some("job") => match &args[1..] {
+            [order, report] => runner::run(&settings, order.as_ref(), report.as_ref()).map(|_| 0),
+            _ => Err(USAGE.into()),
+        },
+        Some("status") => status(&settings, &args[1..]).map(|_| 0),
         Some("cancel") => {
             let id = job_id(args.get(1))?;
             let done = call(&settings, &json!({"do": "cancel", "job": id}))?["cancelled"] == true;
             println!(
                 "{}",
                 if done {
-                    "cancelled; it stops at the machine's next heartbeat"
+                    "cancelled; its machine is told to stop it"
                 } else {
                     "nothing to cancel"
                 }
             );
-            Ok(())
+            Ok(0)
         }
-        Some("coordinator") => coordinator::run(&settings),
-        Some("worker") => worker::run(&settings, args.get(1).map_or("", String::as_str)),
+        Some("coordinator") => coordinator::run(&settings).map(|_| 0),
+        Some("worker") => worker::run(&settings, args.get(1).map_or("", String::as_str)).map(|_| 0),
         _ => Err(USAGE.into()),
     });
-    if let Err(e) = result {
+    std::process::exit(result.unwrap_or_else(|e| {
         eprintln!("{e}");
-        std::process::exit(1);
-    }
+        1
+    }));
 }

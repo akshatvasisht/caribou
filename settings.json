@@ -3,6 +3,8 @@
   "kernel": "lean/.lake/build/bin/poolkernel",
   "data": "data",
   "keep_days": 30,
+  "forget_copy_after_days": 30,
+  "largest_result_mb": 200,
   "give_up_after": 3,
   "clock_error_seconds": 60,
   "worker_hang_seconds": 80,

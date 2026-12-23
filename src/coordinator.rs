@@ -1,11 +1,12 @@
-use crate::wire::{self, Fatal, Res, Settings};
+use crate::code;
+use crate::wire::{self, DAY_MS, Fatal, Res, Settings};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -17,13 +18,19 @@ const SCHEMA: &str = "
   CREATE TABLE IF NOT EXISTS nodes (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
     joins INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, request TEXT UNIQUE NOT NULL,
-    submitter TEXT NOT NULL, project TEXT NOT NULL, command TEXT NOT NULL, submitted INTEGER NOT NULL,
-    fails INTEGER NOT NULL DEFAULT 0, outcome TEXT, closed INTEGER, exit INTEGER, machine TEXT);
+    submitter TEXT NOT NULL, project TEXT NOT NULL, command TEXT NOT NULL, source TEXT,
+    submitted INTEGER NOT NULL, fails INTEGER NOT NULL DEFAULT 0, outcome TEXT, closed INTEGER,
+    result TEXT, delivered INTEGER NOT NULL DEFAULT 0);
+  CREATE TABLE IF NOT EXISTS attempts (job INTEGER NOT NULL, attempt INTEGER NOT NULL,
+    machine TEXT NOT NULL, ended INTEGER NOT NULL, how TEXT NOT NULL, exit INTEGER, run_ms INTEGER,
+    cpu_ms INTEGER, peak_mb INTEGER, busy_percent INTEGER, PRIMARY KEY (job, attempt)) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS jobs_open ON jobs (id) WHERE closed IS NULL;
+  CREATE INDEX IF NOT EXISTS jobs_owed ON jobs (result) WHERE result IS NOT NULL AND delivered = 0;
   CREATE INDEX IF NOT EXISTS jobs_closed ON jobs (closed);
   CREATE INDEX IF NOT EXISTS jobs_turns ON jobs (submitter, closed);";
 
 const TAIL_BYTES: u64 = 2000;
-const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+const NEWS_BYTES: u64 = 128 * 1024;
 
 struct Kernel {
     path: PathBuf,
@@ -73,11 +80,20 @@ struct NewJob<'a> {
     submitter: &'a str,
     project: &'a str,
     command: &'a Value,
+    source: Option<String>,
+}
+
+/// A request for news that waits for its answer.
+struct Held {
+    request: Value,
+    reply: Sender<Value>,
+    since: Instant,
 }
 
 struct Coordinator {
     db: Connection,
     output: PathBuf,
+    store: PathBuf,
     kernel: Kernel,
     settings: Settings,
     config: Value,
@@ -120,6 +136,8 @@ impl Coordinator {
             std::fs::rename(&output, old)?;
         }
         std::fs::create_dir_all(&output)?;
+        let store = data.join("code.git");
+        code::open_store(&store)?;
         let state = saved.map_or(Ok(Value::Null), |s| serde_json::from_str(&s))?;
         let mut kernel = Kernel {
             path: settings.path("kernel")?,
@@ -130,6 +148,7 @@ impl Coordinator {
         let c = Coordinator {
             db,
             output,
+            store,
             kernel,
             settings: settings.clone(),
             config,
@@ -175,8 +194,17 @@ impl Coordinator {
         let tx = self.db.transaction()?;
         if let Some(job) = new_job {
             tx.execute(
-                "INSERT INTO jobs (id, request, submitter, project, command, submitted) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![job.id, job.request, job.submitter, job.project, job.command.to_string(), now as i64],
+                "INSERT INTO jobs (id, request, submitter, project, command, source, submitted)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    job.id,
+                    job.request,
+                    job.submitter,
+                    job.project,
+                    job.command.to_string(),
+                    job.source,
+                    now as i64
+                ],
             )?;
         }
         tx.execute(
@@ -188,13 +216,15 @@ impl Coordinator {
              ON CONFLICT (one) DO UPDATE SET json = excluded.json, last_event = excluded.last_event",
             params![next.to_string(), tx.last_insert_rowid()],
         )?;
+        let outcome = match event["type"].as_str() {
+            Some("complete") if event["out_of_memory"] == true => "out of memory",
+            Some("complete") if event["exit"] == 0 => "completed",
+            Some("complete") => "failed",
+            Some("cancel") => "cancelled",
+            Some("fail") => event["why"].as_str().unwrap_or("killed"),
+            _ => "its machine was lost",
+        };
         for id in items(&next["done"]).take(newly_closed) {
-            let outcome = match event["type"].as_str() {
-                Some("complete") if event["out_of_memory"] == true => "out of memory",
-                Some("complete") if event["exit"] == 0 => "completed",
-                Some("complete") => "failed",
-                _ => "cancelled",
-            };
             tx.execute(
                 "UPDATE jobs SET closed = ?2, outcome = CASE WHEN ?3 = 'cancelled' AND fails >= ?4
                    THEN 'gave up' ELSE ?3 END WHERE id = ?1",
@@ -208,12 +238,36 @@ impl Coordinator {
         }
         if changed && matches!(event["type"].as_str(), Some("complete" | "fail")) {
             tx.execute(
-                "UPDATE jobs SET exit = ?2, fails = fails + ?3, machine = ?4 WHERE id = ?1",
+                "UPDATE jobs SET fails = fails + ?2, result = ?3 WHERE id = ?1",
                 params![
                     event["job"].as_i64(),
-                    event["exit"].as_i64(),
                     i64::from(event["exit"].is_i64() && event["type"] == "fail"),
-                    event["worker"].as_str()
+                    event["result"].as_str()
+                ],
+            )?;
+        }
+        let key = |alloc: &Value| {
+            let spec = &alloc["spec"];
+            (spec["id"].as_i64(), spec["attempts"].as_i64())
+        };
+        let still: HashSet<_> = items(&next["alloc"]).map(key).collect();
+        for ended in items(&self.state["alloc"]).filter(|a| !still.contains(&key(a))) {
+            let (job, attempt) = key(ended);
+            let number = |name: &str| event[name].as_i64();
+            tx.execute(
+                "INSERT INTO attempts SELECT ?1, ?2, name, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+                 FROM nodes WHERE id = ?3",
+                params![
+                    job,
+                    attempt,
+                    ended["parts"][0]["node"].as_i64(),
+                    now as i64,
+                    outcome,
+                    number("exit"),
+                    number("run_ms"),
+                    number("cpu_ms"),
+                    number("peak_mb"),
+                    number("busy_percent")
                 ],
             )?;
         }
@@ -436,6 +490,13 @@ impl Coordinator {
                 return Ok(json!({}));
             }
             "status" => return self.status(request),
+            "delivered" => {
+                self.db.execute(
+                    "UPDATE jobs SET delivered = 1 WHERE id = ?1",
+                    [request["job"].as_i64()],
+                )?;
+                return Ok(json!({}));
+            }
             other => return Err(format!("unknown request {other:?}").into()),
         };
         self.settle()?;
@@ -473,6 +534,9 @@ impl Coordinator {
             submitter: request["submitter"].as_str().ok_or("submitter missing")?,
             project: request["project"].as_str().ok_or("project missing")?,
             command: &request["command"],
+            source: Some(&request["source"])
+                .filter(|s| s.is_object())
+                .map(Value::to_string),
         };
         self.event(json!({"type": "submit", "job": job}), Some(row))?;
         Ok(json!({"job": id}))
@@ -483,16 +547,20 @@ impl Coordinator {
         for alloc in items(&self.state["alloc"]) {
             if let Some(part) = items(&alloc["parts"]).find(|p| p["node"] == node) {
                 let id = alloc["spec"]["id"].as_i64();
-                let command: String =
-                    self.db
-                        .query_row("SELECT command FROM jobs WHERE id = ?1", [id], |r| r.get(0))?;
+                let (command, project, source): (String, String, Option<String>) =
+                    self.db.query_row(
+                        "SELECT command, project, source FROM jobs WHERE id = ?1",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?;
                 let command: Value = serde_json::from_str(&command)?;
+                let source: Value = serde_json::from_str(source.as_deref().unwrap_or("null"))?;
                 let booked: serde_json::Map<String, Value> = items(&self.config["kinds"])
                     .zip(items(&part["demand"]))
                     .filter_map(|(kind, amount)| Some((kind.as_str()?.into(), amount.clone())))
                     .collect();
                 jobs.push(json!({"job": id, "attempt": alloc["spec"]["attempts"],
-                    "command": command, "booked": booked}));
+                    "command": command, "project": project, "source": source, "booked": booked}));
             }
         }
         Ok(json!({"jobs": jobs}))
@@ -512,6 +580,54 @@ impl Coordinator {
         Ok(file.write_all(&wire::text_to_bytes(text))?)
     }
 
+    /// What has changed since the request was sent, or nothing yet.
+    fn news(&self, request: &Value) -> Res<Option<Value>> {
+        if request["worker"].is_string() {
+            let node = self.node(request)?;
+            let has = |a: &&Value| items(&a["parts"]).any(|p| p["node"] == node);
+            let assigned: Value = items(&self.state["alloc"])
+                .filter(has)
+                .map(|a| json!([a["spec"]["id"], a["spec"]["attempts"]]))
+                .collect();
+            let changed = assigned != request["seen"];
+            return Ok(changed.then(|| json!({"seen": assigned})));
+        }
+        let id = request["job"].as_i64().ok_or("job missing")?;
+        let mut news = self.jobs(Some(id))?.pop().ok_or("no such job")?;
+        if request["key"].is_string() && request["key"] != news["key"] {
+            return Err("this job is gone: the coordinator lost its database".into());
+        }
+        let same_attempt = news["attempt"] == request["attempt"];
+        let at = request["at"].as_u64().filter(|_| same_attempt).unwrap_or(0);
+        let text = match news["attempt"].as_i64() {
+            Some(attempt) => self.read_output(id, attempt, at, NEWS_BYTES)?,
+            None => Vec::new(),
+        };
+        if news["closed"] == false
+            && same_attempt
+            && text.is_empty()
+            && news["state"] == request["state"]
+        {
+            return Ok(None);
+        }
+        news["at"] = (at + text.len() as u64).into();
+        news["text"] = wire::bytes_to_text(&text).into();
+        Ok(Some(news))
+    }
+
+    fn output_file(&self, job: i64, attempt: i64) -> PathBuf {
+        self.output.join(format!("{job}-{attempt}.log"))
+    }
+
+    fn read_output(&self, job: i64, attempt: i64, at: u64, most: u64) -> Res<Vec<u8>> {
+        let mut bytes = Vec::new();
+        if let Ok(mut file) = File::open(self.output_file(job, attempt)) {
+            file.seek(SeekFrom::Start(at))?;
+            file.take(most).read_to_end(&mut bytes)?;
+        }
+        Ok(bytes)
+    }
+
     /// Every saved output: its job, attempt and file.
     fn outputs(&self) -> Res<Vec<(i64, i64, PathBuf)>> {
         let mut found = Vec::new();
@@ -525,87 +641,86 @@ impl Coordinator {
         Ok(found)
     }
 
-    fn latest_output(&self, job: i64) -> Res<Option<(String, String)>> {
-        let outputs = self.outputs()?.into_iter().filter(|(j, ..)| *j == job);
-        let Some((.., path)) = outputs.max_by_key(|(_, attempt, _)| *attempt) else {
-            return Ok(None);
-        };
-        let mut file = File::open(&path)?;
-        let size = file.metadata()?.len();
-        file.seek(SeekFrom::Start(size.saturating_sub(TAIL_BYTES)))?;
-        let mut bytes = Vec::new();
-        file.take(TAIL_BYTES).read_to_end(&mut bytes)?;
-        let tail = String::from_utf8_lossy(&bytes).into_owned();
-        Ok(Some((path.display().to_string(), tail)))
-    }
-
     fn status(&self, request: &Value) -> Res<Value> {
         let mut nodes = Vec::new();
-        let mut names: HashMap<i64, String> = HashMap::new();
         for node in items(&self.state["nodes"]) {
-            let id = node["id"].as_i64().unwrap_or(0);
-            let name: String =
-                self.db
-                    .query_row("SELECT name FROM nodes WHERE id = ?1", [id], |r| r.get(0))?;
-            let heard = self.heard.get(&id).map(|t| t.elapsed().as_secs());
-            nodes.push(json!({"name": name, "mode": node["mode"], "heard_seconds_ago": heard}));
-            names.insert(id, name);
-        }
-        let mut waiting = HashMap::new();
-        for q in items(&self.state["queue"]) {
-            waiting.insert(q["id"].as_i64().unwrap_or(0), q);
-        }
-        let hold = self.hold()?;
-        let mut running = HashMap::new();
-        for a in items(&self.state["alloc"]) {
-            let node = a["parts"][0]["node"].as_i64().unwrap_or(0);
-            running.insert(
-                a["spec"]["id"].as_i64().unwrap_or(0),
-                (node, a["spec"]["attempts"].clone()),
+            let heard = node["id"].as_i64().and_then(|id| self.heard.get(&id));
+            nodes.push(
+                json!({"name": self.name(&node["id"])?, "mode": node["mode"],
+                "heard_seconds_ago": heard.map(|t| t.elapsed().as_secs())}),
             );
         }
+        let mut jobs = self.jobs(request["job"].as_i64())?;
+        if let (Some(id), [job]) = (request["job"].as_i64(), jobs.as_mut_slice())
+            && let Some(attempt) = job["attempt"].as_i64()
+        {
+            let path = self.output_file(id, attempt);
+            if let Ok(found) = path.metadata() {
+                let at = found.len().saturating_sub(TAIL_BYTES);
+                let tail = self.read_output(id, attempt, at, TAIL_BYTES)?;
+                job["output"] = path.display().to_string().into();
+                job["tail"] = String::from_utf8_lossy(&tail).into();
+            }
+        }
+        Ok(json!({"nodes": nodes, "jobs": jobs}))
+    }
+
+    fn name(&self, node: &Value) -> Res<String> {
+        let name = "SELECT name FROM nodes WHERE id = ?1";
+        Ok(self.db.query_row(name, [node.as_i64()], |r| r.get(0))?)
+    }
+
+    /// One job, or every open one with the last few that closed.
+    fn jobs(&self, only: Option<i64>) -> Res<Vec<Value>> {
+        let hold = self.hold()?;
+        let waiting: HashMap<Option<i64>, &Value> = items(&self.state["queue"])
+            .map(|q| (q["id"].as_i64(), q))
+            .collect();
+        let running: HashMap<Option<i64>, &Value> = items(&self.state["alloc"])
+            .map(|a| (a["spec"]["id"].as_i64(), a))
+            .collect();
         let mut query = self.db.prepare(
-            "SELECT id, command, outcome, exit, fails, submitter, project, machine FROM jobs
+            "SELECT id, request, command, outcome, fails, submitter, project, source, result, delivered,
+               attempts.machine, attempts.attempt, attempts.exit, how, run_ms, peak_mb
+             FROM jobs LEFT JOIN attempts ON job = id AND attempt =
+               (SELECT max(attempt) FROM attempts WHERE job = id)
              WHERE ?1 = id OR (?1 IS NULL AND (closed IS NULL OR id IN
                (SELECT id FROM jobs WHERE closed IS NOT NULL ORDER BY closed DESC LIMIT 20)))
              ORDER BY id",
         )?;
-        let mut rows = query.query([request["job"].as_i64()])?;
+        let mut rows = query.query([only])?;
         let mut jobs = Vec::new();
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
-            let command: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
-            let outcome: Option<String> = row.get(2)?;
-            let mut job = json!({"job": id, "command": command, "state": outcome,
-                "exit": row.get::<_, Option<i64>>(3)?, "fails": row.get::<_, i64>(4)?,
-                "submitter": row.get::<_, String>(5)?, "project": row.get::<_, String>(6)?,
-                "machine": row.get::<_, Option<String>>(7)?});
-            if request["job"] == id
-                && let Some((path, tail)) = self.latest_output(id)?
-            {
-                job["output"] = path.into();
-                job["tail"] = tail.into();
-            }
-            if let Some((node, attempt)) = running.get(&id) {
-                job["state"] =
-                    format!("placed on {}", names.get(node).map_or("", String::as_str)).into();
-                job["attempt"] = attempt.clone();
-            } else if let Some(spec) = waiting.get(&id) {
+            let text = |i: usize| row.get::<_, Option<String>>(i);
+            let number = |i: usize| row.get::<_, Option<i64>>(i);
+            let parsed = |i: usize| -> Res<Value> {
+                Ok(serde_json::from_str(text(i)?.as_deref().unwrap_or("null"))?)
+            };
+            let mut job = json!({"job": id, "key": text(1)?, "command": parsed(2)?, "state": text(3)?,
+                "closed": text(3)?.is_some(), "fails": number(4)?, "submitter": text(5)?,
+                "project": text(6)?, "source": parsed(7)?, "result": text(8)?,
+                "delivered": number(9)? == Some(1), "machine": text(10)?, "attempt": number(11)?,
+                "exit": number(12)?, "last_attempt": text(13)?, "run_ms": number(14)?,
+                "peak_mb": number(15)?});
+            if let Some(alloc) = running.get(&Some(id)) {
+                let name = self.name(&alloc["parts"][0]["node"])?;
+                job["state"] = format!("placed on {name}").into();
+                job["attempt"] = alloc["spec"]["attempts"].clone();
+            } else if let Some(spec) = waiting.get(&Some(id)) {
                 let mut machines = items(&self.state["nodes"]).peekable();
                 let too_big = machines.peek().is_some() && !machines.any(|n| could_run(n, spec));
                 job["state"] = match hold {
                     _ if too_big => "too big for any machine".into(),
                     Some((held_for, node)) if *held_for == id => {
-                        let node = node.as_i64().unwrap_or(0);
-                        format!("next on {}", names.get(&node).map_or("", String::as_str)).into()
+                        format!("next on {}", self.name(node)?).into()
                     }
                     _ => "waiting".into(),
                 };
-                job["attempt"] = spec["attempts"].clone();
             }
             jobs.push(job);
         }
-        Ok(json!({"nodes": nodes, "jobs": jobs}))
+        Ok(jobs)
     }
 
     fn forget_old_history(&self) -> Res<()> {
@@ -625,17 +740,45 @@ impl Coordinator {
                 std::fs::remove_file(path)?;
             }
         }
+        let old = wire::now_ms(1).saturating_sub(self.settings.num("keep_days")? * DAY_MS) / 1000;
+        for (name, commit, made) in code::stored(&self.store)? {
+            if made >= old {
+                continue;
+            }
+            let needed: bool = self.db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM jobs WHERE closed IS NULL AND source ->> 'commit' = ?1)
+                     OR EXISTS (SELECT 1 FROM jobs WHERE result = ?1 AND delivered = 0 AND result IS NOT NULL)",
+                [&commit],
+                |r| r.get(0),
+            )?;
+            if !needed {
+                code::forget(&self.store, &name)?;
+            }
+        }
         Ok(())
     }
 }
 
-fn serve(stream: TcpStream, queue: Sender<(Value, Sender<Value>)>) -> Res<()> {
+fn serve(stream: TcpStream, store: &Path, queue: Sender<(Value, Sender<Value>)>) -> Res<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let request = wire::read_message(&stream)?;
+    let mut input = BufReader::new(stream.try_clone()?);
+    let request = wire::read_message(&mut input)?;
+    if request["do"] == "git" {
+        return code::serve(store, request["service"].as_str().unwrap_or(""), input);
+    }
     let (sender, reply) = mpsc::channel();
     queue.send((request, sender))?;
     wire::write_message(&stream, &reply.recv()?)
+}
+
+/// A broken database or clock ends the coordinator. Anything else is only this request's problem.
+fn answer(result: Res<Value>) -> Res<Value> {
+    match result {
+        Err(e) if e.is::<Fatal>() || e.is::<rusqlite::Error>() => Err(e),
+        Err(e) => Ok(json!({"error": e.to_string()})),
+        Ok(answer) => Ok(answer),
+    }
 }
 
 pub fn run(settings: &Settings) -> Res<()> {
@@ -648,17 +791,19 @@ pub fn run(settings: &Settings) -> Res<()> {
     let listener = TcpListener::bind(listen)?;
     let mut coordinator = Coordinator::open(settings)?;
     let (sender, requests) = mpsc::channel();
+    let store = coordinator.store.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let queue = sender.clone();
+            let (queue, store) = (sender.clone(), store.clone());
             std::thread::spawn(move || {
-                let _ = serve(stream, queue);
+                let _ = serve(stream, &store, queue);
             });
         }
     });
     let beat = coordinator.beat()?;
     let mut ticked = Instant::now();
     let mut cleaned: Option<Instant> = None;
+    let mut held: Vec<Held> = Vec::new();
     println!("coordinator ready on {}", settings.text("listen")?);
     loop {
         if cleaned.is_none_or(|t| t.elapsed() > Duration::from_millis(DAY_MS)) {
@@ -669,14 +814,31 @@ pub fn run(settings: &Settings) -> Res<()> {
             coordinator.tick()?;
             ticked = Instant::now();
         }
-        match requests.recv_timeout(beat.saturating_sub(ticked.elapsed())) {
+        let mut wait = beat.saturating_sub(ticked.elapsed());
+        for one in std::mem::take(&mut held) {
+            let left = wire::HOLD.saturating_sub(one.since.elapsed());
+            let news = match coordinator.news(&one.request).transpose() {
+                None if left.is_zero() => {
+                    Some(json!({"seen": one.request["seen"], "nothing": true}))
+                }
+                None => None,
+                Some(news) => Some(answer(news)?),
+            };
+            if let Some(news) = news {
+                let _ = one.reply.send(news);
+            } else {
+                wait = wait.min(left);
+                held.push(one);
+            }
+        }
+        match requests.recv_timeout(wait) {
+            Ok((request, reply)) if request["do"] == "news" => held.push(Held {
+                request,
+                reply,
+                since: Instant::now(),
+            }),
             Ok((request, reply)) => {
-                let answer = match coordinator.handle(&request) {
-                    Err(e) if e.is::<Fatal>() || e.is::<rusqlite::Error>() => return Err(e),
-                    Err(e) => json!({"error": e.to_string()}),
-                    Ok(answer) => answer,
-                };
-                let _ = reply.send(answer);
+                let _ = reply.send(answer(coordinator.handle(&request))?);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(e) => return Err(e.into()),
