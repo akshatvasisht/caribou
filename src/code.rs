@@ -154,7 +154,7 @@ pub fn snapshot(settings: &Settings, folder: &Path, out: &[String]) -> Res<Value
     }
     let commit = git.run(&args)?;
     git.send(settings, &commit, "code")?;
-    Ok(json!({"commit": commit, "top": top, "folder": prefix, "out": out}))
+    Ok(json!({"commit": commit, "tree": tree, "top": top, "folder": prefix, "out": out}))
 }
 
 /// Makes `folder` match a snapshot. Ignored files stay: they are the packages and build caches.

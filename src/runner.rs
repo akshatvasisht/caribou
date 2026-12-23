@@ -1,5 +1,5 @@
 use crate::code;
-use crate::wire::{Res, Settings, machine_time};
+use crate::wire::{Res, Settings, disk_free_mb, machine_time};
 use serde_json::{Value, json};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SAMPLE: Duration = Duration::from_millis(100);
+/// A broken driver can leave its own tools waiting for ever.
+const GPU_ANSWERS_IN: Duration = Duration::from_secs(20);
 
 /// The numbers the kernel keeps for this job's scope.
 struct Scope(PathBuf);
@@ -46,6 +48,28 @@ fn measure(path: &Path) -> (u64, SystemTime) {
     let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
     let parts = entries.map(|e| measure(&e.path()));
     parts.fold((0, changed), |a, b| (a.0 + b.0, a.1.max(b.1)))
+}
+
+/// False only when NVIDIA's own tool is there and cannot reach the cards.
+fn gpu_answers() -> bool {
+    let quiet = Command::new("nvidia-smi")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut asked) = quiet else {
+        return true;
+    };
+    let begun = Instant::now();
+    while begun.elapsed() < GPU_ANSWERS_IN {
+        match asked.try_wait() {
+            Ok(None) => std::thread::sleep(SAMPLE),
+            Ok(Some(status)) => return status.success(),
+            Err(_) => return true,
+        }
+    }
+    let _ = asked.kill();
+    false
 }
 
 struct Runner {
@@ -160,6 +184,20 @@ impl Runner {
         Ok(None)
     }
 
+    /// A report that blames this machine, not the command, for an error if this machine is unwell.
+    fn blame_machine(&self) -> Res<Option<Value>> {
+        let gpu = self.job["booked"]["vram_mb"].as_u64() > Some(0);
+        let why = if disk_free_mb(&self.copy)? < self.settings.num("disk_reserve_mb")? {
+            "its machine's disk is nearly full"
+        } else if gpu && !gpu_answers() {
+            "its machine's GPU does not answer"
+        } else {
+            return Ok(None);
+        };
+        eprintln!("pool: {why}, so this attempt does not count");
+        Ok(Some(json!({"why": why})))
+    }
+
     fn run(&self) -> Res<Value> {
         let scope = Arc::new(Scope::own()?);
         let peak = Arc::new(AtomicU64::new(0));
@@ -173,6 +211,9 @@ impl Runner {
         self.fetch()?;
         if let Some(status) = self.set_up()? {
             let killed = scope.number("memory.events", "oom_kill") > 0;
+            if !killed && let Some(blame) = self.blame_machine()? {
+                return Ok(blame);
+            }
             return Ok(json!({"exit": status.code(), "out_of_memory": self.note_memory(killed)}));
         }
         let folder = self
@@ -194,6 +235,12 @@ impl Runner {
         let cpu_ms = (scope.number("cpu.stat", "usage_usec") - cpu) / 1000;
         let killed = !status.success() && scope.number("memory.events", "oom_kill") > 0;
 
+        if !status.success()
+            && !killed
+            && let Some(blame) = self.blame_machine()?
+        {
+            return Ok(blame);
+        }
         let result = self.save_results(started)?;
         Ok(
             json!({"exit": status.code(), "out_of_memory": self.note_memory(killed),

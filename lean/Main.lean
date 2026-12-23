@@ -65,7 +65,7 @@ instance : FromJson Saved := ⟨fun j => do
 
 instance : FromJson Ask := ⟨fun j => do
   return ⟨← get j "job", ← get j "who", ← get j "since", ← get j "overdue", ← get j "only",
-    ← get j "failed", ← get j "lastFailed", ← get j "runs"⟩⟩
+    ← get j "failed", ← get j "lastFailed", ← get j "erred", ← get j "runs"⟩⟩
 instance : FromJson (Seen Kind) := ⟨fun j => do
   return ⟨← get j "node", ← get j "busy", ← get j "free"⟩⟩
 instance : FromJson (Facts Kind) := ⟨fun j => do

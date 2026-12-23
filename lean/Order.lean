@@ -24,6 +24,8 @@ structure Ask where
   /-- Where its earlier attempts failed or were lost, one entry for each, and when the last one was. -/
   failed : List Nat
   lastFailed : Nat
+  /-- Where the same code and command exited with an error and never finished well. -/
+  erred : List Nat
   /-- How long the last completed runs of the same command took, for each machine, sorted. -/
   runs : List (Nat × List Nat)
 
@@ -111,7 +113,8 @@ def pausing (f : Facts ι) (a : Ask) : Bool :=
 def resting (f : Facts ι) (n : Nat) : Bool :=
   f.trouble.any fun (m, jobs, last) => m == n && decide (f.tooMany ≤ jobs ∧ f.now < last + f.rest)
 
-def doubtful (f : Facts ι) (a : Ask) (nd : Node ι) : Bool := a.failed.contains nd.id || resting f nd.id
+def doubtful (f : Facts ι) (a : Ask) (nd : Node ι) : Bool :=
+  a.failed.contains nd.id || a.erred.contains nd.id || resting f nd.id
 
 def canTake (f : Facts ι) (a : Ask) (q : Spec ι) (nd : Node ι) : Bool :=
   nd.mode == .up && couldRun a q nd && hasRoom f q nd

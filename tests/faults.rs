@@ -1289,6 +1289,71 @@ fn a_job_that_failed_on_one_machine_goes_to_another() {
 }
 
 #[test]
+fn code_that_went_wrong_on_one_machine_is_tried_on_another() {
+    let pool = Pool::coordinator(&[], 1);
+    let size = json!({"cores": 4, "ram_mb": 8000, "local": 4});
+    pretend_machine(&pool, 0, size.clone(), load(0, 8000, 90000));
+    pretend_machine(&pool, 1, size, load(90, 8000, 90000));
+    let next = AtomicU32::new(0);
+    let run = |tree: &str, exit: u32| {
+        let key = next.fetch_add(1, Ordering::Relaxed).to_string();
+        let job = pool.send(
+            &json!({"do": "submit", "command": ["test"], "submitter": "a", "project": "p",
+            "request": key, "needs": {}, "source": {"tree": tree}}),
+        )["job"]
+            .clone();
+        let status = pool.run(&["status", &job.to_string()]).1;
+        let worker = (0..2)
+            .find(|w| status.contains(&pool.name(*w)))
+            .expect(&status);
+        pool.send(
+            &json!({"do": "complete", "worker": pool.name(worker), "job": job,
+            "attempt": 0, "exit": exit}),
+        );
+        worker
+    };
+    for tree in ["a", "b", "c"] {
+        assert_eq!(run(tree, 1), 0);
+        assert!(!pool.run(&["status"]).1.contains("avoided"));
+        assert_eq!(
+            run(tree, 0),
+            1,
+            "the same code went back to where it failed"
+        );
+    }
+    assert!(pool.run(&["status"]).1.contains("avoided"));
+    assert_eq!(run("d", 0), 1, "a machine that breaks commands was used");
+}
+
+#[test]
+fn an_unwell_machine_is_blamed_for_an_error() {
+    let pool = Pool::coordinator(&[json!({"vram_mb": 100})], 30);
+    let tool = pool.dir.join("nvidia-smi");
+    std::fs::write(&tool, "#!/bin/sh\nexit 9\n").unwrap();
+    std::fs::set_permissions(&tool, PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", pool.dir.display(), std::env::var("PATH").unwrap());
+    let mut start = pool.command(&["worker", &pool.name(0)]);
+    assert!(start.env("PATH", path).status().unwrap().success());
+    pool.wait("worker", |p| p.is_up(0));
+    let how = |args: &[&str]| {
+        let job = pool.submit(args);
+        pool.wait("the end of an attempt", |p| {
+            p.run(&["status", &job]).1.contains("last_attempt")
+        });
+        pool.run(&["status", &job]).1
+    };
+    assert!(how(&["--", "false"]).contains("last_attempt: failed"));
+    let shown = how(&["--vram-mb", "10", "--", "false"]);
+    assert!(
+        shown.contains("GPU does not answer") && shown.contains("fails: 1"),
+        "{shown}"
+    );
+    pool.set("disk_reserve_mb", u32::MAX.into());
+    let shown = how(&["--", "false"]);
+    assert!(shown.contains("disk is nearly full"), "{shown}");
+}
+
+#[test]
 fn a_job_lost_with_its_machine_too_often_is_given_up() {
     let mut pool = Pool::coordinator(&[], 1);
     pool.set("retry_after_seconds", 0.into());

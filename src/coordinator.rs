@@ -18,18 +18,20 @@ const SCHEMA: &str = "
   CREATE TABLE IF NOT EXISTS nodes (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
     joins INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, request TEXT UNIQUE NOT NULL,
-    submitter TEXT NOT NULL, project TEXT NOT NULL, command TEXT NOT NULL, source TEXT,
+    submitter TEXT NOT NULL, project TEXT NOT NULL, command TEXT NOT NULL, source TEXT, tree TEXT,
     submitted INTEGER NOT NULL, fails INTEGER NOT NULL DEFAULT 0, outcome TEXT, closed INTEGER,
     machine TEXT, result TEXT, delivered INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS attempts (job INTEGER NOT NULL, attempt INTEGER NOT NULL,
     machine TEXT NOT NULL, ended INTEGER NOT NULL, how TEXT NOT NULL,
     fault TEXT, exit INTEGER, run_ms INTEGER,
     cpu_ms INTEGER, peak_mb INTEGER, busy_percent INTEGER, PRIMARY KEY (job, attempt)) WITHOUT ROWID;
-  CREATE INDEX IF NOT EXISTS attempts_there ON attempts (machine, fault, ended);
+  CREATE INDEX IF NOT EXISTS attempts_there ON attempts (machine, ended);
+  CREATE INDEX IF NOT EXISTS attempts_how ON attempts (machine, how, ended);
   CREATE INDEX IF NOT EXISTS jobs_open ON jobs (id) WHERE closed IS NULL;
   CREATE INDEX IF NOT EXISTS jobs_owed ON jobs (result) WHERE result IS NOT NULL AND delivered = 0;
   CREATE INDEX IF NOT EXISTS jobs_closed ON jobs (closed);
   CREATE INDEX IF NOT EXISTS jobs_alike ON jobs (project, command);
+  CREATE INDEX IF NOT EXISTS jobs_same ON jobs (tree, command) WHERE tree IS NOT NULL;
   CREATE INDEX IF NOT EXISTS jobs_turns ON jobs (submitter, closed);";
 
 /// Two of these fit in the time a worker waits for an answer.
@@ -107,7 +109,7 @@ struct NewJob<'a> {
     submitter: &'a str,
     project: &'a str,
     command: &'a Value,
-    source: Option<String>,
+    source: &'a Value,
     machine: Option<&'a str>,
 }
 
@@ -234,17 +236,18 @@ impl Coordinator {
         let tx = self.db.transaction()?;
         if let Some(job) = new_job {
             tx.execute(
-                "INSERT INTO jobs (id, request, submitter, project, command, source, submitted, machine)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO jobs (id, request, submitter, project, command, source, submitted, machine, tree)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     job.id,
                     job.request,
                     job.submitter,
                     job.project,
                     job.command.to_string(),
-                    job.source,
+                    Some(job.source).filter(|s| s.is_object()).map(Value::to_string),
                     now as i64,
-                    job.machine
+                    job.machine,
+                    job.source["tree"].as_str()
                 ],
             )?;
         }
@@ -375,6 +378,7 @@ impl Coordinator {
                 .iter()
                 .map(|(name, _)| ids.get(name).copied().unwrap_or(0))
                 .collect();
+            let erred = self.erred(id)?;
             let runs: Vec<Value> = self
                 .runs_like(id)?
                 .into_iter()
@@ -382,7 +386,7 @@ impl Coordinator {
                 .collect();
             asks.push(json!({"job": id, "who": job.who, "since": job.since,
                 "overdue": job.submitted <= cutoff, "runs": runs,
-                "failed": failed, "lastFailed": failures.iter().map(|f| f.1).max().unwrap_or(0),
+                "failed": failed, "erred": erred, "lastFailed": failures.iter().map(|f| f.1).max().unwrap_or(0),
                 "only": job.machine.as_ref().and_then(|name| ids.get(name))}));
         }
         let placed: Vec<usize> = items(&self.state["alloc"])
@@ -422,12 +426,32 @@ impl Coordinator {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// For each machine, how many different jobs could not run there since one last finished.
+    /// Machines where the same code and command exited with an error and never finished well.
+    fn erred(&self, job: i64) -> Res<Vec<i64>> {
+        let mut query = self.db.prepare(
+            "SELECT nodes.id FROM jobs AS this JOIN jobs AS other
+               ON other.tree = this.tree AND other.command = this.command AND other.project = this.project
+             JOIN attempts ON job = other.id JOIN nodes ON name = attempts.machine
+             WHERE this.id = ?1 GROUP BY nodes.id
+             HAVING max(how = 'failed') AND NOT max(how = 'completed')",
+        )?;
+        let rows = query.query_map([job], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// For each machine, how many different jobs went wrong there since one last finished well. An
+    /// error exit counts only if the same code and command finished well on another machine.
     fn machines_in_trouble(&self) -> Res<Vec<(i64, (i64, i64))>> {
         let mut query = self.db.prepare(
-            "SELECT nodes.id, count(DISTINCT job), max(ended) FROM nodes JOIN attempts ON machine = name
-             WHERE fault = 'unknown' AND ended > (SELECT coalesce(max(ended), 0) FROM attempts
-               WHERE machine = name AND fault = 'job') GROUP BY nodes.id",
+            "SELECT nodes.id, count(DISTINCT job), max(ended) FROM nodes JOIN attempts AS bad ON machine = name
+             WHERE ended > (SELECT coalesce(max(ended), 0) FROM attempts
+               WHERE machine = name AND how = 'completed')
+             AND (fault = 'unknown' OR (how = 'failed' AND EXISTS (SELECT 1 FROM jobs AS this
+               JOIN jobs AS other ON other.tree = this.tree AND other.command = this.command
+                 AND other.project = this.project
+               JOIN attempts AS good ON good.job = other.id
+               WHERE this.id = bad.job AND good.how = 'completed')))
+             GROUP BY nodes.id",
         )?;
         let rows = query.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -684,9 +708,7 @@ impl Coordinator {
             submitter: request["submitter"].as_str().ok_or("submitter missing")?,
             project: request["project"].as_str().ok_or("project missing")?,
             command: &request["command"],
-            source: Some(&request["source"])
-                .filter(|s| s.is_object())
-                .map(Value::to_string),
+            source: &request["source"],
             machine,
         };
         self.event(json!({"type": "submit", "job": job}), Some(row))?;

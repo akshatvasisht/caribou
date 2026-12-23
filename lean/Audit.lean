@@ -70,8 +70,8 @@ def machine (n cores gpu : Nat) : Event (Fin 3) := .join ⟨n, c cores gpu, .up�
 def work (j cores : Nat) : Event (Fin 3) := .submit ⟨j, c cores 0, fun _ => 0, 0⟩
 def after (es : List (Event (Fin 3))) : State (Fin 3) := es.foldl (step 100) State.empty
 def ask (j : Nat) (who := 0) (since := 0) (overdue := false) (only : Option Nat := none)
-    (runs : List (Nat × List Nat) := []) (failed : List Nat := []) : Ask :=
-  ⟨j, who, since, overdue, only, failed, 100, runs⟩
+    (runs : List (Nat × List Nat) := []) (failed erred : List Nat := []) : Ask :=
+  ⟨j, who, since, overdue, only, failed, 100, erred, runs⟩
 def facts (asks : List Ask) (placed : List Nat := []) (seen : List (Seen (Fin 3)) := [])
     (now := 1000) (trouble : List (Nat × Nat × Nat) := []) : Facts (Fin 3) :=
   ⟨asks, placed, seen, 0, 1, 10, 21, now, 10, trouble, 3, 500⟩
@@ -120,6 +120,9 @@ def failedOn (l : List Nat) (now := 1000) := facts [ask 1 (failed := l)] (now :=
 #guard placed (facts [ask 1 (failed := [2])] [] [⟨1, 0, c 0 0⟩]) (two ++ [work 1 1]) = [(1, [2])]
 #guard placed (failedOn [2, 1]) (two ++ [work 1 1]) = [(1, [2])]
 #guard placed (failedOn [2]) [machine 2 4 0, work 1 1] = [(1, [2])]
+-- Code that exited with an error on one machine is run on another next, at once.
+#guard placed (facts [ask 1 (erred := [2])] (now := 100)) (two ++ [work 1 1]) = [(1, [1])]
+#guard placed (facts [ask 1 (erred := [2, 1])]) (two ++ [work 1 1]) = [(1, [2])]
 -- The first wait is 10 from the failure at 100, the second 20, and none is over 640.
 #guard placed (failedOn [2] 109) (two ++ [work 1 1]) = []
 #guard placed (failedOn [2] 110) (two ++ [work 1 1]) = [(1, [1])]

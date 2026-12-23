@@ -2,6 +2,7 @@ use serde_json::Value;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -129,6 +130,15 @@ pub fn machine_time() -> (u64, u64) {
     let total = ticks.iter().sum();
     let idle: u64 = ticks.iter().skip(3).take(2).sum();
     (total - idle, total)
+}
+
+pub fn disk_free_mb(folder: &Path) -> Res<u64> {
+    let out = Command::new("df")
+        .args(["--output=avail", "--block-size=1M"])
+        .arg(folder)
+        .output()?;
+    let text = String::from_utf8(out.stdout)?;
+    Ok(text.lines().last().unwrap_or("").trim().parse()?)
 }
 
 /// One character per byte, so output that is not valid text survives JSON unchanged.

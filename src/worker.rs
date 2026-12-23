@@ -1,4 +1,4 @@
-use crate::wire::{self, Refused, Res, Settings, Stamp};
+use crate::wire::{self, Refused, Res, Settings, Stamp, disk_free_mb};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -88,15 +88,6 @@ fn memory_mb(what: &str) -> Res<u64> {
         .find_map(|l| l.strip_prefix(what))
         .and_then(|l| l.trim().trim_end_matches(" kB").parse().ok());
     Ok(kb.ok_or(format!("cannot read {what}"))? / 1024)
-}
-
-fn disk_free_mb(folder: &Path) -> Res<u64> {
-    let out = Command::new("df")
-        .args(["--output=avail", "--block-size=1M"])
-        .arg(folder)
-        .output()?;
-    let text = String::from_utf8(out.stdout)?;
-    Ok(text.lines().last().unwrap_or("").trim().parse()?)
 }
 
 /// A size given in the settings is not measured: asking a busy GPU can take seconds.
