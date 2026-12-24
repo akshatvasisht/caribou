@@ -165,4 +165,35 @@ mod tests {
         assert_eq!(user_of(list, to, from), None);
         Ok(())
     }
+
+    #[test]
+    fn only_the_owners_own_devices_are_answered_and_each_for_itself() -> Res<()> {
+        let access = Access::Tailscale { owner: 7 };
+        for (device, answered) in [
+            (r#"{"Name": "my-pc.example.ts.net.", "User": 7}"#, true),
+            (
+                r#"{"Name": "my-pc.example.ts.net.", "User": 7, "Tags": []}"#,
+                true,
+            ),
+            (r#"{"Name": "my-pc.example.ts.net.", "User": 8}"#, false),
+            (
+                r#"{"Name": "my-pc.example.ts.net.", "User": 7, "Tags": ["tag:x"]}"#,
+                false,
+            ),
+            (
+                r#"{"Name": "my-pc.example.ts.net.", "User": 7, "Sharer": 8}"#,
+                false,
+            ),
+        ] {
+            let caller = Caller::Device(serde_json::from_str(device)?);
+            assert_eq!(
+                access.refusal(&caller, None).is_none(),
+                answered,
+                "{device}"
+            );
+            assert_eq!(access.refusal(&caller, Some("mypc")).is_none(), answered);
+            assert!(access.refusal(&caller, Some("other")).is_some());
+        }
+        Ok(())
+    }
 }
