@@ -1744,6 +1744,7 @@ fn copies_of_a_command_that_still_wait_hide_nothing_about_it() {
     let first = pool.submit(&["--", "a"]);
     pool.beat(0, json!([]));
     let waiting = [(); 11].map(|()| pool.submit(&["--", "a"]));
+    pool.wait_for(waiting[10], "waiting for a machine with room");
     let report = json!({"type": "complete", "job": first, "attempt": 0, "exit": 0, "run_ms": 1000, "peak_mb": 200, "cpu_ms": 100});
     pool.tell("ended", 0, report);
     let facts = pool.facts();

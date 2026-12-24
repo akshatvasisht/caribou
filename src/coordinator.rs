@@ -914,7 +914,8 @@ impl Coordinator {
                 });
                 format!("waiting: {}", said.collect::<Res<Vec<_>>>()?.join(", "))
             }
-            Some(Why::Room) | None => "waiting".into(),
+            Some(Why::Room) => "waiting for a machine with room".into(),
+            None => "waiting".into(),
         })
     }
 
