@@ -22,14 +22,14 @@ pub fn still_alive() -> Res<()> {
     tell_systemd("WATCHDOG=1")
 }
 
-/// Runs this program in the background. systemd starts it again when it ends, and kills it first if
-/// it does not say often enough that it is still alive.
+/// systemd starts it again when it ends, and kills it first if it does not say often enough that it is
+/// still alive.
 pub fn start(settings: &Settings, unit: &str, args: &[&str]) -> Res<()> {
     let state = systemctl(&["is-active", unit])?;
     if ["active", "activating"].contains(&state.trim()) {
         return Err(format!("{unit} is already running").into());
     }
-    let hang = settings.num("hang_seconds")? * 1000 / settings.num("time_scale")?.max(1);
+    let hang = settings.hang_seconds * 1000 / settings.time_scale;
     let ready = Command::new("systemd-run")
         .args(["--user", "--quiet", "--collect", "--same-dir"])
         .args(["--service-type=notify", "--property=Restart=always"])
@@ -43,7 +43,7 @@ pub fn start(settings: &Settings, unit: &str, args: &[&str]) -> Res<()> {
         .arg(format!("--setenv=PATH={}", std::env::var("PATH")?))
         .arg(format!(
             "--setenv=DHOLE_SETTINGS={}",
-            settings.file().display()
+            &settings.file.display()
         ))
         .arg(std::env::current_exe()?)
         .args(args)

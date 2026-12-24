@@ -7,7 +7,6 @@ const ASK_AGAIN: Duration = Duration::from_millis(100);
 /// A broken driver can leave its own tools waiting for ever.
 const GPU_ANSWERS_IN: Duration = Duration::from_secs(20);
 
-/// Busy and total processor time of the whole machine.
 pub fn machine_time() -> (u64, u64) {
     let text = std::fs::read_to_string("/proc/stat").unwrap_or_default();
     let line = text.lines().next().unwrap_or("");
@@ -88,7 +87,6 @@ pub fn gpu_answers() -> bool {
     false
 }
 
-/// Bytes in a file or folder, and when any of it last changed.
 pub fn measure(path: &Path) -> (u64, SystemTime) {
     let Ok(found) = path.symlink_metadata() else {
         return (0, UNIX_EPOCH);
@@ -102,7 +100,6 @@ pub fn measure(path: &Path) -> (u64, SystemTime) {
     parts.fold((0, changed), |a, b| (a.0 + b.0, a.1.max(b.1)))
 }
 
-/// Whether someone is at this machine's own keyboard and screen, or left only a short time ago.
 /// Remote logins do not count: the coding agents use those.
 pub fn owner_is_here(settings: &Settings) -> Res<bool> {
     let seen = Command::new("loginctl")
@@ -118,6 +115,6 @@ pub fn owner_is_here(settings: &Settings) -> Res<bool> {
     }
     let left = text.lines().find_map(|l| l.strip_prefix("IdleSinceHint="));
     let left_ms = left.and_then(|t| t.parse::<u64>().ok()).unwrap_or(0) / 1000;
-    let away = now_ms(1).saturating_sub(left_ms) * settings.num("time_scale")?.max(1);
-    Ok(away < settings.num("owner_gone_after_minutes")? * 60 * 1000)
+    let away = now_ms(1).saturating_sub(left_ms) * settings.time_scale;
+    Ok(away < settings.owner_gone_after_minutes * 60 * 1000)
 }

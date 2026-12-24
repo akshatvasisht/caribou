@@ -1,4 +1,4 @@
-#![deny(clippy::unwrap_used)]
+#![deny(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 mod access;
 mod code;
@@ -116,7 +116,6 @@ fn bring_back(settings: &Settings, job: &Value) -> Res<()> {
     Ok(())
 }
 
-/// Follows a job until it closes, and returns the code to exit with.
 fn attach(settings: &Settings, job: &Value, key: Value) -> Res<i32> {
     let mut seen = json!({"do": "news", "job": job, "key": key});
     loop {

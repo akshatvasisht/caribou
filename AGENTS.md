@@ -34,8 +34,7 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
   fails, the change is wrong or the owner decides.
 - Change the TLA+ model before the code when a change touches who may run what, leases, joins or attempt numbers.
 - No scheduling rule belongs in Rust, and no setting's value in code: they are in `settings.json` or `Config.lean`.
-- Rust has no comments except a `///` line for a constraint the code cannot show. Never excuse a workaround in one:
-  fix the cause or tell the owner.
+- A `///` line is for a constraint the code cannot show, never for what the code does or to excuse a workaround.
 - When a mistake repeats, make it impossible or add a check that fails, rather than a line in this file.
 - This file holds rules the code cannot show. No hardware, results, counts, versions or lists of files.
 - Commits: `feat:`, `fix:` or `refactor:`, then a plain sentence in lower case. No credit to an AI.

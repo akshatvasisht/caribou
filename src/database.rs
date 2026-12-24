@@ -29,7 +29,6 @@ const SCHEMA: &str = "
 pub const BROKEN: &str = "broken-database-";
 const BACKUP: &str = "dhole-backup.db";
 
-/// A number that changes with the schema, so that a database from another version is noticed.
 fn schema_number() -> i32 {
     let mix = |sum: i32, byte| sum.wrapping_mul(31).wrapping_add(i32::from(byte));
     SCHEMA.bytes().fold(1, mix)
@@ -60,7 +59,6 @@ fn files_of(name: &str) -> [String; 3] {
     ["-wal", "-shm", ""].map(|end| format!("{name}{end}"))
 }
 
-/// Opens a database, or sets it aside if it is broken.
 fn open_or_set_aside(data: &Path, name: &str) -> Res<Option<Connection>> {
     let e = match use_database(&data.join(name)) {
         Ok(db) => return Ok(Some(db)),
@@ -84,9 +82,8 @@ fn open_or_set_aside(data: &Path, name: &str) -> Res<Option<Connection>> {
     Ok(None)
 }
 
-/// Puts the backup in place of a database that is gone, keeping only its history. What ran or waited may
-/// have finished since, so it is closed and not run again. With no saved state every worker has to join
-/// again, and joining stops its jobs.
+/// What ran or waited may have finished since the backup, so it is closed and not run again. With no saved
+/// state every worker has to join again, and joining stops its jobs.
 fn restore(data: &Path, now: u64) -> Res<()> {
     if !data.join(BACKUP).exists() {
         return Ok(());
@@ -122,7 +119,6 @@ pub fn open(data: &Path, now: u64) -> Res<Connection> {
     use_database(&data.join("dhole.db"))
 }
 
-/// Saves a whole copy of the database, which replaces the last one only once it is on the disk.
 pub fn back_up(data: &Path) -> Res<()> {
     let part = data.join("dhole-backup.part");
     let _ = std::fs::remove_file(&part);

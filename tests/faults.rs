@@ -803,6 +803,24 @@ fn submodules_and_large_files_arrive_whole() {
 }
 
 #[test]
+fn a_missing_or_unknown_setting_is_refused_at_once() {
+    let pool = Pool::coordinator(&[], 1);
+    let path = pool.dir.join("settings.json");
+    let whole: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let refusal = |settings: &Value| {
+        std::fs::write(&path, settings.to_string()).unwrap();
+        let out = pool.command(&["status"]).output().unwrap();
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let mut missing = whole.clone();
+    missing.as_object_mut().unwrap().remove("largest_result_mb");
+    assert!(refusal(&missing).contains("missing field `largest_result_mb`"));
+    let mut misspelt = whole;
+    misspelt["machines"]["main"] = json!({"core": 2});
+    assert!(refusal(&misspelt).contains("unknown field `core`"));
+}
+
+#[test]
 fn a_failed_setup_is_reported_and_tried_again() {
     let pool = Pool::start();
     let folder = pool.project();

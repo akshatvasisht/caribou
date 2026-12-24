@@ -12,7 +12,6 @@ use std::time::{Duration, Instant, SystemTime};
 
 const SAMPLE: Duration = Duration::from_millis(100);
 
-/// The numbers the kernel keeps for this job's scope.
 struct Scope(PathBuf);
 
 impl Scope {
@@ -93,7 +92,6 @@ impl Runner {
         })
     }
 
-    /// Runs the project's setup script, once for each copy.
     fn set_up(&self) -> Res<Option<ExitStatus>> {
         let ready = self.copy.join("ready");
         if self.job["source"].is_null() || ready.exists() {
@@ -119,7 +117,6 @@ impl Runner {
         Ok(None)
     }
 
-    /// Sends what `--out` names, or keeps it here when it is too large to send.
     fn save_results(&self, begun: SystemTime) -> Res<Option<String>> {
         let named = self.job["source"]["out"].as_array().into_iter().flatten();
         let mut paths: Vec<&str> = named.filter_map(Value::as_str).collect();
@@ -141,7 +138,7 @@ impl Runner {
                 eprintln!("dhole: --out {path}: the command left it as an earlier job made it");
             }
         }
-        if total >> 20 < self.settings.num("largest_result_mb")? {
+        if total >> 20 < self.settings.largest_result_mb {
             return Ok(Some(code::send_results(
                 &self.settings,
                 &self.code,
@@ -163,11 +160,10 @@ impl Runner {
         Ok(None)
     }
 
-    /// A report that blames this machine, not the command, for an error if this machine is unwell.
     fn blame_machine(&self) -> Res<Option<Value>> {
         let gpu = self.job["booked"]["vram_mb"].as_u64() > Some(0);
         let free = disk_free_mb(&self.copy).unwrap_or(u64::MAX);
-        let why = if free < self.settings.num("disk_reserve_mb")? {
+        let why = if free < self.settings.disk_reserve_mb {
             "its machine's disk is nearly full"
         } else if gpu && !gpu_answers() {
             "its machine's GPU does not answer"
@@ -248,7 +244,7 @@ impl Runner {
     }
 }
 
-/// Runs one job inside its limits. What it leaves in `report` is how the worker learns it finished.
+/// What it leaves in `report` is how the worker learns it finished.
 pub fn run(settings: &Settings, order: &Path, report: &Path) -> Res<()> {
     let job: Value = serde_json::from_str(&std::fs::read_to_string(order)?)?;
     let copy = PathBuf::from(job["copy"].as_str().ok_or("the job has no copy")?);

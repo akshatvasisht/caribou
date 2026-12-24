@@ -69,7 +69,6 @@ impl Kernel {
     }
 }
 
-/// A request for news that waits for its answer.
 struct Held {
     request: Value,
     reply: Sender<Value>,
@@ -79,8 +78,7 @@ struct Held {
 struct Coordinator {
     db: Connection,
     data: PathBuf,
-    /// The disk is nearly full, so the space left is kept for the database.
-    full: Arc<AtomicBool>,
+    disk_full: Arc<AtomicBool>,
     output: PathBuf,
     store: PathBuf,
     shelf: Shelf,
@@ -92,10 +90,8 @@ struct Coordinator {
     started: Instant,
     heard: HashMap<i64, Instant>,
     loads: HashMap<i64, Value>,
-    /// What the kernel last said about filling: `waiting`, `resting` and `silent`.
     told: Value,
-    /// Why jobs cannot be placed right now, or empty.
-    trouble: String,
+    cannot_place: String,
 }
 
 fn items(v: &Value) -> impl Iterator<Item = &Value> {
@@ -108,11 +104,31 @@ fn same(a: &Value, b: &Value) -> bool {
         .all(|k| a[k] == b[k])
 }
 
+const LOST: (&str, Option<&str>) = ("its machine was lost", Some("lost"));
+
+fn how_it_ended(event: &Value) -> (&str, Option<&str>) {
+    match event["type"].as_str() {
+        Some("complete") if event["out_of_memory"] == true => ("out of memory", Some("job")),
+        Some("complete") if event["exit"] == 0 => ("completed", Some("job")),
+        Some("complete") => ("failed", Some("job")),
+        Some("fill") => ("gave up", None),
+        Some("cancel") => ("cancelled", None),
+        Some("fail") if event["exit"].is_null() => {
+            (event["why"].as_str().unwrap_or(LOST.0), LOST.1)
+        }
+        Some("fail") => (event["why"].as_str().unwrap_or("killed"), Some("unknown")),
+        Some("join") if event["node"]["mode"] == "ownerBusy" => {
+            ("its machine's owner came back", None)
+        }
+        _ => LOST,
+    }
+}
+
 impl Coordinator {
     fn open(settings: &Settings) -> Res<Coordinator> {
-        let data = settings.path("data")?;
+        let data = settings.data.clone();
         std::fs::create_dir_all(&data)?;
-        let scale = settings.num("time_scale")?.max(1);
+        let scale = settings.time_scale;
         let db = database::open(&data, wire::now_ms(scale))?;
         let saved: Option<String> = db
             .query_row("SELECT json FROM state", [], |r| r.get(0))
@@ -128,7 +144,7 @@ impl Coordinator {
         let state = saved.map_or(Ok(Value::Null), |s| serde_json::from_str(&s))?;
         let shelf = Shelf {
             folder: output.clone(),
-            reserve_mb: settings.num("disk_reserve_mb")?,
+            reserve_mb: settings.disk_reserve_mb,
         };
         let running = items(&state["alloc"]).map(|a| &a["spec"]["id"]);
         let open: Vec<&Value> = items(&state["queue"])
@@ -137,14 +153,14 @@ impl Coordinator {
             .collect();
         shelf.tidy(&open)?;
         let mut kernel = Kernel {
-            path: settings.path("kernel")?,
+            path: settings.kernel.clone(),
             process: None,
         };
         let config = kernel.ask(&json!({"config": true}))?;
         let mut c = Coordinator {
             db,
             data,
-            full: Arc::new(AtomicBool::new(false)),
+            disk_full: Arc::new(AtomicBool::new(false)),
             output,
             store,
             shelf,
@@ -157,7 +173,7 @@ impl Coordinator {
             heard: HashMap::new(),
             loads: HashMap::new(),
             told: Value::Null,
-            trouble: String::new(),
+            cannot_place: String::new(),
         };
         c.clock()?;
         c.look_at_disk()?;
@@ -167,7 +183,7 @@ impl Coordinator {
     fn clock(&self) -> Res<u64> {
         let now = wire::now_ms(self.scale);
         let saved = self.state["clock"].as_u64().unwrap_or(0);
-        let allowed = self.settings.num("clock_error_seconds")? * 1000 * self.scale;
+        let allowed = self.settings.clock_error_seconds * 1000 * self.scale;
         if now + allowed < saved {
             return Err(Fatal(
                 "the clock is behind the saved state, so leases would not expire. \
@@ -222,22 +238,7 @@ impl Coordinator {
              ON CONFLICT (one) DO UPDATE SET json = excluded.json, last_event = excluded.last_event",
             params![next.to_string(), tx.last_insert_rowid()],
         )?;
-        let lost = ("its machine was lost", Some("lost"));
-        let (outcome, fault) = match event["type"].as_str() {
-            Some("complete") if event["out_of_memory"] == true => ("out of memory", Some("job")),
-            Some("complete") if event["exit"] == 0 => ("completed", Some("job")),
-            Some("complete") => ("failed", Some("job")),
-            Some("fill") => ("gave up", None),
-            Some("cancel") => ("cancelled", None),
-            Some("fail") if event["exit"].is_null() => {
-                (event["why"].as_str().unwrap_or(lost.0), lost.1)
-            }
-            Some("fail") => (event["why"].as_str().unwrap_or("killed"), Some("unknown")),
-            Some("join") if event["node"]["mode"] == "ownerBusy" => {
-                ("its machine's owner came back", None)
-            }
-            _ => lost,
-        };
+        let (outcome, fault) = how_it_ended(&event);
         for id in items(&reply["closed"]) {
             tx.execute(
                 "UPDATE jobs SET closed = ?2, outcome = ?3 WHERE id = ?1",
@@ -266,7 +267,7 @@ impl Coordinator {
             let (job, attempt) = key(ended);
             let node = &ended["parts"][0]["node"];
             let named = event["job"] == ended["spec"]["id"] || event["node"]["id"] == *node;
-            let (outcome, fault) = if named { (outcome, fault) } else { lost };
+            let (outcome, fault) = if named { (outcome, fault) } else { LOST };
             let number = |name: &str| event[name].as_i64().filter(|_| named);
             tx.execute(
                 "INSERT INTO attempts VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -301,20 +302,19 @@ impl Coordinator {
             println!("disk not measured: {e}");
         });
         let free = measured.unwrap_or(u64::MAX);
-        let full = free < self.settings.num("disk_reserve_mb")?;
-        if full != self.full.swap(full, Ordering::Relaxed) {
+        let full = free < self.settings.disk_reserve_mb;
+        if full != self.disk_full.swap(full, Ordering::Relaxed) {
             println!("{free} MB of disk is free");
         }
         Ok(())
     }
 
-    /// What the owner should know, for `dhole status`.
     fn notes(&self) -> Res<Vec<String>> {
         let mut notes = Vec::new();
-        if !self.trouble.is_empty() {
-            notes.push(format!("jobs cannot be placed: {}", self.trouble));
+        if !self.cannot_place.is_empty() {
+            notes.push(format!("jobs cannot be placed: {}", self.cannot_place));
         }
-        if self.full.load(Ordering::Relaxed) {
+        if self.disk_full.load(Ordering::Relaxed) {
             let disk = "the coordinator's disk is nearly full, so code, output and results wait";
             notes.push(disk.into());
         }
@@ -337,9 +337,7 @@ impl Coordinator {
         self.settle()
     }
 
-    /// Everything the kernel needs to know to decide who goes next, and where.
     fn facts(&self) -> Res<Value> {
-        let num = |key: &str| self.settings.num(key);
         let mut open = self.db.prepare(
             "WITH mine AS (SELECT id, submitter, machine, submitted, placed FROM jobs WHERE closed IS NULL)
              SELECT id, dense_rank() OVER (ORDER BY mine.submitter), coalesce(last, 0), submitted, placed, machine
@@ -376,15 +374,14 @@ impl Coordinator {
         let beat = self.config["heartbeat"].as_u64().ok_or("kernel config")?;
         Ok(
             json!({"asks": asks, "going": going, "seen": seen, "trouble": self.machines_in_trouble()?,
-            "now": self.clock()?, "step": num("load_step_percent")?.max(1),
-            "silence": num("suspect_after_heartbeats")? * beat,
-            "leastDisk": num("disk_reserve_mb")?, "patience": num("hold_after_minutes")? * 60 * 1000,
-            "pause": num("retry_after_seconds")? * 1000, "tooMany": num("give_up_after")?,
-            "mostLost": num("give_up_after_lost")?, "rest": num("machine_rest_minutes")? * 60 * 1000}),
+            "now": self.clock()?, "step": self.settings.load_step_percent,
+            "silence": self.settings.suspect_after_heartbeats * beat,
+            "leastDisk": self.settings.disk_reserve_mb, "patience": self.settings.hold_after_minutes * 60 * 1000,
+            "pause": self.settings.retry_after_seconds * 1000, "tooMany": self.settings.give_up_after,
+            "mostLost": self.settings.give_up_after_lost, "rest": self.settings.machine_rest_minutes * 60 * 1000}),
         )
     }
 
-    /// Where and when a job's attempts failed or were lost.
     fn failures_of(&self, job: i64) -> Res<Vec<Value>> {
         let mut query = self.db.prepare(
             "SELECT machine, ended, fault = 'lost' FROM attempts
@@ -409,8 +406,7 @@ impl Coordinator {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// For each machine, how many different jobs went wrong there since one last finished well. An
-    /// error exit counts only if the same code and command finished well on another machine.
+    /// An error exit counts only if the same code and command finished well on another machine.
     fn machines_in_trouble(&self) -> Res<Vec<(i64, (i64, i64))>> {
         let mut query = self.db.prepare(
             "SELECT nodes.id, count(DISTINCT job), max(ended) FROM nodes JOIN attempts AS bad ON machine = nodes.id
@@ -427,10 +423,9 @@ impl Coordinator {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// How long the last completed runs of the same command in the same project took, sorted, for
-    /// each machine where the command itself ended. One that continued from saved progress has no time.
+    /// A run that continued from saved progress has no time.
     fn runs_like(&self, job: i64) -> Res<HashMap<i64, Vec<u64>>> {
-        let most = self.settings.num("recent_runs")?;
+        let most = self.settings.recent_runs;
         let mut query = self.db.prepare(
             "SELECT machine, how = 'completed', run_ms FROM (SELECT id FROM jobs WHERE (project, command) =
                (SELECT project, command FROM jobs WHERE id = ?1) ORDER BY id DESC LIMIT ?2)
@@ -451,20 +446,19 @@ impl Coordinator {
         Ok(runs)
     }
 
-    /// What the last runs of a command used, with some spare memory.
     fn used_before(&self, request: &Value) -> Res<Value> {
         let mut query = self.db.prepare(
             "SELECT max(peak_mb), max((cpu_ms + run_ms - 1) / max(run_ms, 1)) FROM
                (SELECT id FROM jobs WHERE project = ?1 AND command = ?2 ORDER BY id DESC LIMIT ?3)
              JOIN attempts ON job = id",
         )?;
-        let recent = self.settings.num("recent_runs")? as i64;
+        let recent = self.settings.recent_runs as i64;
         let command = request["command"].to_string();
         let (peak, cores): (Option<i64>, Option<i64>) = query
             .query_row(params![request["project"].as_str(), command, recent], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?;
-        let spare = 100 + self.settings.num("spare_memory_percent")?;
+        let spare = 100 + self.settings.spare_memory_percent;
         let ram = (peak.unwrap_or(0) as u64 * spare).div_ceil(100);
         Ok(json!({"ram_mb": ram, "cores": cores}))
     }
@@ -485,7 +479,6 @@ impl Coordinator {
         items(&self.state["nodes"]).any(|n| n["id"] == node)
     }
 
-    /// The jobs placed on a machine, each with what it was given there.
     fn on(&self, node: i64) -> impl Iterator<Item = (&Value, &Value)> {
         items(&self.state["alloc"]).filter_map(move |alloc| {
             let part = items(&alloc["parts"]).find(|p| p["node"] == node)?;
@@ -498,7 +491,6 @@ impl Coordinator {
             .any(|(spec, _)| spec["id"] == request["job"] && spec["attempts"] == request["attempt"])
     }
 
-    /// Whether the attempt in a request is or was this machine's.
     fn has(&self, node: i64, request: &Value) -> Res<bool> {
         let (job, attempt) = (&request["job"], &request["attempt"]);
         let before = "SELECT EXISTS (SELECT 1 FROM attempts
@@ -583,7 +575,7 @@ impl Coordinator {
             }
             "output" => {
                 if self.has(worker, request)? {
-                    if self.full.load(Ordering::Relaxed) {
+                    if self.disk_full.load(Ordering::Relaxed) {
                         return Ok(json!({"later": true}));
                     }
                     if let Err(e) = self.save_output(request) {
@@ -615,7 +607,6 @@ impl Coordinator {
         Ok(reply)
     }
 
-    /// Placing waiting jobs. If that fails, running jobs and other requests go on.
     fn settle(&mut self) -> Res<()> {
         let facts = self.facts();
         let filled = facts.and_then(|f| self.event(json!({"type": "fill", "facts": f}), None));
@@ -624,10 +615,10 @@ impl Coordinator {
             Err(e) => e.to_string(),
             Ok(_) => String::new(),
         };
-        if trouble != self.trouble && !trouble.is_empty() {
+        if trouble != self.cannot_place && !trouble.is_empty() {
             println!("jobs cannot be placed: {trouble}");
         }
-        self.trouble = trouble;
+        self.cannot_place = trouble;
         Ok(())
     }
 
@@ -666,7 +657,7 @@ impl Coordinator {
         let kinds = items(&self.config["kinds"]).filter_map(Value::as_str);
         let given: Vec<Option<u64>> = kinds.map(|k| request["needs"][k].as_u64()).collect();
         let wish = json!({"given": given, "only": request["on"],
-            "least": self.vector(self.settings.default_job()),
+            "least": self.vector(&json!(self.settings.default_job)),
             "learned": self.vector(&self.used_before(&request)?),
             "each": self.vector(&json!({"local": 1}))});
         let event = json!({"type": "submit", "job": id, "wish": wish});
@@ -707,7 +698,6 @@ impl Coordinator {
         Ok(file.write_all(&wire::text_to_bytes(text))?)
     }
 
-    /// What has changed since the request was sent, or nothing yet.
     fn news(&self, request: &Value) -> Res<Option<Value>> {
         if request["worker"].is_string() {
             let node = self.node(&request["worker"])?.unwrap_or(0);
@@ -754,7 +744,6 @@ impl Coordinator {
         Ok(bytes)
     }
 
-    /// Every saved output: its job, attempt and file.
     fn outputs(&self) -> Res<Vec<(i64, i64, PathBuf)>> {
         let mut found = Vec::new();
         for entry in std::fs::read_dir(&self.output)? {
@@ -793,7 +782,7 @@ impl Coordinator {
             }
         }
         Ok(json!({"nodes": nodes, "jobs": jobs, "notes": self.notes()?,
-            "full": self.full.load(Ordering::Relaxed)}))
+            "full": self.disk_full.load(Ordering::Relaxed)}))
     }
 
     fn name(&self, node: &Value) -> Res<String> {
@@ -801,7 +790,6 @@ impl Coordinator {
         Ok(self.db.query_row(name, [node.as_i64()], |r| r.get(0))?)
     }
 
-    /// One job, or every open one with the last few that closed.
     fn jobs(&self, only: Option<i64>) -> Res<Vec<Value>> {
         let running: HashMap<Option<i64>, &Value> = items(&self.state["alloc"])
             .map(|a| (a["spec"]["id"].as_i64(), a))
@@ -863,8 +851,7 @@ impl Coordinator {
     }
 
     fn forget_old_history(&self) -> Res<()> {
-        let cutoff =
-            wire::now_ms(self.scale).saturating_sub(self.settings.num("keep_days")? * DAY_MS);
+        let cutoff = wire::now_ms(self.scale).saturating_sub(self.settings.keep_days * DAY_MS);
         self.db.execute(
             "DELETE FROM events WHERE now < ?1 AND json_extract(event, '$.type') = 'renew'",
             [cutoff as i64],
@@ -877,7 +864,7 @@ impl Coordinator {
                 std::fs::remove_file(path)?;
             }
         }
-        let old = wire::now_ms(1).saturating_sub(self.settings.num("keep_days")? * DAY_MS) / 1000;
+        let old = wire::now_ms(1).saturating_sub(self.settings.keep_days * DAY_MS) / 1000;
         for (name, commit, made) in code::stored(&self.store)? {
             still_alive()?;
             if made > old {
@@ -952,7 +939,6 @@ fn answer(result: Res<Value>) -> Res<Value> {
     }
 }
 
-/// Goes on after anything that is not a broken database or clock.
 fn survive(what: &str, done: Res<()>) -> Res<()> {
     match done {
         Err(e) if !is_fatal(&*e) => {
@@ -963,8 +949,8 @@ fn survive(what: &str, done: Res<()>) -> Res<()> {
     }
 }
 
-/// Whether the clock has been right since this machine started. A clock that is ahead ends leases
-/// early, and then a job could run twice. The kernel forgets this after hours without internet.
+/// A clock that is ahead ends leases early, and then a job could run twice. The kernel forgets that it
+/// was set after hours without internet.
 fn clock_was_set() -> Res<bool> {
     let asked = Command::new("timedatectl")
         .args(["show", "--property=NTPSynchronized", "--value"])
@@ -976,7 +962,7 @@ fn clock_was_set() -> Res<bool> {
 }
 
 pub fn start(settings: &Settings) -> Res<()> {
-    let port = settings.text("listen")?.rsplit(':').next().unwrap_or("");
+    let port = settings.listen.rsplit(':').next().unwrap_or("");
     let unit = format!("dholecoordinator-{port}.service");
     service::start(settings, &unit, &["coordinator", "here"])
 }
@@ -990,7 +976,7 @@ pub fn run(settings: &Settings) -> Res<()> {
         );
         std::thread::sleep(settings.pause());
     }
-    let listen = settings.text("listen")?;
+    let listen = &settings.listen;
     let address = listen
         .to_socket_addrs()?
         .next()
@@ -999,7 +985,7 @@ pub fn run(settings: &Settings) -> Res<()> {
     let listener = TcpListener::bind(address)?;
     let mut coordinator = Coordinator::open(settings)?;
     let (sender, requests) = mpsc::channel();
-    let (store, full) = (coordinator.store.clone(), coordinator.full.clone());
+    let (store, full) = (coordinator.store.clone(), coordinator.disk_full.clone());
     let shelf = coordinator.shelf.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -1014,13 +1000,13 @@ pub fn run(settings: &Settings) -> Res<()> {
     let mut ticked = Instant::now();
     let mut cleaned: Option<Instant> = None;
     let mut held: Vec<Held> = Vec::new();
-    println!("coordinator ready on {}", settings.text("listen")?);
+    println!("coordinator ready on {}", settings.listen);
     tell_systemd("READY=1")?;
     loop {
         still_alive()?;
         if cleaned.is_none_or(|t| t.elapsed() > Duration::from_millis(DAY_MS)) {
             survive("old history not deleted", coordinator.forget_old_history())?;
-            if !coordinator.full.load(Ordering::Relaxed) {
+            if !coordinator.disk_full.load(Ordering::Relaxed) {
                 let data = coordinator.data.clone();
                 std::thread::spawn(move || {
                     if let Err(e) = database::back_up(&data) {

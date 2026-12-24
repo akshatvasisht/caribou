@@ -28,22 +28,18 @@ struct Worker {
     lease: Stamp,
     last_beat: Option<Stamp>,
     ready: HashMap<Attempt, Value>,
-    /// Each with the copy of the project it uses.
     running: HashMap<Attempt, (Child, PathBuf)>,
     news: Arc<AtomicBool>,
     load: Value,
     measured: Option<(Stamp, (u64, u64))>,
-    /// Whether the owner was here when last asked, and when that was. None if this machine never yields.
     owner: Option<(bool, Instant)>,
     joined_with_owner: bool,
     ended: HashSet<Attempt>,
     sent: HashMap<Attempt, u64>,
     reports: VecDeque<(Attempt, Value)>,
-    /// The coordinator refused a report or some output, so the rest wait for the next heartbeat.
     refused: bool,
 }
 
-/// Why the worker has to stop talking to the coordinator for now.
 enum Trouble {
     NoAnswer,
     Rejoin,
@@ -59,10 +55,19 @@ impl<E: Into<Box<dyn std::error::Error + Send + Sync>>> From<E> for Trouble {
 /// A size given in the settings is not measured: asking a busy GPU can take seconds.
 fn capacity(settings: &Settings, name: &str) -> Res<Value> {
     let cores = std::thread::available_parallelism()?.get();
-    let ram = memory_mb("MemTotal:")?.saturating_sub(settings.num("ram_reserve_mb")?);
+    let ram = memory_mb("MemTotal:")?.saturating_sub(settings.ram_reserve_mb);
     let mut found = json!({"cores": cores, "ram_mb": ram, "local": cores});
-    for (kind, amount) in settings.overrides(name).into_iter().flatten() {
-        found[kind] = amount.clone();
+    if let Some(given) = settings.machines.get(name) {
+        for (kind, amount) in [
+            ("cores", given.cores),
+            ("ram_mb", given.ram_mb),
+            ("vram_mb", given.vram_mb),
+            ("local", given.local),
+        ] {
+            if let Some(amount) = amount {
+                found[kind] = amount.into();
+            }
+        }
     }
     if found["vram_mb"].is_null() {
         found["vram_mb"] = largest_gpu_mb()?.into();
@@ -81,16 +86,13 @@ fn entries(folder: &Path) -> Res<Vec<PathBuf>> {
     list.map(|e| Ok(e?.path())).collect()
 }
 
-/// Asks only on machines whose settings say `"yields_to_owner": true`.
 fn first_look(settings: &Settings, name: &str) -> Res<Option<(bool, Instant)>> {
-    let own = settings.overrides(name);
-    if own.and_then(|m| m.get("yields_to_owner")) != Some(&true.into()) {
-        return Ok(None);
+    match settings.machines.get(name) {
+        Some(own) if own.yields_to_owner => Ok(Some((owner_is_here(settings)?, Instant::now()))),
+        _ => Ok(None),
     }
-    Ok(Some((owner_is_here(settings)?, Instant::now())))
 }
 
-/// Tells the main loop to send a heartbeat as soon as the coordinator has something new for it.
 fn listen_for_news(settings: Settings, name: String, news: Arc<AtomicBool>) {
     let mut seen = Value::Null;
     loop {
@@ -170,8 +172,7 @@ impl Worker {
         Duration::from_millis(self.config["stopTime"].as_u64().unwrap_or(0) / self.scale / 3)
     }
 
-    /// Waits until systemd has stopped everything in these units, by force after `grace`. A job so new
-    /// that it has no unit yet is killed, and then looked for again.
+    /// A job so new that it has no unit yet is killed, and then looked for again.
     fn stop_units(patterns: &[String], mut starting: Vec<Child>) -> Res<()> {
         loop {
             let units = Worker::units(patterns)?;
@@ -226,11 +227,10 @@ impl Worker {
         Ok(())
     }
 
-    /// The project's most recently used copy that no running job has, or a new one.
     fn free_copy(&self, project: &str) -> Res<PathBuf> {
         let root = self.dir.join("copies");
         std::fs::create_dir_all(&root)?;
-        let unused_days = self.settings.num("forget_copy_after_days")?;
+        let unused_days = self.settings.forget_copy_after_days;
         let mut best: Option<(SystemTime, PathBuf)> = None;
         for copy in entries(&root)? {
             if self.running.values().any(|(_, used)| *used == copy) {
@@ -256,12 +256,12 @@ impl Worker {
         Ok(copy)
     }
 
-    /// Results too large to send. The time keeps them apart when a new database reuses job numbers.
+    /// The time keeps them apart when a new database reuses job numbers.
     fn kept(&self, (job, attempt): Attempt) -> Res<PathBuf> {
         let root = self.dir.join("kept");
         std::fs::create_dir_all(&root)?;
         for old in entries(&root)? {
-            if older_than(&old, self.settings.num("keep_days")?, self.scale) {
+            if older_than(&old, self.settings.keep_days, self.scale) {
                 self.throw_away(Some(&old))?;
             }
         }
@@ -415,7 +415,7 @@ impl Worker {
     /// A hung worker's jobs must be gone before the coordinator hands them on.
     fn check_hang_limit(&self) -> Res<()> {
         let spare = self.setting("coordinatorLease")? - self.setting("workerLease")?;
-        let needed = self.settings.num("hang_seconds")? * 1000 + self.setting("stopTime")?;
+        let needed = self.settings.hang_seconds * 1000 + self.setting("stopTime")?;
         if needed > spare {
             return Err("hang_seconds is too long to be safe".into());
         }
@@ -520,7 +520,6 @@ impl Worker {
         Ok(())
     }
 
-    /// Processor use is only measured over a long enough time to mean something.
     fn measure_load(&mut self) -> Res<()> {
         let (busy, total) = machine_time();
         if let Some((when, (busy_before, total_before))) = self.measured {
@@ -633,7 +632,7 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
     {
         return service::start(settings, &unit, &["worker", name]);
     }
-    let dir = settings.path("data")?.join(name);
+    let dir = settings.data.join(name);
     std::fs::create_dir_all(&dir)?;
     tell_systemd("READY=1")?;
     let owner = first_look(settings, name)?;
@@ -641,7 +640,7 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
         name: name.into(),
         settings: settings.clone(),
         dir,
-        scale: settings.num("time_scale")?.max(1),
+        scale: settings.time_scale,
         config: Value::Null,
         lease: Stamp::now()?,
         last_beat: None,

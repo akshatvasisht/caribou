@@ -36,14 +36,11 @@ fn remove(path: &Path) -> Res<()> {
     }
 }
 
-/// What one attempt saves so that the next can continue from it.
 pub struct Progress {
     pub settings: Settings,
     pub code: PathBuf,
     pub paths: Vec<String>,
-    /// The packed files, while they are being sent or received.
     pub packed: PathBuf,
-    /// The worker, job and attempt this is from.
     pub from: Value,
 }
 
@@ -55,7 +52,6 @@ impl Progress {
             .try_for_each(|p| remove(&self.code.join(p)))
     }
 
-    /// Puts back what the last attempt saved. False when it saved nothing.
     pub fn restore(&self) -> Res<bool> {
         let mut told = false;
         let found = loop {
@@ -86,7 +82,6 @@ impl Progress {
         Ok(())
     }
 
-    /// Asks for a transfer, and returns the connection to use for it with the answer.
     fn ask(&self, kind: &str, bytes: u64) -> Res<(BufReader<TcpStream>, Value)> {
         let stream = wire::connect(&self.settings)?;
         let mut request = self.from.clone();
@@ -100,16 +95,12 @@ impl Progress {
         Ok((input, reply))
     }
 
-    fn reserve_mb(&self) -> Res<u64> {
-        self.settings.num("disk_reserve_mb")
-    }
-
     fn receive(&self) -> Res<bool> {
         let (input, reply) = self.ask("load", 0)?;
         let Some(bytes) = reply["bytes"].as_u64() else {
             return Ok(false);
         };
-        check_room(&self.code, self.reserve_mb()?, bytes * 2)?;
+        check_room(&self.code, self.settings.disk_reserve_mb, bytes * 2)?;
         copy_all(input, File::create(&self.packed)?, bytes)?;
         Ok(true)
     }
@@ -131,7 +122,6 @@ impl Progress {
         })
     }
 
-    /// Sends what is there if it is new. False when it is not, or when it is still being written.
     fn save(&self, last: &mut (u64, SystemTime)) -> Res<bool> {
         let now = self.state();
         let fresh = |t: SystemTime| t.elapsed().is_ok_and(|age| age < self.settings.pause());
@@ -140,7 +130,7 @@ impl Progress {
         if now == *last || fresh(now.1) || paths.is_empty() {
             return Ok(false);
         }
-        check_room(&self.code, self.reserve_mb()?, now.0)?;
+        check_room(&self.code, self.settings.disk_reserve_mb, now.0)?;
         let packed = self.tar(&["--create"], &paths);
         if self.state() != now {
             return Ok(false);
@@ -151,9 +141,8 @@ impl Progress {
         Ok(true)
     }
 
-    /// Saves again and again while the command runs, for a limited part of the time.
     pub fn keep_saving(&self) -> Res<()> {
-        let percent = self.settings.num("saving_percent")?.clamp(1, 100) as u32;
+        let percent = self.settings.saving_percent;
         let mut last = self.state();
         let (mut saved, mut failed) = (false, false);
         loop {
@@ -170,7 +159,6 @@ impl Progress {
     }
 }
 
-/// Where the coordinator keeps the last progress of each open job.
 #[derive(Clone)]
 pub struct Shelf {
     pub folder: PathBuf,
@@ -182,7 +170,7 @@ impl Shelf {
         self.folder.join(format!("{job}.progress"))
     }
 
-    /// Receives a whole file next to where it belongs. Only `keep` makes it count.
+    /// Only `keep` makes it count.
     pub fn receive(&self, request: &Value, input: &mut BufReader<TcpStream>) -> Res<PathBuf> {
         let job = request["job"].as_u64().ok_or("job missing")?;
         let bytes = request["bytes"].as_u64().ok_or("bytes missing")?;
@@ -222,7 +210,6 @@ impl Shelf {
         let _ = std::fs::remove_file(self.file(job));
     }
 
-    /// Deletes what a coordinator that was stopped left behind.
     pub fn tidy(&self, open: &[&Value]) -> Res<()> {
         let wanted: Vec<PathBuf> = open.iter().map(|job| self.file(job)).collect();
         for entry in std::fs::read_dir(&self.folder)? {

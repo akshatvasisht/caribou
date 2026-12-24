@@ -26,7 +26,6 @@ const WITHOUT_LFS: [&str; 8] = [
 pub struct Git<'a> {
     pub folder: &'a Path,
     pub index: Option<&'a Path>,
-    /// More folders to find objects in, separated by colons.
     pub borrowed: &'a str,
 }
 
@@ -63,7 +62,7 @@ impl Git<'_> {
             let out = self
                 .command(&["-c", "protocol.ext.allow=always"])
                 .args(args)
-                .env("DHOLE_SETTINGS", settings.file())
+                .env("DHOLE_SETTINGS", &settings.file)
                 .stdin(Stdio::null())
                 .output()?;
             if out.status.success() {
@@ -150,9 +149,8 @@ fn inside(folder: &str, path: &str, flag: &str) -> Res<String> {
     Ok(parts.join("/"))
 }
 
-/// Saves everything in a project as one tree, with what is in its submodules and the contents of large
-/// files. Returns the folders that hold its objects too. The copied index keeps its time, or Git would take
-/// a file changed just after the index was written for unchanged.
+/// The copied index keeps its time, or Git would take a file changed just after the index was written
+/// for unchanged.
 fn whole(top: &Path) -> Res<(String, String)> {
     let args = ["rev-parse", "--path-format=absolute", "--git-path"];
     let place = |name| at(top).run(&[&args[..], &[name]].concat());
@@ -212,7 +210,6 @@ fn write_tree(top: &Path, index: &Path, list: &Path) -> Res<(String, Vec<String>
     Ok((git.run(&["write-tree"])?, objects))
 }
 
-/// Sends the project as it is now, with uncommitted changes. Null when it is not in Git.
 pub fn snapshot(
     settings: &Settings,
     folder: &Path,
@@ -248,7 +245,7 @@ pub fn snapshot(
     )
 }
 
-/// Makes `folder` match a snapshot. Ignored files stay: they are the packages and build caches.
+/// Ignored files stay: they are the packages and build caches.
 pub fn check_out(settings: &Settings, folder: &Path, commit: &str) -> Res<()> {
     std::fs::create_dir_all(folder)?;
     let git = at(folder);
@@ -308,7 +305,6 @@ pub fn open_store(store: &Path) -> Res<()> {
     Ok(())
 }
 
-/// Every snapshot and result in the store: its name, its commit and when it was made.
 pub fn stored(store: &Path) -> Res<Vec<(String, String, u64)>> {
     let format = "--format=%(refname) %(objectname) %(committerdate:unix)";
     let list = at(store).run(&["for-each-ref", format])?;
@@ -348,7 +344,6 @@ pub fn connect(settings: &Settings, service: &str) -> Res<()> {
     Ok(())
 }
 
-/// The other end of `connect`.
 pub fn serve(store: &Path, service: &str, input: BufReader<TcpStream>) -> Res<()> {
     if !["upload-pack", "receive-pack"].contains(&service) {
         return Err("unknown Git service".into());
@@ -371,7 +366,6 @@ pub fn serve(store: &Path, service: &str, input: BufReader<TcpStream>) -> Res<()
     Ok(())
 }
 
-/// The command T3 Code runs for a new worktree.
 pub fn setup_script(folder: &Path) -> Res<Option<String>> {
     let Ok(text) = std::fs::read_to_string(folder.join("t3.json")) else {
         return Ok(None);

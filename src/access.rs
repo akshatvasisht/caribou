@@ -3,7 +3,6 @@ use serde_json::Value;
 use std::net::IpAddr;
 use std::process::Command;
 
-/// Who may talk to the coordinator: this machine, and through Tailscale the owner's other devices.
 #[derive(Clone)]
 pub enum Access {
     ThisMachine,
@@ -61,7 +60,6 @@ impl Access {
         }
     }
 
-    /// Why this request is refused, if it is. A worker speaks only for the machine it is on.
     pub fn refusal(&self, caller: &Value, request: &Value) -> Option<String> {
         let Access::Tailscale { owner } = self else {
             return None;
