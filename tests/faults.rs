@@ -990,7 +990,8 @@ fn a_copy_that_cannot_be_cleaned_does_not_stop_the_next_job() {
 #[test]
 fn an_attempt_that_cannot_finish_says_why() {
     let pool = Pool::start();
-    let broken = "case \"$*\" in *' fetch '*) echo broken on purpose >&2; exit 1; esac";
+    let broken = "case \"$*\" in *' fetch '*) echo broken on purpose >&2;
+        head -c 2000000 /dev/zero | tr '\\0' '\\n' >&2; echo end >&2; exit 1; esac";
     pool.fake("git", &format!("{broken}; exec /usr/bin/git \"$@\""));
     let job = pool.submit_from("", &pool.project(), &["--", "true"]);
     let shown = pool.wait_for(job, "waiting to try again");

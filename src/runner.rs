@@ -63,9 +63,10 @@ pub struct Errand {
 }
 
 impl Outcome {
+    /// One line, as a tool may print more than fits in a request, and then no report would ever arrive.
     pub fn failed(why: &str, measured: Measured) -> Outcome {
         Outcome::Fail {
-            why: why.into(),
+            why: why.lines().next().unwrap_or_default().into(),
             lost: false,
             measured,
         }
