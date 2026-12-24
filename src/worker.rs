@@ -70,11 +70,12 @@ fn capacity(settings: &Settings, name: &str) -> Res<Amounts> {
     let own = settings.machines.get(name).cloned().unwrap_or_default();
     let all = std::thread::available_parallelism()?.get() as u64;
     let free = memory_mb("MemTotal:")?.saturating_sub(settings.ram_reserve_mb);
+    let cores = own.cores.unwrap_or(all);
     Ok(Amounts {
-        cores: own.cores.unwrap_or(all),
+        cores,
         ram_mb: own.ram_mb.unwrap_or(free),
         vram_mb: own.vram_mb.map_or_else(largest_gpu_mb, Ok)?,
-        local: own.local.unwrap_or(all),
+        local: cores,
     })
 }
 
@@ -463,7 +464,8 @@ impl Worker {
     /// A hung worker's jobs must be gone before the coordinator hands them on.
     fn check_hang_limit(&self) -> Res<()> {
         let spare = self.config.coordinator_lease - self.config.worker_lease;
-        let needed = self.settings.restart_after_silent_seconds * SECOND_MS + self.config.stop_time;
+        let silent = self.settings.restart_after_silent_seconds.get() * SECOND_MS;
+        let needed = silent + self.config.stop_time;
         if needed > spare {
             return Err("restart_after_silent_seconds is too long to be safe".into());
         }

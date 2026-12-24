@@ -59,7 +59,7 @@ pub fn start(settings: &Settings, unit: &str, args: &[&str], more: &[&str]) -> R
         "activating" => return not_ready(),
         _ => {}
     }
-    let hang = settings.restart_after_silent_seconds * SECOND_MS / settings.time_scale.get();
+    let hang = settings.restart_after_silent_seconds.get() * SECOND_MS / settings.time_scale.get();
     let ready = Command::new("systemd-run")
         .args(["--user", "--quiet", "--collect", "--same-dir"])
         .args(["--service-type=notify", "--property=Restart=always"])

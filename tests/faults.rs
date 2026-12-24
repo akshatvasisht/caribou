@@ -1939,7 +1939,7 @@ fn code_that_went_wrong_on_one_machine_is_tried_on_another() {
 
 #[test]
 fn many_jobs_that_leave_something_behind_can_end_together() {
-    let pool = Pool::with(json!({"cores": 16, "local": 16, "ram_mb": 8000}));
+    let pool = Pool::with(json!({"cores": 16, "ram_mb": 8000}));
     let go = pool.dir.join("go");
     let script = format!(
         "(trap '' TERM; exec sleep 600) & until test -e {}; do sleep 0.05; done",

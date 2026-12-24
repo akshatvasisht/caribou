@@ -71,13 +71,13 @@ pub struct Settings {
     pub keep_unused_copies_days: u64,
     pub largest_transfer_mb: u64,
     pub most_time_saving_percent: NonZeroU32,
-    pub give_up_after_failures: u64,
-    pub give_up_after_lost_machines: u64,
+    pub give_up_after_failures: NonZeroU64,
+    pub give_up_after_lost_machines: NonZeroU64,
     pub first_retry_after_seconds: u64,
     pub avoid_bad_machine_minutes: u64,
     pub largest_clock_error_seconds: u64,
-    pub restart_after_silent_seconds: u64,
-    pub avoid_after_missed_heartbeats: u64,
+    pub restart_after_silent_seconds: NonZeroU64,
+    pub avoid_after_missed_heartbeats: NonZeroU64,
     pub keep_machine_clear_after_minutes: u64,
     pub ram_reserve_mb: u64,
     pub disk_reserve_mb: u64,
@@ -95,8 +95,8 @@ pub struct Settings {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DefaultJob {
-    pub cores: u64,
-    pub ram_mb: u64,
+    pub cores: NonZeroU64,
+    pub ram_mb: NonZeroU64,
     pub vram_mb: u64,
 }
 
@@ -107,7 +107,6 @@ pub struct MachineSettings {
     pub cores: Option<u64>,
     pub ram_mb: Option<u64>,
     pub vram_mb: Option<u64>,
-    pub local: Option<u64>,
 }
 
 fn real_time() -> NonZeroU64 {
@@ -312,6 +311,10 @@ mod tests {
             (
                 r#", "kernel": "/k", "most_time_saving_percent": 101"#,
                 "over 100",
+            ),
+            (
+                r#", "kernel": "/k", "give_up_after_failures": 0"#,
+                "nonzero",
             ),
         ] {
             assert!(refusal(more).is_some_and(|e| e.contains(why)), "{why}");

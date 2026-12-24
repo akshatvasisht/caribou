@@ -373,12 +373,12 @@ impl Coordinator {
             trouble: self.machines_in_trouble()?,
             now: self.clock()?,
             step: settings.equal_load_within_percent.get(),
-            silence: settings.avoid_after_missed_heartbeats * self.config.heartbeat,
+            silence: settings.avoid_after_missed_heartbeats.get() * self.config.heartbeat,
             least_disk: settings.disk_reserve_mb,
             patience: settings.keep_machine_clear_after_minutes * MINUTE_MS,
             pause: settings.first_retry_after_seconds * SECOND_MS,
-            too_many: settings.give_up_after_failures,
-            most_lost: settings.give_up_after_lost_machines,
+            too_many: settings.give_up_after_failures.get(),
+            most_lost: settings.give_up_after_lost_machines.get(),
             rest: settings.avoid_bad_machine_minutes * MINUTE_MS,
         })
     }
@@ -765,8 +765,8 @@ impl Coordinator {
         let wish = Wish {
             given: given.collect(),
             least: self.vector(&Amounts {
-                cores: least.cores,
-                ram_mb: least.ram_mb,
+                cores: least.cores.get(),
+                ram_mb: least.ram_mb.get(),
                 vram_mb: least.vram_mb,
                 local: 0,
             }),
