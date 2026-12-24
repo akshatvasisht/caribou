@@ -1,5 +1,7 @@
 use crate::folder;
-use crate::machine::{disk_free_mb, largest_gpu_mb, machine_time, memory_mb, owner_is_here};
+use crate::machine::{
+    can_read, disk_free_mb, largest_gpu_mb, machine_time, memory_mb, owner_is_here,
+};
 use crate::protocol::{
     Amounts, Ask, Assigned, Attempt, Config, Ended, Ending, Failed, Heard, InPool, Join, Joined,
     Mode, News, Order, Output, Renew, Usage,
@@ -7,7 +9,7 @@ use crate::protocol::{
 use crate::runner::{Errand, Outcome};
 use crate::service::{self, running_units, still_alive, systemctl, tell_systemd};
 use crate::wire::{self, OUTPUT_BYTES, Refused, Res, SECOND_MS, Settings, Stamp};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::process::CommandExt;
@@ -83,15 +85,22 @@ fn first_look(settings: &Settings, name: &str) -> Res<Option<(bool, Instant)>> {
     }
 }
 
+/// Looks for paths here because a dead network disk can take seconds to answer, and heartbeats cannot wait.
 fn listen_for_news(settings: Settings, worker: String, news: Arc<AtomicBool>) {
-    let mut ask = News { worker, seen: None };
+    let mut ask = News {
+        worker,
+        seen: None,
+        paths: BTreeMap::new(),
+    };
     loop {
         match wire::call(&settings, &ask) {
-            Ok(Heard { seen }) => {
+            Ok(Heard { seen, look_for }) => {
                 if ask.seen.as_ref() != Some(&seen) {
                     ask.seen = Some(seen);
                     news.store(true, Ordering::Relaxed);
                 }
+                let looked = look_for.into_iter().map(|path| (can_read(&path), path));
+                ask.paths = looked.map(|(there, path)| (path, there)).collect();
             }
             Err(_) => sleep(settings.pause()),
         }

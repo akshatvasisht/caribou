@@ -72,7 +72,7 @@ def c (cores gpu : Nat) : Res (Fin 3) := fun i => if i = 0 then cores else if i 
 def machine (n cores gpu : Nat) : Event (Fin 3) := .join ⟨n, c cores gpu, .up⟩
 def work (j cores : Nat) : Event (Fin 3) := .submit ⟨j, c cores 0, fun _ => 0, 0⟩
 def after (es : List (Event (Fin 3))) : State (Fin 3) := es.foldl (step 100) State.empty
-def ask (j : Nat) (who := 0) (since := 0) (submitted := 1000) (only : Option Nat := none)
+def ask (j : Nat) (who := 0) (since := 0) (submitted := 1000) (only : Option (List Nat) := none)
     (runs : List (Nat × List Nat) := []) (failed : List Nat := []) (lost := false)
     (erred : List Nat := []) : Ask :=
   ⟨j, who, since, submitted, only, failed.map (⟨·, 100, lost⟩), erred, runs⟩
@@ -90,13 +90,13 @@ def two := [machine 1 4 0, machine 2 4 0]
 
 -- A job books what it was given, else what it used before, up to what one machine has, else the least. It
 -- may not take memory from one machine and cores from another.
-def books (gave : Fin 3 → Option Nat) (learned : Res (Fin 3)) (only : Option Nat := none) :=
+def books (gave : Fin 3 → Option Nat) (learned : Res (Fin 3)) (only : Option (List Nat) := none) :=
   List.ofFn (book 1 0 ⟨gave, c 1 2, learned, c 1 0, only⟩ [⟨1, c 16 16, .up⟩, ⟨2, c 4 64, .up⟩, ⟨3, c 2 8, .up⟩])
 #guard books (fun _ => none) (c 0 0) = [1, 2, 0]
 #guard books (fun _ => none) (c 3 30) = [3, 30, 0]
 #guard books (fun _ => none) (c 16 12) = [16, 12, 0]
 #guard books (fun _ => none) (c 16 18) = [4, 18, 0]
-#guard books (fun _ => none) (c 16 18) (only := some 3) = [2, 8, 0]
+#guard books (fun _ => none) (c 16 18) (only := some [3]) = [2, 8, 0]
 #guard books (fun i => if i = 0 then some 9 else none) (c 1 99) = [9, 16, 0]
 #guard books (fun i => if i = 1 then some 1 else none) (c 3 30) = [3, 1, 0]
 
@@ -133,14 +133,17 @@ def long (j time : Nat) (who := 0) := ask j who (runs := [(1, []), (2, [1, time,
 -- A GPU machine comes last for a job that needs none, but is used.
 #guard placed (facts [ask 1, ask 2]) [machine 1 4 0, machine 2 4 8, work 1 4, work 2 4]
     = [(1, [1]), (2, [2])]
--- A named machine is the only one used.
-#guard placed (facts [ask 1 (only := some 1), ask 2 (only := some 1)]) (two ++ [work 1 4, work 2 4])
+-- A job goes only to the machines it may use, even if another is less busy.
+#guard placed (facts [ask 1 (only := some [1]), ask 2 (only := some [1])]) (two ++ [work 1 4, work 2 4])
     = [(1, [1])]
+#guard placed (facts [ask 1 (only := some [1, 3])] [⟨1, 0, 50, none, none⟩, idle 2, ⟨3, 0, 90, none, none⟩])
+    (two ++ [machine 3 4 0, work 1 4]) = [(1, [1])]
+#guard placed (facts [ask 1 (only := some [])]) (two ++ [work 1 4]) = []
 /-- Why each job still waits after filling. -/
 def told (f : Facts (Fin 3)) (es : List (Event (Fin 3))) :=
   let (s, goals) := fill 100 f (after es)
   reasons f s goals
-#guard told (facts [ask 1 (only := some 1), ask 2, ask 4 (failed := [1])] (now := 109))
+#guard told (facts [ask 1 (only := some [1]), ask 2, ask 4 (failed := [1])] (now := 109))
     [machine 1 1 0, machine 2 4 0, work 1 2, work 2 5, work 4 2] = [(1, .tooBig), (2, .tooBig), (4, .pausing)]
 #guard told (facts [ask 2 (submitted := 300), ask 3])
     [machine 2 4 0, work 1 4, .place 1 [(2, c 4 0)], work 2 2, work 3 2] = [(2, .next 2), (3, .room)]
@@ -197,7 +200,7 @@ def fast (j : Nat) := ask j (runs := [(1, [100]), (2, [300])])
 #guard behind 0 [10] [ask 1 (runs := [(1, [100]), (2, [])])] = []
 -- Nor does any job wait for a machine where it never finished, or one it may not use.
 #guard behind 0 [10] [ask 1 (runs := [(1, []), (2, [900])])] = []
-#guard behind 0 [10] [ask 1 (only := some 2) (runs := [(1, [100]), (2, [900])])] = []
+#guard behind 0 [10] [ask 1 (only := some [2]) (runs := [(1, [100]), (2, [900])])] = []
 -- Machines are chosen longest job first, whatever order the jobs start in.
 #guard (plan (facts [fast 1, fast 2, ask 3 (runs := [(1, [1000]), (2, [2000])])]) none
     (after (two ++ [work 1 4, work 2 4, work 3 4]))).map (fun g => (g.job, g.node, g.done))

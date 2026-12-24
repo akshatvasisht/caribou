@@ -11,9 +11,8 @@ Priorities in order: recovery, a simple command, starting fast, correct placemen
 - Build and test only. Do not push, deploy, rent, or spend without the owner's approval.
 - Do not build renting, splitting one model across machines, or moving a running job until the owner asks.
 - Challenge every new flag, setting, file and dependency.
-- T3 Code owns conversations and their code. Caribou owns jobs: a command and its booked resources. What is inside one
-  is not its concern. Repos reach machines by Git, never by syncing folders. Setting up a machine belongs to a
-  separate repo.
+- T3 Code owns conversations and their code. Caribou owns jobs: a command and its booked resources, not what is
+  inside. Repos reach machines by Git, never by syncing folders. Setting up a machine belongs to a separate repo.
 
 ## Checks
 
@@ -101,8 +100,8 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
     the same bytes to the same place. The rest goes before the attempt is reported. The coordinator keeps the only
     lasting copy.
 13. **Tell me when something changes:** a request held open until there is news, so that an idle worker starts fast.
-    The answer only means "send a heartbeat now". It names no jobs, so losing, delaying or repeating it is harmless
-    and rule 3 still holds.
+    The answer only means "send a heartbeat now" or "look for these paths". It starts and stops nothing, so losing,
+    delaying or repeating it is harmless and rule 3 still holds.
 14. **Job runner:** everything slow for one job runs inside that job's limits, never in the worker's main loop,
     which must keep sending heartbeats. The runner fetches the code, runs setup, runs the command, saves results and
     measures run time and peak memory. Results carry the attempt number, and only those of the attempt reported
@@ -157,8 +156,10 @@ machine, a machine before the pool. Say what failed in `caribou status`.
 - **Git carries both ways,** through one store on the coordinator's host. Code out: a snapshot including uncommitted
   changes, so a job can start with the submitter's machine off. Results back: what `--out` names, to the same place
   in the submitter's project. If the submitter is away it waits for `attach`.
-- A result over a size limit stays on its machine and Caribou prints where. Ignored files are never sent. Submodules
-  and Git LFS files are sent whole, so no machine needs access to where they come from.
+- A result over a size limit stays on its machine and Caribou prints where. Submodules and Git LFS files are sent
+  whole, so no machine needs access to where they come from. Ignored files are sent only if `--in` names them.
+- **Data outside the project is never moved:** `--in` limits the job to machines that have it. Workers look for a path
+  when a job asks, so there is no list to keep true, and any storage or network works.
 - **Saved progress** (`--resume`) goes to the coordinator while the command runs, whole or not at all, and for a
   limited part of the time. An attempt starts from the last save, or from none: never from files an earlier job
   left. Only the attempt placed now may save, so a late one cannot replace newer progress. It is asked for, not
@@ -195,5 +196,5 @@ Use the cheapest tool that can show the fault, before writing the code:
 A test earns its place by failing when a rule is removed and nothing cheaper does. Remove the rule and look before
 adding a test or deleting one.
 
-The proofs do not cover the worker, the network, the database, the JSON reading in `Main.lean`, or whether measured
-costs are right. The TLA+ checks cover small numbers of machines and jobs. Rust tests cover the rest.
+The proofs do not cover the worker, network, database, `Main.lean`, or whether measured costs are right. The TLA+
+checks cover small numbers of machines and jobs. Rust tests cover the rest.

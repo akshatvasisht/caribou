@@ -123,7 +123,7 @@ pub struct Wish {
     pub least: Vector,
     pub learned: Vector,
     pub each: Vector,
-    pub only: Option<i64>,
+    pub only: Option<Vec<i64>>,
 }
 
 #[derive(Serialize)]
@@ -150,7 +150,7 @@ pub struct Waiting {
     pub who: i64,
     pub since: i64,
     pub submitted: i64,
-    pub only: Option<i64>,
+    pub only: Option<Vec<i64>>,
     pub failures: Vec<Failure>,
     pub erred: Vec<i64>,
     pub runs: Vec<(i64, Vec<u64>)>,

@@ -133,7 +133,7 @@ impl Pool {
         }
         let settings = json!({"listen": format!("127.0.0.1:{port}"), "kernel": KERNEL, "data": "data",
             "give_up_after_failures": 3, "learn_from_runs": 5, "spare_memory_percent": 30,
-            "keep_machine_clear_after_minutes": 2, "owner_gone_after_minutes": 1, "largest_result_mb": 1,
+            "keep_machine_clear_after_minutes": 2, "owner_gone_after_minutes": 1, "largest_transfer_mb": 1,
             "ram_reserve_mb": 0, "disk_reserve_mb": 0, "most_time_saving_percent": 50, "machines": named,
             "default_job": {"cores": 1, "ram_mb": 64, "vram_mb": 0}, "time_scale": scale});
         write(dir.join("settings.json"), &settings.to_string());
@@ -1209,6 +1209,36 @@ fn a_job_can_name_its_machine() {
     );
 }
 
+#[test]
+fn a_job_is_sent_what_it_reads_or_waits_for_a_machine_that_has_it() {
+    let pool = Pool::start();
+    let folder = pool.project();
+    let far = pool.dir.join("far");
+    std::os::unix::fs::symlink(&far, folder.join("made")).unwrap();
+    write(folder.join("cache"), "sent\n");
+    let script = "cat ../cache ../made";
+    let args = [
+        "--in", "../cache", "--in", "../made", "--", "sh", "-c", script,
+    ];
+    let job = pool.submit_from("", &folder.join("part"), &args);
+    let waits = format!("waiting for any machine that has {}, which", far.display());
+    pool.wait_for(job, &waits);
+    write(&far, "there\n");
+    pool.submit(&["--in", "/", "--", "true"]);
+    pool.wait_for(job, "completed");
+    assert_eq!(read(pool.output(job)), "sent\nthere\n");
+
+    write(folder.join("cache"), &"large".repeat(1 << 20));
+    for (path, why) in [
+        ("nothing", "No such file"),
+        ("../far", "its full path"),
+        ("cache", "too much to send"),
+    ] {
+        let (code, _, said) = pool.run_in(&folder, &["--in", path, "--", "true"]);
+        assert!(code == 125 && said.contains(why), "{said}");
+    }
+}
+
 /// Stands in for the system's record of who is at the keyboard.
 fn seat(pool: &Pool, idle: &str) {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
@@ -1323,6 +1353,17 @@ fn a_repeated_command_books_what_it_used() {
         booked(&a, 10, 100);
     }
     assert_eq!(booked(&a, 10, 100), (1, 64), "old runs no longer count");
+
+    let larger = json!({"cores": 1, "ram_mb": 90000, "local": 1});
+    pool.tell("join", 1, json!({"joins": 0, "capacity": larger}));
+    pool.tell("news", 0, json!({"paths": {"/data": true}}));
+    let reads = ["--in", "/data", "--", "a"];
+    booked(&reads, 7000, 100);
+    assert_eq!(
+        booked(&reads, 10, 100),
+        (1, 8000),
+        "all that a machine with the data has"
+    );
 }
 
 #[test]

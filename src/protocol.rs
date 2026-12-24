@@ -1,5 +1,6 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// A job's number, then the attempt's.
@@ -96,6 +97,7 @@ pub struct Needs {
     pub cores: Option<u64>,
     pub ram_mb: Option<u64>,
     pub vram_mb: Option<u64>,
+    pub paths: Vec<String>,
 }
 
 /// The code a job runs on, and where its results go.
@@ -328,16 +330,19 @@ impl Ask for Ending {
     type Reply = InPool<Accepted>;
 }
 
-/// Held open until the worker's jobs are no longer the ones it has seen.
+/// Held open until the worker's jobs are no longer the ones it has seen, or a job needs a path it has not
+/// looked for.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct News {
     pub worker: String,
     pub seen: Option<Vec<Attempt>>,
+    pub paths: BTreeMap<String, bool>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct Heard {
     pub seen: Vec<Attempt>,
+    pub look_for: Vec<String>,
 }
 
 /// Held open until the job has changed since what this says. The answer is empty if nothing did.

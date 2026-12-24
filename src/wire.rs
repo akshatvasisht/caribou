@@ -68,7 +68,7 @@ pub struct Settings {
     pub data: PathBuf,
     pub keep_results_days: u64,
     pub keep_unused_copies_days: u64,
-    pub largest_result_mb: u64,
+    pub largest_transfer_mb: u64,
     pub most_time_saving_percent: NonZeroU32,
     pub give_up_after_failures: u64,
     pub give_up_after_lost_machines: u64,

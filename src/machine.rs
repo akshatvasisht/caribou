@@ -26,6 +26,11 @@ pub fn disk_free_mb(folder: &Path) -> Res<u64> {
     Ok(text.lines().last().unwrap_or("").trim().parse()?)
 }
 
+pub fn can_read(path: &str) -> bool {
+    let looked = output("test", &["-r", path], QUICK);
+    matches!(looked, Ok(Some(out)) if out.status.success())
+}
+
 pub fn memory_mb(what: &str) -> Res<u64> {
     let memory = std::fs::read_to_string("/proc/meminfo")?;
     let kb: Option<u64> = memory

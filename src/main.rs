@@ -24,9 +24,11 @@ use std::io::Write;
 use wire::{NOT_THE_COMMAND, Res, Settings, call};
 
 const USAGE: &str = "usage:
-  caribou run [--cores N] [--ram-mb N] [--vram-mb N] [--out PATH] [--resume PATH] [--on MACHINE]
-            -- COMMAND [ARGS...]
+  caribou run [--cores N] [--ram-mb N] [--vram-mb N] [--in PATH] [--out PATH] [--resume PATH]
+            [--on MACHINE] -- COMMAND [ARGS...]
                              runs it, shows its output, exits with its code, brings back each --out
+                             --in: what the command reads that Git does not have. A path in the
+                             project is sent. For one outside it, only machines that have it are used
                              --resume: what the command saves as it runs and can continue from. If its
                              machine is lost, the next one gets the last whole save
                              exit code 125: the command did not run to its own end, for the reason
@@ -62,10 +64,11 @@ fn insist<A: Ask>(settings: &Settings, request: &A) -> Res<A::Reply> {
 fn submit(settings: &Settings, args: &[String]) -> Res<(i64, String)> {
     let split = args.iter().position(|a| a == "--").ok_or(USAGE)?;
     let mut needs = Needs::default();
-    let (mut out, mut resume) = (Vec::new(), Vec::new());
+    let (mut reads, mut out, mut resume) = (Vec::new(), Vec::new(), Vec::new());
     let mut machine = None;
     for pair in args[..split].chunks(2) {
         match pair {
+            [flag, path] if flag == "--in" => reads.push(path.clone()),
             [flag, path] if flag == "--out" => out.push(path.clone()),
             [flag, path] if flag == "--resume" => resume.push(path.clone()),
             [flag, name] if flag == "--on" => machine = Some(name.clone()),
@@ -84,7 +87,8 @@ fn submit(settings: &Settings, args: &[String]) -> Res<(i64, String)> {
     let here = std::env::current_dir()?;
     let project = code::project(&here);
     let key = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
-    let source = code::snapshot(settings, &here, &out, &resume)?;
+    let (source, paths) = code::snapshot(settings, &here, &reads, &out, &resume)?;
+    needs.paths = paths;
     if source.is_none() {
         eprintln!("caribou: this folder is not in Git, so the command starts in an empty one");
     }

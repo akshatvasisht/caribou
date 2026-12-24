@@ -18,7 +18,7 @@ use crate::wire::{
     self, Answer, DAY_MS, Fatal, MINUTE_MS, OUTPUT_BYTES, Res, SECOND_MS, Settings, TIMEOUT,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
@@ -52,6 +52,7 @@ struct Coordinator {
     started: Instant,
     heard: HashMap<i64, Instant>,
     loads: HashMap<i64, Usage>,
+    paths: HashMap<i64, BTreeMap<String, bool>>,
     told: Told,
     cannot_place: String,
 }
@@ -87,8 +88,8 @@ fn ended_by(event: &Event, ended: &Alloc) -> bool {
 fn save_job(tx: &Transaction, now: u64, id: i64, job: &Submit, only: Option<i64>) -> Res<()> {
     let source = job.source.as_ref().map(serde_json::to_string).transpose()?;
     tx.execute(
-        "INSERT INTO jobs (id, request, submitter, project, command, source, submitted, machine, tree)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO jobs (id, request, submitter, project, command, source, submitted, machine, tree, paths)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             id,
             job.request,
@@ -98,7 +99,8 @@ fn save_job(tx: &Transaction, now: u64, id: i64, job: &Submit, only: Option<i64>
             source,
             now as i64,
             only,
-            job.source.as_ref().map(|s| &s.tree)
+            job.source.as_ref().map(|s| &s.tree),
+            serde_json::to_string(&job.needs.paths)?
         ],
     )?;
     Ok(())
@@ -184,6 +186,7 @@ impl Coordinator {
             started: Instant::now(),
             heard: HashMap::new(),
             loads: HashMap::new(),
+            paths: HashMap::new(),
             told: Told::default(),
             cannot_place: String::new(),
         };
@@ -311,8 +314,8 @@ impl Coordinator {
 
     fn facts(&self) -> Res<Facts> {
         let mut open = self.db.prepare(
-            "WITH mine AS (SELECT id, submitter, machine, submitted, placed FROM jobs WHERE closed IS NULL)
-             SELECT id, dense_rank() OVER (ORDER BY mine.submitter), coalesce(last, 0), submitted, placed, machine
+            "WITH mine AS (SELECT id, submitter, machine, submitted, placed, paths FROM jobs WHERE closed IS NULL)
+             SELECT id, dense_rank() OVER (ORDER BY mine.submitter), coalesce(last, 0), submitted, placed, machine, paths
              FROM mine LEFT JOIN (SELECT submitter, max(closed) AS last FROM jobs
                WHERE submitter IN (SELECT submitter FROM mine) GROUP BY submitter) AS theirs
              ON theirs.submitter = mine.submitter ORDER BY id",
@@ -321,6 +324,7 @@ impl Coordinator {
         let mut rows = open.query([])?;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
+            let paths: Vec<String> = serde_json::from_str(&row.get::<_, String>(6)?)?;
             let mut runs = self.runs_like(id)?;
             if let Some(alloc) = self.state.alloc.iter().find(|a| a.spec.id == id) {
                 going.push(Going {
@@ -335,7 +339,7 @@ impl Coordinator {
                     who: row.get(1)?,
                     since: row.get(2)?,
                     submitted: row.get(3)?,
-                    only: row.get(5)?,
+                    only: self.may_use(row.get(5)?, &paths),
                     failures: self.failures_of(id)?,
                     erred: self.erred(id)?,
                     runs: runs.into_iter().collect(),
@@ -369,6 +373,20 @@ impl Coordinator {
             most_lost: settings.give_up_after_lost_machines,
             rest: settings.avoid_bad_machine_minutes * MINUTE_MS,
         })
+    }
+
+    /// The machines a job may use, if not all: the one it names, and those that have every path it needs.
+    fn may_use(&self, named: Option<i64>, paths: &[String]) -> Option<Vec<i64>> {
+        if named.is_none() && paths.is_empty() {
+            return None;
+        }
+        let has =
+            |id: &i64, path| self.paths.get(id).and_then(|there| there.get(path)) == Some(&true);
+        let nodes = self.state.nodes.iter().map(|node| node.id);
+        let able = nodes.filter(|id| {
+            named.is_none_or(|named| named == *id) && paths.iter().all(|path| has(id, path))
+        });
+        Some(able.collect())
     }
 
     fn failures_of(&self, job: i64) -> Res<Vec<Failure>> {
@@ -438,25 +456,50 @@ impl Coordinator {
         Ok(runs)
     }
 
-    fn used_before(&self, request: &Submit) -> Res<Amounts> {
+    /// What the last runs of a command used. If it needs a path, also where they ran: those machines have it, and
+    /// booking more than any of them has would leave the job waiting for ever.
+    fn used_before(&self, request: &Submit) -> Res<(Amounts, Option<Vec<i64>>)> {
         let mut query = self.db.prepare(
-            "SELECT max(peak_mb), max((cpu_ms + run_ms - 1) / max(run_ms, 1)) FROM
+            "SELECT max(peak_mb), max((cpu_ms + run_ms - 1) / max(run_ms, 1)), json_group_array(DISTINCT machine) FROM
                (SELECT id FROM jobs WHERE project = ?1 AND command = ?2 ORDER BY id DESC LIMIT ?3)
              JOIN attempts ON job = id",
         )?;
         let recent = self.settings.learn_from_runs as i64;
         let command = serde_json::to_string(&request.command)?;
-        let (peak, cores): (Option<i64>, Option<i64>) = query
+        let (peak, cores, ran_on): (Option<i64>, Option<i64>, String) = query
             .query_row(params![request.project, command, recent], |r| {
-                Ok((r.get(0)?, r.get(1)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
         let spare = 100 + self.settings.spare_memory_percent;
-        let ram = (peak.unwrap_or(0) as u64 * spare).div_ceil(100);
-        Ok(Amounts {
-            ram_mb: ram,
+        let used = Amounts {
+            ram_mb: (peak.unwrap_or(0) as u64 * spare).div_ceil(100),
             cores: cores.unwrap_or(0) as u64,
             ..Amounts::default()
-        })
+        };
+        let mut ran_on: Vec<i64> = serde_json::from_str(&ran_on)?;
+        ran_on.retain(|id| self.in_pool(*id) && !request.needs.paths.is_empty());
+        Ok((used, Some(ran_on).filter(|ids| !ids.is_empty())))
+    }
+
+    /// Every path that an open job needs.
+    fn look_for(&self) -> Res<Vec<String>> {
+        let mut query = self.db.prepare(
+            "SELECT DISTINCT value FROM jobs, json_each(paths) WHERE closed IS NULL ORDER BY value",
+        )?;
+        let rows = query.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    fn note_paths(&mut self, request: &Request) -> Res<()> {
+        let Request::News(News { worker, paths, .. }) = request else {
+            return Ok(());
+        };
+        if let Some(node) = self.node(worker)?
+            && self.paths.insert(node, paths.clone()).as_ref() != Some(paths)
+        {
+            self.settle()?;
+        }
+        Ok(())
     }
 
     fn vector(&self, from: &Amounts) -> Vector {
@@ -676,10 +719,10 @@ impl Coordinator {
             .query_row("SELECT coalesce(max(id), 0) + 1 FROM jobs", [], |r| {
                 r.get(0)
             })?;
-        let mut only = None;
+        let mut named = None;
         if let Some(name) = &submit.on {
-            only = self.node(name)?;
-            if only.is_none() {
+            named = self.node(name)?;
+            if named.is_none() {
                 let known = "SELECT coalesce(group_concat(name, ', '), 'none') FROM (SELECT name FROM nodes ORDER BY name)";
                 let known: String = self.db.query_row(known, [], |r| r.get(0))?;
                 return Err(format!("no machine is called {name:?}; there is {known}").into());
@@ -693,6 +736,7 @@ impl Coordinator {
             _ => None,
         });
         let least = &self.settings.default_job;
+        let (learned, ran_on) = self.used_before(submit)?;
         let wish = Wish {
             given: given.collect(),
             least: self.vector(&Amounts {
@@ -701,14 +745,14 @@ impl Coordinator {
                 vram_mb: least.vram_mb,
                 local: 0,
             }),
-            learned: self.vector(&self.used_before(submit)?),
+            learned: self.vector(&learned),
             each: self.vector(&Amounts {
                 local: 1,
                 ..Amounts::default()
             }),
-            only,
+            only: named.map(|id| vec![id]).or(ran_on),
         };
-        self.event(&Event::Submit { job, wish }, Some((submit, only)))?;
+        self.event(&Event::Submit { job, wish }, Some((submit, named)))?;
         self.settle()?;
         Ok(Submitted { job })
     }
@@ -760,10 +804,11 @@ impl Coordinator {
             Request::News(news) => {
                 let node = self.node(&news.worker)?.unwrap_or(0);
                 let seen: Vec<Attempt> = self.on(node).map(|(alloc, _)| alloc.attempt()).collect();
-                if !waited && news.seen.as_ref() == Some(&seen) {
+                let look_for = self.look_for()?;
+                if !waited && news.seen.as_ref() == Some(&seen) && news.paths.keys().eq(&look_for) {
                     return Ok(None);
                 }
-                Answer::reply::<News>(Heard { seen }).map(Some)
+                Answer::reply::<News>(Heard { seen, look_for }).map(Some)
             }
             Request::Follow(follow) => {
                 let followed = self.followed(follow)?;
@@ -865,24 +910,29 @@ impl Coordinator {
         Ok(self.db.query_row(name, [node], |r| r.get(0))?)
     }
 
-    fn why_it_waits(&self, job: i64, only: Option<(String, i64)>) -> Res<String> {
+    fn why_it_waits(&self, job: i64, named: Option<i64>, paths: &[String]) -> Res<String> {
         let mut waiting = self.told.waiting.iter();
         let why = waiting.find(|(id, _)| *id == job).map(|(_, why)| *why);
-        Ok(match (why, only) {
-            (Some(Why::TooBig), None) => "too big for any machine".into(),
-            (Some(Why::TooBig), Some((name, id))) if self.in_pool(id) => {
-                format!("too big for {name}")
+        Ok(match why {
+            Some(Why::TooBig) => {
+                let mut machine = named.map_or(Ok("any machine".into()), |id| self.name(id))?;
+                if !paths.is_empty() {
+                    machine += &format!(" that has {}", paths.join(" and "));
+                }
+                match self.may_use(named, paths) {
+                    Some(able) if able.is_empty() => {
+                        format!("waiting for {machine}, which is not in the pool")
+                    }
+                    _ => format!("too big for {machine}"),
+                }
             }
-            (Some(Why::TooBig), Some((name, _))) => {
-                format!("waiting for {name}, which is not in the pool")
-            }
-            (Some(Why::Pausing), _) => "waiting to try again".into(),
-            (Some(Why::Next(node)), _) => format!("next on {}", self.name(node)?),
-            (Some(Why::Behind(node)), _) => {
+            Some(Why::Pausing) => "waiting to try again".into(),
+            Some(Why::Next(node)) => format!("next on {}", self.name(node)?),
+            Some(Why::Behind(node)) => {
                 let name = self.name(node)?;
                 format!("waiting for {name}, which should finish it sooner")
             }
-            (Some(Why::Room) | None, _) => "waiting".into(),
+            Some(Why::Room) | None => "waiting".into(),
         })
     }
 
@@ -891,7 +941,7 @@ impl Coordinator {
             "SELECT id, request, command, outcome,
                (SELECT count(*) FROM attempts WHERE job = id AND fault = 'unknown'), submitter, project, source, result, delivered,
                (SELECT name FROM nodes WHERE nodes.id = attempts.machine), attempts.attempt, attempts.exit,
-               how, run_ms, peak_mb, (SELECT name FROM nodes WHERE nodes.id = jobs.machine), jobs.machine
+               how, run_ms, peak_mb, jobs.machine, paths
              FROM jobs LEFT JOIN attempts ON job = id AND attempt =
                (SELECT max(attempt) FROM attempts WHERE job = id)
              WHERE ?1 = id OR (?1 IS NULL AND (closed IS NULL OR id IN
@@ -929,8 +979,8 @@ impl Coordinator {
                 job.state = format!("placed on {}", self.name(alloc.node())?);
                 job.attempt = Some(alloc.spec.attempts);
             } else if !job.closed {
-                let only: (Option<String>, Option<i64>) = (row.get(16)?, row.get(17)?);
-                job.state = self.why_it_waits(id, only.0.zip(only.1))?;
+                let paths: Vec<String> = serde_json::from_str(&row.get::<_, String>(17)?)?;
+                job.state = self.why_it_waits(id, row.get(16)?, &paths)?;
             }
             jobs.push(job);
         }
@@ -1122,11 +1172,14 @@ pub fn run(settings: &Settings) -> Res<()> {
             }
         }
         match requests.recv_timeout(wait) {
-            Ok((request @ (Request::News(_) | Request::Follow(_)), reply)) => held.push(Held {
-                request,
-                reply,
-                since: Instant::now(),
-            }),
+            Ok((request @ (Request::News(_) | Request::Follow(_)), reply)) => {
+                survive("paths not noted", coordinator.note_paths(&request))?;
+                held.push(Held {
+                    request,
+                    reply,
+                    since: Instant::now(),
+                });
+            }
             Ok((request, reply)) => {
                 let _ = reply.send(answer(coordinator.handle(request))?);
             }

@@ -38,7 +38,7 @@ MUTATIONS = [
     ("a machine rests for ever", O, "f.tooMany ≤ jobs ∧ f.now < last + f.rest", "f.tooMany ≤ jobs"),
     ("promise the machine it failed on", O, "if trusted.isEmpty then kept else trusted", "kept"),
     ("promise while waiting to try again", O, "guard (overdue f a && !pausing f a)", "guard (overdue f a)"),
-    ("ignore the machine that was named", O, "only.isNone || only == some nd.id", "true"),
+    ("ignore which machines it may use", O, "only.all (·.contains nd.id)", "true"),
     ("ignore memory used outside the pool", O, "m.ram.all (decide <| q.demand f.ram ≤ ·)", "true"),
     ("ignore a full disk", O, "m.disk.all (decide <| f.leastDisk ≤ ·)", "true"),
     ("use a machine that has gone quiet", O, "decide (m.quiet ≤ f.silence)", "true"),

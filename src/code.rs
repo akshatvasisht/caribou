@@ -1,6 +1,7 @@
 use crate::folder;
+use crate::machine::measure;
 use crate::protocol::{self, Request, Source, Status};
-use crate::wire::{self, Refused, Res, SETTINGS_VARIABLE, STALLED, Settings};
+use crate::wire::{self, MB, Refused, Res, SETTINGS_VARIABLE, STALLED, Settings};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -129,21 +130,69 @@ pub fn project(folder: &Path) -> String {
     found.trim_end_matches("/.git").into()
 }
 
-fn inside(folder: &str, path: &str, flag: &str) -> Res<String> {
-    let mut parts = Vec::new();
-    let whole = Path::new(folder).join(path);
-    for part in whole.components() {
-        match part {
-            Component::Normal(name) => parts.push(name.to_str().ok_or("a path is not valid text")?),
-            Component::CurDir => {}
-            Component::ParentDir if parts.pop().is_some() => {}
-            _ => return Err(format!("{flag} {path}: it must be inside the project").into()),
+/// Without `..`. Links stay, since they may lead elsewhere on another machine.
+fn full(folder: &Path, path: &Path) -> PathBuf {
+    let mut full = PathBuf::new();
+    for part in folder.join(path).components() {
+        if part == Component::ParentDir {
+            full.pop();
+        } else {
+            full.push(part);
         }
     }
-    if parts.is_empty() {
+    full
+}
+
+fn text(path: &Path) -> Res<String> {
+    Ok(path.to_str().ok_or("a path is not valid text")?.into())
+}
+
+fn inside(top: &Path, folder: &Path, path: &str, flag: &str) -> Res<String> {
+    let full = full(folder, Path::new(path));
+    let rest = full.strip_prefix(top).unwrap_or(Path::new(""));
+    if rest == Path::new("") {
         return Err(format!("{flag} {path}: name something inside the project").into());
     }
-    Ok(parts.join("/"))
+    text(rest)
+}
+
+/// What the command reads is sent if it is in the project. Otherwise its machine must have it. What a link leads
+/// to is read as well.
+fn sort_out(
+    settings: &Settings,
+    top: Option<&Path>,
+    folder: &Path,
+    reads: &[String],
+) -> Res<(Vec<String>, Vec<String>)> {
+    let (mut send, mut there, mut size) = (Vec::new(), Vec::new(), 0);
+    let mut left: Vec<(PathBuf, PathBuf)> =
+        reads.iter().map(|p| (folder.into(), p.into())).collect();
+    while let Some((folder, path)) = left.pop() {
+        let (full, name) = (full(&folder, &path), path.display());
+        let Some(rest) = top.and_then(|top| full.strip_prefix(top).ok()) else {
+            if path.is_relative() {
+                return Err(format!("--in {name}: the command runs in a copy of the project, so what is outside the project needs its full path").into());
+            }
+            there.push(text(&full)?);
+            continue;
+        };
+        full.symlink_metadata()
+            .map_err(|e| format!("--in {name}: {e}"))?;
+        let rest = text(rest)?;
+        if send.contains(&rest) {
+            continue;
+        }
+        send.push(rest);
+        size += measure(&full).0;
+        if let (Ok(target), Some(folder)) = (full.read_link(), full.parent()) {
+            left.push((folder.into(), target));
+        }
+    }
+    let (size, most) = (size / MB, settings.largest_transfer_mb);
+    if size >= most {
+        return Err(format!("--in: {size} MB is too much to send, the most is {most} MB. Put it outside the project, at the same full path on each machine that may run this, and name that path").into());
+    }
+    Ok((send, there))
 }
 
 /// A command that was killed leaves its files beside the project's index.
@@ -163,7 +212,7 @@ fn remove_abandoned(folder: &Path) -> Res<()> {
 
 /// The copied index keeps its time, or Git would take a file changed just after the index was written
 /// for unchanged.
-fn whole(top: &Path) -> Res<(String, String)> {
+fn whole(top: &Path, ignored: &[&str]) -> Res<(String, String)> {
     let args = ["rev-parse", "--path-format=absolute", "--git-path"];
     let place = |name| at(top).run(&[&args[..], &[name]].concat());
     let index = PathBuf::from(place("index")?);
@@ -174,7 +223,7 @@ fn whole(top: &Path) -> Res<(String, String)> {
         File::open(&copy)?.set_modified(index.metadata()?.modified()?)?;
     }
     let list = copy.with_extension("large");
-    let tree = write_tree(top, &copy, &list);
+    let tree = write_tree(top, &copy, &list, ignored);
     let _ = std::fs::remove_file(&copy);
     let _ = std::fs::remove_file(&list);
     let (tree, mut objects) = tree?;
@@ -204,7 +253,12 @@ fn filters(git: &Git) -> (Vec<String>, Vec<String>) {
     )
 }
 
-fn write_tree(top: &Path, index: &Path, list: &Path) -> Res<(String, Vec<String>)> {
+fn write_tree(
+    top: &Path,
+    index: &Path,
+    list: &Path,
+    ignored: &[&str],
+) -> Res<(String, Vec<String>)> {
     let git = Git {
         folder: top,
         index: Some(index),
@@ -214,6 +268,10 @@ fn write_tree(top: &Path, index: &Path, list: &Path) -> Res<(String, Vec<String>
     let off: Vec<&str> = off.iter().map(String::as_str).collect();
     let filtered: Vec<&str> = filtered.iter().map(String::as_str).collect();
     git.run(&[&off[..], &["add", "--all"]].concat())?;
+    if !ignored.is_empty() {
+        let args = ["--literal-pathspecs", "add", "--force", "--"];
+        git.run(&[&off[..], &args[..], ignored].concat())?;
+    }
     let changed_by_filters = if filtered.is_empty() {
         Vec::new()
     } else {
@@ -237,7 +295,7 @@ fn write_tree(top: &Path, index: &Path, list: &Path) -> Res<(String, Vec<String>
         if !top.join(path).join(".git").exists() {
             continue;
         }
-        let (tree, more) = whole(&top.join(path))?;
+        let (tree, more) = whole(&top.join(path), &[])?;
         objects.push(more);
         let git = Git {
             borrowed: &objects.join(":"),
@@ -253,25 +311,31 @@ fn write_tree(top: &Path, index: &Path, list: &Path) -> Res<(String, Vec<String>
     Ok((git.run(&["write-tree"])?, objects))
 }
 
+/// Sends the code. Also gives the paths that a machine must have to run this.
 pub fn snapshot(
     settings: &Settings,
     folder: &Path,
+    reads: &[String],
     out: &[String],
     resume: &[String],
-) -> Res<Option<Source>> {
+) -> Res<(Option<Source>, Vec<String>)> {
     let Ok(top) = at(folder).run(&["rev-parse", "--show-toplevel"]) else {
         if out.is_empty() && resume.is_empty() {
-            return Ok(None);
+            return Ok((None, sort_out(settings, None, folder, reads)?.1));
         }
         return Err("--out and --resume need a project that is in Git".into());
     };
-    let prefix = at(folder).run(&["rev-parse", "--show-prefix"])?;
+    let top_path = Path::new(&top);
     let named = |paths: &[String], flag| -> Res<Vec<String>> {
-        paths.iter().map(|p| inside(&prefix, p, flag)).collect()
+        paths
+            .iter()
+            .map(|p| inside(top_path, folder, p, flag))
+            .collect()
     };
     let (out, resume) = (named(out, "--out")?, named(resume, "--resume")?);
-    let top_path = Path::new(&top);
-    let (tree, objects) = whole(top_path)?;
+    let (send, there) = sort_out(settings, Some(top_path), folder, reads)?;
+    let send: Vec<&str> = send.iter().map(String::as_str).collect();
+    let (tree, objects) = whole(top_path, &send)?;
     let git = Git {
         borrowed: &objects,
         ..at(top_path)
@@ -286,14 +350,15 @@ pub fn snapshot(
     }
     let commit = git.run(&args)?;
     git.send(settings, &commit, "code")?;
-    Ok(Some(Source {
+    let source = Source {
         commit,
         tree,
+        folder: at(folder).run(&["rev-parse", "--show-prefix"])?,
         top: top.into(),
-        folder: prefix,
         out,
         resume,
-    }))
+    };
+    Ok((Some(source), there))
 }
 
 /// Files that Git ignores stay, as they hold packages and build caches. Those where the results go do not, or

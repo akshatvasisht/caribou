@@ -81,6 +81,8 @@ Every machine needs Linux with systemd, and Git. To build, you also need [Rust](
 | To | Run |
 |---|---|
 | Bring back what a command made | `caribou run --out dist -- npm run build` |
+| Send a file that Git ignores | `caribou run --in labels.csv -- ./train.sh` |
+| Use a dataset that some machines have | `caribou run --in /data/images -- ./train.sh` |
 | Book GPU memory | `caribou run --vram-mb 8000 -- ./train.sh` |
 | Continue if the machine is lost | `caribou run --resume ckpt -- ./train.sh` |
 | Follow a job again | `caribou attach 12` |
@@ -89,8 +91,10 @@ Every machine needs Linux with systemd, and Git. To build, you also need [Rust](
 
 `caribou help` lists everything.
 
-- **Files Git ignores are not sent.** If the project has a `t3.json` with a setup script, it runs once in each new
-  copy.
+- **Files Git ignores are not sent** unless `--in` names them. If the project has a `t3.json` with a setup script, it
+  runs once in each new copy.
+- **Large data stays where it is.** Put it outside the project, at the same full path on each machine that should use
+  it. With `--in` and that path, the job runs only on machines that have it, and waits if none does.
 - **`--out` brings back only what this job made.** Its path is emptied first, except for files that are part of the
   code. Name the file, not the folder, if that folder is also a build cache: `--out target/release/app`.
 - **Exit code 125** means the command did not run to its own end, for the reason shown. Any other code is the

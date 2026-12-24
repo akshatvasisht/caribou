@@ -6,9 +6,11 @@ description: Runs shell commands on whichever of the user's machines suits them 
 Put `caribou run --` before the command. It sends the current code, uncommitted changes included, and shows the
 output. Run quick commands, and ones that change this machine or need its running services, directly instead.
 
-- **Ignored files are not sent.** Whatever the command needs from them must come from the project's setup script.
-- **Datasets and models stay out of the project.** Use a full path that is the same on every machine. If only one
-  machine has the data, name it with `--on MACHINE`.
+- **Files Git ignores are not sent.** Name what the command reads with `--in PATH`, or let the project's setup script
+  make it.
+- **Large datasets and models stay out of the project,** at the same full path on each machine that has them. Give
+  that path with `--in` and use it in the command. The job then runs only where it exists, and `caribou status` says
+  so if no machine has it.
 - **Environment variables are not sent.** Put them in the command: `caribou run -- env NAME=value COMMAND`.
 - **Errors and output come back together,** both on standard output.
 - **Nothing comes back unless named:** `--out PATH` for each file or folder it makes.

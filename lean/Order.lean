@@ -25,7 +25,8 @@ structure Ask where
   who : Nat
   since : Nat
   submitted : Nat
-  only : Option Nat
+  /-- The machines it may use, if not all. -/
+  only : Option (List Nat)
   failures : List Failure
   /-- Where the same code and command exited with an error and never finished well. -/
   erred : List Nat
@@ -124,13 +125,13 @@ structure Wish (ι : Type) where
   least : Res ι
   learned : Res ι
   each : Res ι
-  only : Option Nat
+  only : Option (List Nat)
 
 /-- What was learned counts only as far as a machine has it. -/
 def Wish.upTo (w : Wish ι) (cap : Res ι) : Res ι := fun i =>
   (w.given i).getD (Nat.max (w.least i) (Nat.min (w.learned i) (cap i)))
 
-def mayUse (only : Option Nat) (nd : Node ι) : Bool := only.isNone || only == some nd.id
+def mayUse (only : Option (List Nat)) (nd : Node ι) : Bool := only.all (·.contains nd.id)
 
 /-- The machine that allows the most memory, since running out of it ends a job. -/
 def bookFor [DecidableRel (@Res.le ι)] (ram cores : ι) (w : Wish ι) (nodes : List (Node ι)) :
@@ -169,7 +170,7 @@ theorem book_fits [DecidableRel (@Res.le ι)] {ram cores : ι} {w : Wish ι} {no
 
 variable [DecidableRel (@Res.le ι)]
 
-/-- Big enough when empty, and the one asked for if one was. -/
+/-- Big enough when empty, and one of those the job may use. -/
 def couldRun (a : Ask) (q : Spec ι) (nd : Node ι) : Bool :=
   decide (Res.le (need q) nd.cap) && mayUse a.only nd
 
@@ -261,7 +262,7 @@ theorem promised_is_kept {f : Facts ι} {j m : Nat} {nodes : List (Node ι)} {a 
 work has left too little memory or disk. -/
 theorem able_allowed {f : Facts ι} {k : Option (Nat × Nat)} {nodes : List (Node ι)} {a : Ask}
     {q : Spec ι} {nd : Node ι} (h : nd ∈ able f k nodes a q) :
-    (∀ n, a.only = some n → nd.id = n) ∧ (∃ m ∈ f.seen, m.node = nd.id ∧ m.quiet ≤ f.silence) ∧
+    (∀ ns, a.only = some ns → nd.id ∈ ns) ∧ (∃ m ∈ f.seen, m.node = nd.id ∧ m.quiet ≤ f.silence) ∧
     ∀ m ∈ f.seen, m.node = nd.id →
       (∀ ram, m.ram = some ram → q.demand f.ram ≤ ram) ∧ ∀ disk, m.disk = some disk → f.leastDisk ≤ disk := by
   simp only [able, List.mem_filter, Bool.and_eq_true] at h
@@ -269,10 +270,8 @@ theorem able_allowed {f : Facts ι} {k : Option (Nat × Nat)} {nodes : List (Nod
   simp only [canTake, ready, answers, couldRun, mayUse, hasRoom, Bool.and_eq_true, List.all_eq_true, List.any_eq_true,
     Bool.or_eq_true, decide_eq_true_eq] at ho
   obtain ⟨m, hm, he, hq⟩ := ho.1.1.2
-  refine ⟨fun n hn => ?_, ⟨m, hm, by simpa using he, hq⟩, fun m hm e => ?_⟩
-  · have := ho.1.2.2
-    simp [hn] at this
-    exact this.symm
+  refine ⟨fun ns hn => ?_, ⟨m, hm, by simpa using he, hq⟩, fun m hm e => ?_⟩
+  · simpa [hn] using ho.1.2.2
   · have := ho.2 m hm
     simp only [e, bne_self_eq_false, Bool.false_eq_true, false_or, Option.all_eq_true,
       decide_eq_true_eq] at this

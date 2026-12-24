@@ -1,7 +1,7 @@
 {
   "keep_results_days": 30,
   "keep_unused_copies_days": 30,
-  "largest_result_mb": 200,
+  "largest_transfer_mb": 200,
   "most_time_saving_percent": 10,
   "default_job": { "cores": 1, "ram_mb": 1024, "vram_mb": 0 },
   "spare_memory_percent": 30,

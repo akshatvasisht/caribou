@@ -12,7 +12,7 @@ const SCHEMA: &str = "
   CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, request TEXT UNIQUE NOT NULL,
     submitter TEXT NOT NULL, project TEXT NOT NULL, command TEXT NOT NULL, source TEXT, tree TEXT,
     submitted INTEGER NOT NULL, placed INTEGER, outcome TEXT, closed INTEGER,
-    machine INTEGER, result TEXT, delivered INTEGER NOT NULL DEFAULT 0);
+    machine INTEGER, paths TEXT NOT NULL DEFAULT '[]', result TEXT, delivered INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS attempts (job INTEGER NOT NULL, attempt INTEGER NOT NULL,
     machine INTEGER NOT NULL, ended INTEGER NOT NULL, how TEXT NOT NULL,
     fault TEXT, exit INTEGER, run_ms INTEGER,

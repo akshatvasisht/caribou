@@ -194,7 +194,7 @@ impl Runner {
             }
             total += measure(&full).0;
         }
-        let why = if total / MB < self.settings.largest_result_mb {
+        let why = if total / MB < self.settings.largest_transfer_mb {
             match code::send_results(&self.settings, &self.code, &paths) {
                 Ok(commit) => return Ok(Some(commit)),
                 Err(e) => format!("the results could not be sent ({e})"),
