@@ -733,7 +733,7 @@ impl Coordinator {
             },
             only: named.map(|id| vec![id]).or(ran_on),
         };
-        self.event(&Event::Submit { job, wish }, Some((submit, named)))?;
+        self.event(&Event::Submit { job, wish, named }, Some((submit, named)))?;
         Ok(Submitted { job })
     }
 

@@ -497,12 +497,17 @@ fn cancel_stops_the_whole_job() {
 }
 
 #[test]
-fn a_job_no_machine_can_run_says_so() {
+fn a_job_that_no_machine_could_ever_run_is_refused() {
     let pool = Pool::with(json!({"vram_mb": 6000}));
     let folder = pool.project();
-    let args = ["--vram-mb", "6001", "--", "true"];
+    let (code, _, said) = pool.run_in(&folder, &["--vram-mb", "6001", "--", "true"]);
+    assert!(
+        code == 125 && said.contains("more than any machine"),
+        "{said}"
+    );
+    let args = ["--vram-mb", "6000", "--", "true"];
     let job = pool.submit_from("a-thread", &folder.join("part"), &args);
-    let status = pool.wait_for(job, "too big for any machine");
+    let status = pool.wait_for(job, "completed");
     let lends = " 6000 MB of GPU memory";
     assert!(pool.run(&["status"]).1.contains(lends));
     let project = format!("project: {}\n", folder.display());
@@ -1595,20 +1600,24 @@ fn a_job_goes_to_the_least_busy_machine_with_room() {
 #[test]
 fn a_job_can_name_its_machine() {
     let pool = Pool::coordinator(&[], 1);
-    pool.pretend(0, 1);
+    pool.pretend(0, 2);
     pool.pretend(1, 4);
     let name = pool.name(0);
-    let submit = |cores: &str| pool.submit(&["--on", &name, "--cores", cores, "--", "true"]);
-    let (first, second, large) = (submit("1"), submit("1"), submit("2"));
+    let args = |cores| ["submit", "--on", &name, "--cores", cores, "--", "true"];
+    let submit = || pool.submit(&args("2")[1..]);
+    let (first, second) = (submit(), submit());
     assert_eq!(pool.placed(first), Some(0));
     assert_eq!(pool.placed(second), None, "it went elsewhere");
-    pool.wait_for(large, &format!("too big for {name}"));
+    assert!(!pool.run(&args("3")).0, "it would wait for ever");
+    let smaller = json!({"cores": 1, "ram_mb": 8000, "local": 1});
+    let join = json!({"joins": 1, "mode": "up", "capacity": smaller});
+    pool.tell("join", 0, join);
+    pool.wait_for(second, &format!("too big for {name}"));
     assert!(!pool.run(&["submit", "--on", "nowhere", "--", "true"]).0);
     pool.cancel(first);
-    pool.cancel(second);
     assert!(pool.run(&["forget", &name]).0);
     pool.wait_for(
-        large,
+        second,
         &format!("waiting for {name}, which is not in the pool"),
     );
 }

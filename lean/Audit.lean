@@ -77,6 +77,15 @@ def books (learned : Res (Fin 3)) :=
 #guard books (c 16 12) = [16, 12, 0]
 #guard books (c 16 18) = [4, 18, 0]
 
+-- A job is refused only if no machine that it may use could ever run it. The named one may be out of the pool.
+def wants (cores : Nat) : Wish (Fin 3) := ⟨fun i => if i = 0 then some cores else none, c 1 0, c 0 0, c 1 0, none⟩
+def small : List (Node (Fin 3)) := [⟨1, c 2 0, .up⟩, ⟨2, c 4 0, .ownerBusy⟩]
+#guard refused (wants 5) none small
+#guard refused (wants 4) (some 1) small
+#guard !refused (wants 4) none small
+#guard !refused (wants 5) (some 3) small
+#guard !refused (wants 5) none []
+
 -- One submitter with many jobs does not block another.
 #guard (inTurn (facts [ask 1, ask 2, ask 3 1, ask 4 1])).map (·.2.job) = [1, 3, 2, 4]
 #guard (inTurn (facts [ask 1, ask 2, ask 3 1] (going := of [0]))).map (·.2.job) = [3, 1, 2]

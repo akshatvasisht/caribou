@@ -163,6 +163,28 @@ theorem book_fits [DecidableRel (@Res.le ι)] {ram cores : ι} {w : Wish ι} {no
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hm
     exact ⟨m, hm.1, hm.2.1, by simpa [book, hb] using hm.2.2⟩
 
+/-- Machines that are switched off still count. If there are none yet, one may still join. -/
+def refused [DecidableRel (@Res.le ι)] (w : Wish ι) (named : Option Nat) (nodes : List (Node ι)) : Bool :=
+  let could := nodes.filter fun nd => mayUse (named.map ([·])) nd
+  !could.isEmpty && !could.any fun nd => decide (Res.le (Res.max (w.upTo Res.zero) w.each) nd.cap)
+
+/-- **Only a job that could never run is refused.** -/
+theorem refused_fits_nowhere [DecidableRel (@Res.le ι)] {ram cores : ι} {w : Wish ι} {named : Option Nat}
+    {nodes : List (Node ι)} {nd : Node ι} (h : refused w named nodes = true) (hn : nd ∈ nodes)
+    (hu : mayUse (named.map ([·])) nd = true) :
+    ¬ Res.le (Res.max (book ram cores w nodes) w.each) nd.cap := by
+  intro hfits
+  have hno : ¬ Res.le (Res.max (w.upTo Res.zero) w.each) nd.cap := by
+    simp only [refused, Bool.and_eq_true, Bool.not_eq_true', List.any_eq_false, List.mem_filter, decide_eq_true_eq] at h
+    exact h.2 nd ⟨hn, hu⟩
+  refine hno fun i => Nat.le_trans ?_ (hfits i)
+  cases hg : w.given i with
+  | some n => simp [Res.max, Wish.upTo, book, hg]
+  | none =>
+    have := book_least (ram := ram) (cores := cores) (nodes := nodes) hg
+    simp only [Res.max, Wish.upTo, hg, Option.getD_none, Res.zero, Nat.min_zero, Nat.max_zero]
+    exact Nat.max_le.mpr ⟨Nat.le_trans this (Nat.le_max_left _ _), Nat.le_max_right _ _⟩
+
 /-! ## Which machines a job may use -/
 
 variable [DecidableRel (@Res.le ι)]

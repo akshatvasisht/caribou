@@ -81,6 +81,7 @@ pub enum Event {
     Submit {
         job: i64,
         wish: Wish,
+        named: Option<i64>,
     },
     Cancel {
         job: i64,

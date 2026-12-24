@@ -81,6 +81,8 @@ def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind ×
     let demand := book Config.ram Config.cores wish s.nodes
     if demand Config.cores = 0 ∨ demand Config.ram = 0 then
       throw "a job needs at least 1 core and 1 MB of memory"
+    if refused wish (← get j "named") s.nodes then
+      throw "this needs more than any machine it may use has. What each lends: caribou status"
     let job ← get j "job"
     if job < s.next then throw s!"job numbers must go up, and {s.next} is next"
     run (.submit ⟨job, demand, wish.each, 0⟩)

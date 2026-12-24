@@ -100,7 +100,7 @@ def simulate(policy, jobs, slower, known={}):
             waiting.append(job)
             policy.tell(now, {"type": "submit", "job": job["id"], "wish": {
                 "given": {"cores": job["cores"], "ram_mb": 1}, "least": NOTHING, "learned": NOTHING,
-                "each": {**NOTHING, "local": 1}, "only": None}})
+                "each": {**NOTHING, "local": 1}, "only": None}, "named": None})
         chosen = policy.place(now, waiting, running, runs)
         for job in [j for j in waiting if j["id"] in chosen]:
             waiting.remove(job)
