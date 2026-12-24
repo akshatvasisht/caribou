@@ -1331,16 +1331,17 @@ fn a_change_made_just_after_git_looked_is_sent() {
 }
 
 /// The job writes its step number, and waits until told to go on.
-const STEPS: &str = "n=$(cat state/step 2>/dev/null || echo 0); echo began at $n; \
-    if [ $n = 0 ]; then mkdir -p state; echo 7 > state/new; mv state/new state/step; sleep 60; fi";
+const STEPS: &str = "n=$(cat state{part}/step 2>/dev/null || echo 0); echo began at $n; \
+    if [ $n = 0 ]; then mkdir state{part}; cd state{part}; echo 7 > new; mv new step; sleep 60; fi";
 
 #[test]
 fn a_lost_job_continues_from_the_progress_it_saved() {
     let mut pool = Pool::coordinator(&[json!({}), json!({})], 30);
     pool.worker(0);
     let folder = pool.project();
-    write(folder.join(".gitignore"), "made\nstate\n");
-    let args = ["--resume", "state", "--", "sh", "-c", STEPS];
+    write(folder.join(".gitignore"), "made\nstate1\n");
+    let args = ["--parts", "1", "--resume", "state{part}"];
+    let args = [&args[..], &["--", "sh", "-c", STEPS]].concat();
     let submit = |pool: &Pool| pool.submit_from("", &folder, &args);
     let job = submit(&pool);
     pool.wait("a save", |p| p.status(job).contains("progress saved"));

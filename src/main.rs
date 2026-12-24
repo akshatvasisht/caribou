@@ -33,8 +33,8 @@ const USAGE: &str = "usage:
                              project is sent. For one outside it, only machines that have it are used
                              --resume: what the command saves as it runs and can continue from. If its
                              machine is lost, the next one gets the last whole save
-                             --parts: runs it N times, each where it fits best. {part} in COMMAND and
-                             in --out becomes 1 to N. The exit code is the worst one
+                             --parts: runs it N times, each where it fits best. {part} in COMMAND,
+                             --out and --resume becomes 1 to N. The exit code is the worst one
                              exit code 125: the command did not run to its own end, for the reason
                              shown, such as too little memory, a failed setup or a cancel
   caribou attach JOB           follows a job again; stopping run or attach does not stop the job
@@ -108,8 +108,10 @@ fn submit(settings: &Settings, args: &[String]) -> Res<Vec<(i64, String)>> {
         if let Some(part) = part {
             request.request += &format!("-{part}");
         }
-        for path in request.source.iter_mut().flat_map(|s| &mut s.out) {
-            *path = fill_in(path, part);
+        if let Some(source) = &mut request.source {
+            for path in source.out.iter_mut().chain(&mut source.resume) {
+                *path = fill_in(path, part);
+            }
         }
         request.part = part;
         let Submitted { job } = insist(settings, || call(settings, &request))?;
