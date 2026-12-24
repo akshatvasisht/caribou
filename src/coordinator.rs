@@ -519,6 +519,19 @@ impl Coordinator {
         kinds.map(|kind| amounts(kind, from)).collect()
     }
 
+    fn amounts(&self, from: &Vector) -> Amounts {
+        let of = |name: &str| {
+            let place = self.config.kinds.iter().position(|kind| kind == name);
+            place.and_then(|i| from.get(i)).copied().unwrap_or(0)
+        };
+        Amounts {
+            cores: of("cores"),
+            ram_mb: of("ram_mb"),
+            vram_mb: of("vram_mb"),
+            local: of("local"),
+        }
+    }
+
     fn node(&self, name: &str) -> Res<Option<i64>> {
         let id = "SELECT id FROM nodes WHERE name = ?1";
         Ok(self.db.query_row(id, [name], |r| r.get(0)).optional()?)
@@ -779,22 +792,13 @@ impl Coordinator {
                 [job],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
-            let booked = |name: &str| {
-                let place = self.config.kinds.iter().position(|kind| kind == name);
-                place.and_then(|i| part.demand.get(i)).copied().unwrap_or(0)
-            };
             orders.push(Order {
                 job,
                 attempt,
                 command: serde_json::from_str(&command)?,
                 project,
                 source: source.map(|s| serde_json::from_str(&s)).transpose()?,
-                booked: Amounts {
-                    cores: booked("cores"),
-                    ram_mb: booked("ram_mb"),
-                    vram_mb: booked("vram_mb"),
-                    local: booked("local"),
-                },
+                booked: self.amounts(&part.demand),
             });
         }
         Ok(orders)
@@ -893,6 +897,7 @@ impl Coordinator {
             nodes.push(Machine {
                 name: self.name(id)?,
                 mode: mode.into(),
+                lends: self.amounts(&node.cap),
                 resting: self.told.resting.contains(&id),
                 load: self.loads.get(&id).cloned(),
                 heard_seconds_ago: self.heard.get(&id).map(|t| t.elapsed().as_secs()),
@@ -936,7 +941,7 @@ impl Coordinator {
                     Some(able) if able.is_empty() => {
                         format!("waiting for {machine}, which is not in the pool")
                     }
-                    _ => format!("too big for {machine}"),
+                    _ => format!("waiting, too big for {machine}"),
                 }
             }
             Some(Why::Pausing) => "waiting to try again".into(),

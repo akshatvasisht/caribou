@@ -380,6 +380,7 @@ pub struct Shown {
 pub struct Machine {
     pub name: String,
     pub mode: String,
+    pub lends: Amounts,
     pub resting: bool,
     pub load: Option<Usage>,
     pub heard_seconds_ago: Option<u64>,

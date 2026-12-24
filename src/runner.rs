@@ -157,8 +157,7 @@ impl Runner {
     }
 
     fn set_up(&self) -> Res<Option<ExitStatus>> {
-        let ready = self.errand.copy.join("ready");
-        if self.errand.order.source.is_none() || ready.exists() {
+        if self.errand.order.source.is_none() {
             return Ok(None);
         }
         let script = match code::setup_script(&self.code) {
@@ -168,16 +167,19 @@ impl Runner {
                 return Ok(Some(ExitStatus::from_raw(NOT_THE_COMMAND << 8)));
             }
         };
-        if let Some(script) = script {
-            let status = self.command(&["sh", "-c", &script], &self.code)?;
-            if !status.success() {
-                eprintln!(
-                    "caribou: the setup script in t3.json failed ({status}), so the command did not run"
-                );
-                return Ok(Some(ExitStatus::from_raw(NOT_THE_COMMAND << 8)));
-            }
+        let ready = self.errand.copy.join("ready");
+        if std::fs::read_to_string(&ready).is_ok_and(|done| done == script) {
+            return Ok(None);
         }
-        std::fs::write(ready, "")?;
+        code::start_afresh(&self.code)?;
+        let status = self.command(&["sh", "-c", &script], &self.code)?;
+        if !status.success() {
+            eprintln!(
+                "caribou: the setup script in t3.json failed ({status}), so the command did not run"
+            );
+            return Ok(Some(ExitStatus::from_raw(NOT_THE_COMMAND << 8)));
+        }
+        std::fs::write(ready, script)?;
         Ok(None)
     }
 

@@ -2,7 +2,7 @@ use crate::folder;
 use crate::machine::measure;
 use crate::protocol::{self, Request, Source, Status};
 use crate::wire::{self, MB, Refused, Res, SETTINGS_VARIABLE, STALLED, Settings};
-use serde_json::Value;
+use serde::Deserialize;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{File, Metadata};
@@ -16,6 +16,20 @@ use std::process::{Command, Stdio};
 const TRIES: usize = 12;
 
 const SUBMODULE: &str = "160000 ";
+
+/// `t3.json`, which belongs to T3 Code.
+#[derive(Deserialize)]
+struct Project {
+    #[serde(default)]
+    scripts: Vec<Script>,
+}
+
+#[derive(Deserialize)]
+struct Script {
+    command: String,
+    #[serde(default, rename = "runOnWorktreeCreate")]
+    for_a_new_copy: bool,
+}
 
 pub struct Git<'a> {
     pub folder: &'a Path,
@@ -384,10 +398,16 @@ pub fn check_out(settings: &Settings, folder: &Path, source: &Source) -> Res<()>
 }
 
 /// Reads no attributes, so that results arrive exactly as they were made.
-fn exact(git: &Git, args: &[&str]) -> Res<String> {
+fn exactly(git: &Git) -> Res<Vec<String>> {
     let empty = git.run(&["hash-object", "-w", "-t", "tree", "/dev/null"])?;
     let source = format!("--attr-source={empty}");
     let how = [&source, "--literal-pathspecs", "-c", "core.autocrlf=false"];
+    Ok(how.map(String::from).into())
+}
+
+fn exact(git: &Git, args: &[&str]) -> Res<String> {
+    let how = exactly(git)?;
+    let how: Vec<&str> = how.iter().map(String::as_str).collect();
     git.run(&[&how[..], args].concat())
 }
 
@@ -409,6 +429,31 @@ pub fn send_results(settings: &Settings, folder: &Path, paths: &[&str]) -> Res<S
     let commit = git.run(&["commit-tree", &tree, "-m", "caribou"])?;
     git.send(settings, &commit, "results")?;
     Ok(commit)
+}
+
+/// Files here that differ from those in the index.
+fn changed(git: &Git, how: &[String]) -> Res<HashSet<PathBuf>> {
+    let how: Vec<&str> = how.iter().map(String::as_str).collect();
+    let found = git.bytes(&[&how[..], &["ls-files", "-z", "--modified"]].concat())?;
+    let paths = found
+        .split(|b| *b == 0)
+        .map(|name| Path::new(OsStr::from_bytes(name)));
+    let there = |path: &&Path| git.folder.join(path).is_file();
+    Ok(paths.filter(there).map(Path::to_path_buf).collect())
+}
+
+/// What was changed here while the job ran is nowhere else.
+fn check_no_edit_is_lost(git: &Git, edited: &HashSet<PathBuf>) -> Res<()> {
+    let differ = changed(git, &exactly(git)?)?;
+    let Some(lost) = differ.intersection(edited).next() else {
+        return Ok(());
+    };
+    let lost = git.folder.join(lost);
+    let lost = lost.display();
+    Err(
+        format!("{lost} has changed here since the job was sent: move it, then attach again")
+            .into(),
+    )
 }
 
 /// A command that replaced a folder or a link must not do so here, where it may hold other work.
@@ -444,7 +489,7 @@ pub fn bring_back<'a>(
     settings: &Settings,
     top: &Path,
     commit: &str,
-    paths: &'a [String],
+    source: &'a Source,
 ) -> Res<Vec<&'a String>> {
     let args = [
         "rev-parse",
@@ -459,17 +504,33 @@ pub fn bring_back<'a>(
         borrowed: "",
     };
     git.fetch(settings, commit, "results")?;
-    let done = git
-        .run(&["read-tree", commit])
-        .and_then(|_| check_nothing_is_replaced(&git))
-        .and_then(|_| exact(&git, &["checkout-index", "--all", "--force"]));
-    let _ = std::fs::remove_file(&index);
-    done?;
     let there = |path: &&String| {
         let args = ["--literal-pathspecs", "ls-tree", commit, "--", path];
         git.bytes(&args).is_ok_and(|found| !found.is_empty())
     };
-    Ok(paths.iter().filter(there).collect())
+    let there: Vec<&String> = source.out.iter().filter(there).collect();
+    if there.is_empty() {
+        return Ok(there);
+    }
+    let from = format!("--source={commit}");
+    let mut restore = vec!["restore", &from, "--worktree", "--overlay", "--"];
+    restore.extend(there.iter().map(|path| path.as_str()));
+    let done = git
+        .run(&["read-tree", &source.commit])
+        .or_else(|_| {
+            git.fetch(settings, &source.commit, "code")?;
+            git.run(&["read-tree", &source.commit])
+        })
+        .and_then(|_| changed(&git, &filters(&git).0))
+        .and_then(|edited| {
+            git.run(&["read-tree", commit])?;
+            check_nothing_is_replaced(&git)?;
+            check_no_edit_is_lost(&git, &edited)?;
+            exact(&git, &restore)
+        });
+    let _ = std::fs::remove_file(&index);
+    done?;
+    Ok(there)
 }
 
 pub fn open_store(store: &Path) -> Res<()> {
@@ -543,15 +604,17 @@ pub fn serve(store: &Path, service: &str, room: u64, input: BufReader<TcpStream>
     Ok(())
 }
 
-pub fn setup_script(folder: &Path) -> Res<Option<String>> {
+/// Empty if the project has none.
+pub fn setup_script(folder: &Path) -> Res<String> {
     let Ok(text) = std::fs::read_to_string(folder.join("t3.json")) else {
-        return Ok(None);
+        return Ok(String::new());
     };
-    let config: Value = serde_json::from_str(&text).map_err(|e| format!("t3.json: {e}"))?;
-    let scripts = config["scripts"].as_array().into_iter().flatten();
-    let mut setup = scripts.filter(|s| s["runOnWorktreeCreate"] == true);
-    Ok(setup
-        .next()
-        .and_then(|s| s["command"].as_str())
-        .map(String::from))
+    let project: Project = serde_json::from_str(&text).map_err(|e| format!("t3.json: {e}"))?;
+    let setup = project.scripts.into_iter().find(|s| s.for_a_new_copy);
+    Ok(setup.map_or(String::new(), |script| script.command))
+}
+
+/// Also deletes what Git ignores, such as packages.
+pub fn start_afresh(folder: &Path) -> Res<()> {
+    at(folder).run(&["clean", "-ffdx", "--quiet"]).map(|_| ())
 }

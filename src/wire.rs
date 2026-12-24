@@ -122,9 +122,6 @@ impl Settings {
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
         let mut settings = Settings::parse(&text).map_err(|e| format!("{path}: {e}"))?;
         settings.file = Path::new(&path).canonicalize()?;
-        let folder = settings.file.parent().unwrap_or(Path::new("/"));
-        settings.kernel = folder.join(&settings.kernel);
-        settings.data = folder.join(&settings.data);
         Ok(settings)
     }
     fn parse(own: &str) -> Res<Settings> {
@@ -133,6 +130,9 @@ impl Settings {
         let settings: Settings = serde_json::from_value(all.into())?;
         if settings.most_time_saving_percent.get() > 100 {
             return Err("most_time_saving_percent is over 100".into());
+        }
+        if !settings.kernel.is_absolute() || !settings.data.is_absolute() {
+            return Err("kernel and data need full paths, which start with /".into());
         }
         Ok(settings)
     }
@@ -285,23 +285,24 @@ mod tests {
     #[test]
     fn a_missing_unknown_or_impossible_setting_is_refused() {
         let refusal = |more: &str| {
-            let text = format!(r#"{{"listen": "", "data": ""{more}}}"#);
+            let text = format!(r#"{{"listen": "", "data": "/d"{more}}}"#);
             Settings::parse(&text).err().map(|e| e.to_string())
         };
         for (more, why) in [
             ("", "missing field `kernel`"),
+            (r#", "kernel": "~/k""#, "full paths"),
             (
-                r#", "kernel": "", "machines": {"a": {"core": 2}}"#,
+                r#", "kernel": "/k", "machines": {"a": {"core": 2}}"#,
                 "unknown field `core`",
             ),
             (
-                r#", "kernel": "", "most_time_saving_percent": 101"#,
+                r#", "kernel": "/k", "most_time_saving_percent": 101"#,
                 "over 100",
             ),
         ] {
             assert!(refusal(more).is_some_and(|e| e.contains(why)), "{why}");
         }
-        assert_eq!(refusal(r#", "kernel": """#), None);
+        assert_eq!(refusal(r#", "kernel": "/k""#), None);
     }
 
     #[test]

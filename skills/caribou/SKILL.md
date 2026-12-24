@@ -6,8 +6,10 @@ description: Runs shell commands on whichever of the user's machines suits them 
 Put `caribou run --` before the command. It sends the current code, uncommitted changes included, and shows the
 output. Run quick commands, and ones that change this machine or need its running services, directly instead.
 
-- **Files Git ignores are not sent.** Name what the command reads with `--in PATH`, or let the project's setup script
-  make it.
+- **For `&&`, `|`, `>` or `cd`,** use `caribou run -- sh -c '...'`. Otherwise what follows runs on this machine.
+- **Files Git ignores are not sent.** Name what the command reads with `--in PATH`, or let the setup script in the
+  project's `t3.json` make it. That runs once in each copy of the project. After changing dependencies, install them
+  in the command: `caribou run -- sh -c 'npm ci && npm test'`.
 - **Large datasets and models stay out of the project,** at the same full path on each machine that has them. Give
   that path with `--in` and use it in the command. The job then runs only where it exists, and `caribou status` says
   so if no machine has it.

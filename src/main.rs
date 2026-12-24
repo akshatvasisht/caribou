@@ -16,7 +16,7 @@ mod wire;
 mod worker;
 
 use protocol::{
-    Ask, Cancel, Delivered, Follow, Followed, Forget, Job, Machine, Needs, Status, Submit,
+    Amounts, Ask, Cancel, Delivered, Follow, Followed, Forget, Job, Machine, Needs, Status, Submit,
     Submitted,
 };
 use std::ffi::OsString;
@@ -77,11 +77,12 @@ fn submit(settings: &Settings, args: &[String]) -> Res<(i64, String)> {
                     "--cores" => &mut needs.cores,
                     "--ram-mb" => &mut needs.ram_mb,
                     "--vram-mb" => &mut needs.vram_mb,
-                    _ => return Err(USAGE.into()),
+                    _ => return Err(format!("unknown option {flag}\n{USAGE}").into()),
                 };
-                *need = Some(n.parse()?);
+                let number = n.parse().map_err(|_| format!("{flag} {n}: not a number"))?;
+                *need = Some(number);
             }
-            _ => return Err(USAGE.into()),
+            last => return Err(format!("nothing follows {}\n{USAGE}", last.join(" ")).into()),
         }
     }
     let here = std::env::current_dir()?;
@@ -121,7 +122,7 @@ fn bring_back(settings: &Settings, job: &Job) -> Res<()> {
         }
         top = code::top(&here)?;
     }
-    let brought = code::bring_back(settings, &top, commit, &source.out)?;
+    let brought = code::bring_back(settings, &top, commit, source)?;
     insist(settings, &Delivered { job: job.job })?;
     for path in brought {
         eprintln!("caribou: brought back {}", top.join(path).display());
@@ -189,9 +190,10 @@ fn show_machine(out: &mut impl Write, machine: &Machine) -> Res<()> {
     } else {
         ""
     };
+    let Amounts { cores, ram_mb, .. } = machine.lends;
     Ok(writeln!(
         out,
-        "machine {:<12} {:<10} {heard}{load}{avoided}",
+        "machine {:<12} {:<10} lends {cores} cores and {ram_mb} MB, {heard}{load}{avoided}",
         machine.name, machine.mode
     )?)
 }
@@ -238,6 +240,12 @@ fn status(settings: &Settings, args: &[String]) -> Res<()> {
     if job.is_none() {
         for machine in &shown.nodes {
             show_machine(&mut out, machine)?;
+        }
+        if shown.nodes.is_empty() {
+            writeln!(
+                out,
+                "no machine has joined yet: run caribou worker NAME on each"
+            )?;
         }
     }
     for one in &shown.jobs {

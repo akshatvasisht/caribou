@@ -976,8 +976,45 @@ fn a_failed_setup_is_reported_and_tried_again() {
     assert!(shown.contains("the setup script in t3.json failed") && !shown.contains("ran\n"));
     let unknown = ["--no-such-option", "1", "--", "true"];
     assert_eq!(pool.run_in(&folder, &unknown).0, 125);
-    setup("echo ready");
+    setup("echo ready; echo > one");
     pool.prints(&folder, "echo ran", "ready\nran\n");
+    pool.prints(&folder, "echo ran", "ran\n");
+    setup("test ! -e one && echo changed");
+    pool.prints(&folder, "echo ran", "changed\nran\n");
+}
+
+#[test]
+fn results_never_replace_what_was_edited_while_the_job_ran() {
+    let pool = Pool::start();
+    let folder = pool.project();
+    let script = "sleep 1; echo formatted >> part/file; echo > made";
+    let args = [
+        "--out",
+        "part/file",
+        "--out",
+        "made",
+        "--",
+        "sh",
+        "-c",
+        script,
+    ];
+    let job = pool.submit_from("", &folder, &args);
+    write(folder.join("part/file"), "edited\n");
+    write(folder.join("made"), "from an earlier job");
+    let attach = || {
+        let mut command = pool.command(&["attach", &job.to_string()]);
+        result(command.current_dir(&folder))
+    };
+    let (code, _, said) = attach();
+    assert!(
+        code == 125 && said.contains("part/file has changed here"),
+        "{said}"
+    );
+    assert_eq!(read(folder.join("part/file")), "edited\n");
+    std::fs::remove_file(folder.join("part/file")).unwrap();
+    assert_eq!(attach().0, 0);
+    assert_eq!(read(folder.join("part/file")), "new\nformatted\n");
+    assert_eq!(read(folder.join("made")), "\n");
 }
 
 #[test]

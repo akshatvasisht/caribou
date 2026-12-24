@@ -50,7 +50,7 @@ Every machine needs Linux with systemd, and Git. To build, you also need [Rust](
    |---|---|
    | `listen` | Address and port of the machine that coordinates, the same on every machine |
    | `kernel` | Full path of `lean/.lake/build/bin/cariboukernel` |
-   | `data` | A folder for Caribou's own files |
+   | `data` | Full path of a folder for Caribou's own files |
 
    [defaults.json](defaults.json) has everything else. To change a setting, put it in your file too. For example, this
    lends six cores of one machine, and gives that machine no work while you are using it:
@@ -58,6 +58,8 @@ Every machine needs Linux with systemd, and Git. To build, you also need [Rust](
    ```
    "machines": { "desktop": { "cores": 6, "yields_to_owner": true } }
    ```
+
+   Each program reads the file on its own machine when it starts, so stop it and start it again after a change.
 
 3. Start it. Both commands keep running in the background:
 
@@ -91,12 +93,18 @@ Every machine needs Linux with systemd, and Git. To build, you also need [Rust](
 
 `caribou help` lists everything.
 
-- **Files Git ignores are not sent** unless `--in` names them. If the project has a `t3.json` with a setup script, it
-  runs once in each new copy.
+- **Files Git ignores are not sent** unless `--in` names them. What a new copy of the project needs, such as packages,
+  goes in a setup script in `t3.json`. It runs once in each copy, and again when the script changes:
+
+  ```
+  { "scripts": [{ "name": "Setup", "command": "npm ci", "runOnWorktreeCreate": true }] }
+  ```
+
 - **Large data stays where it is.** Put it outside the project, at the same full path on each machine that should use
   it. With `--in` and that path, the job runs only on machines that have it, and waits if none does.
 - **`--out` brings back only what this job made.** Its path is emptied first, except for files that are part of the
-  code. Name the file, not the folder, if that folder is also a build cache: `--out target/release/app`.
+  code. Name the file, not the folder, if that folder is also a build cache: `--out target/release/app`. A file of
+  the code that you changed while the job ran is not replaced: Caribou says so instead.
 - **Exit code 125** means the command did not run to its own end, for the reason shown. Any other code is the
   command's own.
 
