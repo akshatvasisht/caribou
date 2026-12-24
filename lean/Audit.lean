@@ -238,6 +238,15 @@ def strict (asks : List Ask) := { facts asks with tooMany := 3 }
 #guard promise (facts [ask 1 (submitted := 300), ask 2 (submitted := 400)] [idle 1, ⟨2, 61, 0, none, none⟩])
     (after (two ++ [work 1 1, work 2 1])) = some (1, 1)
 #guard promise (facts [ask 1 (submitted := 300)]) (after [machine 1 4 0, machine 2 4 8, work 1 1]) = some (1, 1)
+-- It is the one with the least work left, also when a job has outlasted its past runs or never ran there before.
+def leastWork (going : List Going) :=
+  told (facts [ask 1 (submitted := 300)] (going := going))
+    (two ++ [work 1 4, work 7 2, .place 7 [(1, c 2 0)], work 8 2, .place 8 [(1, c 2 0)],
+      work 9 4, .place 9 [(2, c 4 0)]])
+#guard leastWork [⟨7, 0, 1000, [10]⟩, ⟨8, 0, 1000, [10]⟩, ⟨9, 0, 1000, [5000]⟩] = [(1, .next 1)]
+#guard leastWork [⟨7, 0, 1000, [5000]⟩, ⟨8, 0, 1000, [10]⟩, ⟨9, 0, 1000, [10]⟩] = [(1, .next 2)]
+#guard leastWork [⟨7, 0, 1000, [90]⟩, ⟨8, 0, 1000, [90]⟩, ⟨9, 0, 900, [10]⟩] = [(1, .next 1)]
+#guard leastWork [⟨7, 0, 1000, [90]⟩, ⟨8, 0, 1000, [90]⟩, ⟨9, 0, 900, []⟩] = [(1, .next 1)]
 -- None is where programs outside the pool leave too little, as that would only stop the others.
 #guard promise (facts [ask 1 (submitted := 300)] [⟨1, 0, 0, none, some 4⟩]) (after [machine 1 4 0, work 1 1]) = none
 -- An overdue job that is waiting to try again keeps no machine from others, and is not promised a

@@ -270,18 +270,6 @@ theorem wait_le (pause n : Nat) : wait pause n ≤ pause * 64 := by
     have : 2 ^ min n 6 ≤ 2 ^ 6 := Nat.pow_le_pow_right (by decide) (Nat.min_le_right n 6)
     exact Nat.mul_le_mul_left _ this
 
-/-- The oldest overdue job that some machine can run, and the machine kept clear for it. Nothing is kept
-clear where programs outside the pool leave too little room, as that would only stop the others. -/
-def promise (f : Facts ι) (s : State ι) : Option (Nat × Nat) :=
-  f.asks.findSome? fun a => do
-    guard (overdue f a && !pausing f a)
-    let q ← specOf s a
-    let kept := s.nodes.filter (canTake f a q)
-    let trusted := kept.filter (!doubtful f a ·)
-    let able := if trusted.isEmpty then kept else trusted
-    let nd ← (able.find? (!wastesGpu f q ·)).or able.head?
-    return (a.job, nd.id)
-
 /-- `kept` is the promise. -/
 def able (f : Facts ι) (kept : Option (Nat × Nat)) (nodes : List (Node ι)) (a : Ask) (q : Spec ι) :
     List (Node ι) :=
@@ -406,6 +394,20 @@ def spread (f : Facts ι) (nd : Node ι) (part : Res ι) (time : Nat) : Nat :=
 def backlog (f : Facts ι) (s : State ι) (nd : Node ι) : Nat :=
   (f.going.map fun g => ((s.alloc.find? (·.spec.id == g.job)).elim 0 fun al =>
     spread f nd (sum (· == nd.id) al.parts) (left f.now g))).sum
+
+def prefer (p : Node ι → Bool) (nodes : List (Node ι)) : List (Node ι) :=
+  if nodes.any p then nodes.filter p else nodes
+
+/-- The oldest overdue job that some machine can run, and the machine kept clear for it: the one with the least work
+left. Nothing is kept clear where programs outside the pool leave too little room, as that would only stop the
+others. It is chosen anew each time, or a job there that hangs could hold up the overdue one for ever. -/
+def promise (f : Facts ι) (s : State ι) : Option (Nat × Nat) :=
+  f.asks.findSome? fun a => do
+    guard (overdue f a && !pausing f a)
+    let q ← specOf s a
+    let able := s.nodes.filter (canTake f a q) |> prefer (!doubtful f a ·) |> prefer (!wastesGpu f q ·)
+    let nd ← able.minOn? (backlog f s)
+    return (a.job, nd.id)
 
 /-- A job, the machine planned for it, and how soon it should finish there. -/
 structure Goal where
