@@ -21,7 +21,7 @@ VARIABLES
 
 wire == <<net, ask, ans, ready, joins>>
 NoAsk == [kind |-> "none", list |-> {}, num |-> 0, mode |-> "up", left |-> 0]
-NoAns == [kind |-> "none", jobs |-> {}]
+NoAns == [kind |-> "none", jobs |-> {}, lease |-> [j \in Jobs |-> ShortLease]]
 WInit == /\ Init /\ net = {} /\ joins = Zero(Nodes) /\ ready = [n \in Nodes |-> {}]
          /\ ask = [n \in Nodes |-> NoAsk] /\ ans = [n \in Nodes |-> NoAns]
 
@@ -51,16 +51,18 @@ Reply(m, r) ==     \* reaches the worker only if it is still waiting on this req
   IN ans' = ans \/ (waiting /\ ans' = [ans EXCEPT ![m.n] = r])
 HandleRenew(m) ==
   /\ m.kind = "renew"
-  /\ dl' = [j \in Jobs |-> [dl[j] EXCEPT ![m.n] =
-       IF j \in On(m.n) /\ <<j, tok[j]>> \in m.list THEN CoordLease ELSE @]]
-  /\ Reply(m, [kind |-> "jobs", jobs |-> {<<j, tok[j]>> : j \in On(m.n)}])
+  /\ \E lease \in Lease :
+     /\ dl' = [j \in Jobs |-> [dl[j] EXCEPT ![m.n] =
+          IF j \in On(m.n) /\ <<j, tok[j]>> \in m.list
+          THEN (IF "never shorter" \in Rules THEN Max(@, lease[j] + Margin) ELSE lease[j] + Margin) ELSE @]]
+     /\ Reply(m, [kind |-> "jobs", jobs |-> {<<j, tok[j]>> : j \in On(m.n)}, lease |-> lease])
   /\ UNCHANGED <<mach, boot, open, phase, loc, tok, run, wl, reps, net, ask, ready, joins>>
 HandleJoin(m) ==
   /\ m.kind = "join" /\ joins[m.n] < (IF m.n \in Busy THEN MaxJoin ELSE 1)
   /\ "numbered" \in Rules => m.num = joins[m.n]
   /\ TakeBack(On(m.n)) /\ joins' = [joins EXCEPT ![m.n] = @ + 1]
   /\ open' = [open EXCEPT ![m.n] = (m.mode = "up")]
-  /\ Reply(m, [kind |-> "joined", jobs |-> {}])
+  /\ Reply(m, [NoAns EXCEPT !.kind = "joined"])
   /\ UNCHANGED <<mach, boot, run, wl, reps, net, ask, ready>>
 
 (* ---- worker receives ---- *)
@@ -69,12 +71,14 @@ ReceiveJobs(n) ==
   /\ LET listed == ans[n].jobs
          may    == {a \in listed : "ended" \in Rules => ~HasEnded(a, n)}
          start  == IF "listed" \in Rules THEN may \cap ready[n] ELSE may
+         waited == IF "from send" \in Rules THEN WorkerLease - ask[n].left ELSE 0
+         left(j) == Max(ans[n].lease[j] - waited, 0)
          next(j) == IF <<j, run[j][n]>> \in listed THEN run[j][n]
-                    ELSE IF \E t \in Tok : <<j, t>> \in start
+                    ELSE IF left(j) > 0 /\ \E t \in Tok : <<j, t>> \in start
                          THEN CHOOSE t \in Tok : <<j, t>> \in start ELSE None
-         lease  == IF "from send" \in Rules THEN ask[n].left ELSE WorkerLease
+         lease(j) == IF <<j, run[j][n]>> \in listed THEN Max(wl[j][n], left(j)) ELSE left(j)
      IN /\ run' = [j \in Jobs |-> [run[j] EXCEPT ![n] = next(j)]]
-        /\ wl' = [j \in Jobs |-> [wl[j] EXCEPT ![n] = IF next(j) = None THEN 0 ELSE lease]]
+        /\ wl' = [j \in Jobs |-> [wl[j] EXCEPT ![n] = IF next(j) = None THEN 0 ELSE lease(j)]]
         /\ ready' = [ready EXCEPT ![n] = {a \in may : next(a[1]) # a[2]}]
   /\ ask' = [ask EXCEPT ![n] = NoAsk] /\ ans' = [ans EXCEPT ![n] = NoAns]
   /\ UNCHANGED <<mach, boot, open, phase, loc, tok, dl, reps, net, joins>>

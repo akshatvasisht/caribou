@@ -428,13 +428,13 @@ def slower (goals : List Goal) (a : Ask) (nd : Node ι) : Bool :=
 
 /-! ## Filling -/
 
-def serve (L : Nat) (f : Facts ι) (kept : Option (Nat × Nat)) (may : Ask → Node ι → Bool)
+def serve (L : Nat → Nat) (f : Facts ι) (kept : Option (Nat × Nat)) (may : Ask → Node ι → Bool)
     (s : State ι) (a : Ask) : State ι :=
   match specOf s a with
   | none => s
   | some q => tryJob L q (arrange f kept (may a) s a q) s
 
-def serveAll (L : Nat) (f : Facts ι) (kept : Option (Nat × Nat)) (may : Ask → Node ι → Bool) :
+def serveAll (L : Nat → Nat) (f : Facts ι) (kept : Option (Nat × Nat)) (may : Ask → Node ι → Bool) :
     List Ask → State ι → State ι
   | [], s => s
   | a :: rest, s => serveAll L f kept may rest (serve L f kept may s a)
@@ -450,7 +450,7 @@ def kept (f : Facts ι) (s : State ι) : Option (Nat × Nat) := promise (trying 
 
 /-- Closes the jobs that were tried too often and places the others: first where the plan says, then on
 what is left, unless that is slower. Also returns the plan. -/
-def fill (L : Nat) (f : Facts ι) (s : State ι) : State ι × List Goal :=
+def fill (L : Nat → Nat) (f : Facts ι) (s : State ι) : State ι × List Goal :=
   let (f, k, s) := (trying f, kept f s, onlyTried f s)
   let goals := plan f k s
   let asks := (inTurn f).map (·.2)
@@ -481,12 +481,12 @@ def why (f : Facts ι) (s : State ι) (goals : List Goal) (a : Ask) (q : Spec ι
 def reasons (f : Facts ι) (s : State ι) (goals : List Goal) : List (Nat × Why) :=
   f.asks.filterMap fun a => (specOf s a).map fun q => (a.job, why f s goals a q)
 
-theorem serve_mono (L : Nat) (f : Facts ι) (k : Option (Nat × Nat)) (may : Ask → Node ι → Bool)
+theorem serve_mono (L : Nat → Nat) (f : Facts ι) (k : Option (Nat × Nat)) (may : Ask → Node ι → Bool)
     (s : State ι) (a : Ask) :
     (serve L f k may s a).nodes = s.nodes ∧ (serve L f k may s a).queue.Sublist s.queue ∧
     s.alloc.Sublist (serve L f k may s a).alloc := by grind [serve, tryJob_mono]
 
-theorem serveAll_mono (L : Nat) (f : Facts ι) (k : Option (Nat × Nat)) (may : Ask → Node ι → Bool) :
+theorem serveAll_mono (L : Nat → Nat) (f : Facts ι) (k : Option (Nat × Nat)) (may : Ask → Node ι → Bool) :
     ∀ (asks : List Ask) (s : State ι),
       (serveAll L f k may asks s).nodes = s.nodes ∧
       (serveAll L f k may asks s).queue.Sublist s.queue ∧
@@ -497,11 +497,11 @@ theorem serveAll_mono (L : Nat) (f : Facts ι) (k : Option (Nat × Nat)) (may : 
     have h2 := serveAll_mono L f k may rest (serve L f k may s a)
     exact ⟨h2.1.trans h1.1, h2.2.1.trans h1.2.1, h1.2.2.trans h2.2.2⟩
 
-theorem serve_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (f : Facts ι)
+theorem serve_inv {s : State ι} (h : Inv s) (L : Nat → Nat) (hL : ∀ t, 0 < L t) (f : Facts ι)
     (k : Option (Nat × Nat)) (may : Ask → Node ι → Bool) (a : Ask) : Inv (serve L f k may s a) := by
   grind [serve, tryJob_inv]
 
-theorem serveAll_inv (L : Nat) (hL : 0 < L) (f : Facts ι) (k : Option (Nat × Nat))
+theorem serveAll_inv (L : Nat → Nat) (hL : ∀ t, 0 < L t) (f : Facts ι) (k : Option (Nat × Nat))
     (may : Ask → Node ι → Bool) : ∀ (asks : List Ask) (s : State ι), Inv s → Inv (serveAll L f k may asks s)
   | [], _, h => h
   | a :: rest, _, h => serveAll_inv L hL f k may rest _ (serve_inv h L hL f k may a)
@@ -512,7 +512,7 @@ theorem giveUp_inv : ∀ (asks : List Ask) (s : State ι), Inv s → Inv (giveUp
   | a :: rest, _, h => giveUp_inv rest _ (doCancel_inv h a.job)
 
 /-- Filling is safe whatever the caller reports. -/
-theorem fill_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (f : Facts ι) :
+theorem fill_inv {s : State ι} (h : Inv s) (L : Nat → Nat) (hL : ∀ t, 0 < L t) (f : Facts ι) :
     Inv (fill L f s).1 := serveAll_inv L hL _ _ _ _ _ (serveAll_inv L hL _ _ _ _ _ (giveUp_inv _ s h))
 
 omit [DecidableRel (@Res.le ι)] in
@@ -532,10 +532,10 @@ theorem giveUp_ids (j : Nat) : ∀ (asks : List Ask) (s : State ι),
     simp only [List.forall_mem_cons]
     grind [giveUp]
 
-theorem tryJob_ids (L : Nat) (q : Spec ι) (ns : List Nat) (s : State ι) : (tryJob L q ns s).ids.Perm s.ids := by
+theorem tryJob_ids (L : Nat → Nat) (q : Spec ι) (ns : List Nat) (s : State ι) : (tryJob L q ns s).ids.Perm s.ids := by
   induction ns with grind [tryJob, placeOn, doPlace_ids]
 
-theorem serveAll_ids (L : Nat) (f : Facts ι) (k : Option (Nat × Nat)) (may : Ask → Node ι → Bool)
+theorem serveAll_ids (L : Nat → Nat) (f : Facts ι) (k : Option (Nat × Nat)) (may : Ask → Node ι → Bool)
     (asks : List Ask) (s : State ι) : (serveAll L f k may asks s).ids.Perm s.ids := by
   induction asks generalizing s with grind [serveAll, serve, tryJob_ids]
 
@@ -546,14 +546,14 @@ theorem gaveUp_false {f : Facts ι} {a : Ask} : gaveUp f a = false ↔
 
 /-- **Filling closes exactly the jobs that failed or were lost too often.** One under both limits is
 never dropped, and one at either limit is never tried again. -/
-theorem fill_closes (L : Nat) (f : Facts ι) (s : State ι) (j : Nat) :
+theorem fill_closes (L : Nat → Nat) (f : Facts ι) (s : State ι) (j : Nat) :
     j ∈ (fill L f s).1.ids ↔ j ∈ s.ids ∧ ∀ a ∈ f.asks, a.job = j →
       (a.failures.filter (!·.lost)).length < f.tooMany ∧ (a.failures.filter (·.lost)).length < f.mostLost := by
   rw [fill, (serveAll_ids ..).mem_iff, (serveAll_ids ..).mem_iff, onlyTried, giveUp_ids]
   simp only [List.mem_filter, ← gaveUp_false]
   grind
 
-theorem serveAll_blocked (L : Nat) (hL : 0 < L) (f : Facts ι) (k : Option (Nat × Nat))
+theorem serveAll_blocked (L : Nat → Nat) (hL : ∀ t, 0 < L t) (f : Facts ι) (k : Option (Nat × Nat))
     (may : Ask → Node ι → Bool) : ∀ (asks : List Ask) (s : State ι), Inv s → ∀ a ∈ asks,
       ∀ q ∈ (serveAll L f k may asks s).queue, q.id = a.job →
       ∀ nd ∈ able f k s.nodes a q, may a nd = true → spared f (serveAll L f k may asks s) q nd = true →
@@ -583,7 +583,7 @@ theorem serveAll_blocked (L : Nat) (hL : 0 < L) (f : Facts ι) (k : Option (Nat 
 /-- **A machine is left idle only to finish sooner.** After filling, a job still waiting fits on none of
 the machines it may use beside the programs outside the pool, except where it should end later than on
 the machine planned for it. -/
-theorem fill_idle_only_to_finish_sooner {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L)
+theorem fill_idle_only_to_finish_sooner {s : State ι} (h : Inv s) (L : Nat → Nat) (hL : ∀ t, 0 < L t)
     (f : Facts ι) {a : Ask} (ha : a ∈ f.asks) {q : Spec ι} (hq : q ∈ (fill L f s).1.queue)
     (hqa : q.id = a.job) {nd : Node ι} (hnd : nd ∈ able f (kept f s) s.nodes a q)
     (hsp : spared f (fill L f s).1 q nd = true) :
@@ -622,7 +622,7 @@ theorem aim_none {f : Facts ι} {k : Option (Nat × Nat)} {s : State ι} {a : As
       grind [goalOf]
 
 /-- **Nothing usable is left idle for an overdue job,** so waiting to finish sooner has a limit. -/
-theorem fill_leaves_nothing_idle_when_overdue {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L)
+theorem fill_leaves_nothing_idle_when_overdue {s : State ι} (h : Inv s) (L : Nat → Nat) (hL : ∀ t, 0 < L t)
     (f : Facts ι) {a : Ask} (ha : a ∈ f.asks) (hu : ∀ b ∈ f.asks, b.job = a.job → b = a)
     (ho : a.submitted + f.patience ≤ f.now) {q : Spec ι}
     (hq : q ∈ (fill L f s).1.queue) (hqa : q.id = a.job) {nd : Node ι}

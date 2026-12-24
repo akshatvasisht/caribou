@@ -41,8 +41,8 @@ instance : FromJson (Part Kind) := ⟨fun j => do
   return ⟨← get j "node", ← get j "demand", ← get j "deadline"⟩⟩
 
 instance : ToJson (Alloc Kind) := ⟨fun a => .mkObj
-  [("spec", toJson a.spec), ("parts", toJson a.parts)]⟩
-instance : FromJson (Alloc Kind) := ⟨fun j => do return ⟨← get j "spec", ← get j "parts"⟩⟩
+  [("spec", toJson a.spec), ("since", toJson a.since), ("parts", toJson a.parts)]⟩
+instance : FromJson (Alloc Kind) := ⟨fun j => do return ⟨← get j "spec", ← get j "since", ← get j "parts"⟩⟩
 
 instance : FromJson (Wish Kind) := ⟨fun j => do
   let given ← j.getObjVal? "given"
@@ -100,13 +100,13 @@ def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind ×
   | t => throw s!"unknown event {t}"
 
 -- A heartbeat is granted the coordinator's lease, which is longer than the worker's.
-#guard ((apply 5 ⟨[], [], [⟨⟨7, Res.zero, Res.zero, 0⟩, [⟨1, Res.zero, 9⟩]⟩], 8, 0⟩
+#guard ((apply 5 ⟨[], [], [⟨⟨7, Res.zero, Res.zero, 0⟩, 2, [⟨1, Res.zero, 9⟩]⟩], 8, 0⟩
     (.mkObj [("type", "renew"), ("node", 1), ("running", toJson [(7, 0)])])).toOption.map fun r =>
-      r.1.alloc.flatMap (·.parts.map (·.deadline))) = some [5 + coordinatorLease]
+      r.1.alloc.flatMap (·.parts.map (·.deadline))) = some [5 + coordinatorLease 3]
 
 def handle (j : Json) : Except String Json := do
   if let .ok _ := j.getObjVal? "config" then
-    return .mkObj [("workerLease", toJson workerLease), ("coordinatorLease", toJson coordinatorLease),
+    return .mkObj [("workerLease", toJson longestLease), ("coordinatorLease", toJson (longestLease + extraWait)),
       ("stopTime", toJson stopTime), ("heartbeat", toJson heartbeat)]
   let before : State Kind ← get j "state"
   let (now, told) ← apply (← get j "now") before (← j.getObjVal? "event")

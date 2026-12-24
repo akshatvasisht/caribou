@@ -226,8 +226,6 @@ pub struct Usage {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Renew {
     pub worker: String,
-    /// A worker learns the lease when it joins, and the kernel's may have changed since.
-    pub lease: u64,
     pub running: Vec<Attempt>,
     pub load: Option<Usage>,
 }
@@ -241,6 +239,8 @@ pub struct Assigned {
 pub struct Order {
     pub job: i64,
     pub attempt: i64,
+    /// How long after asking the worker must stop it, unless a newer answer says otherwise.
+    pub lease: u64,
     pub command: Vec<String>,
     pub project: String,
     pub source: Option<Source>,

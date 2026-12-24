@@ -335,19 +335,11 @@ impl Pool {
         self.tell("join", worker, join);
     }
     fn beat(&self, worker: usize, running: Value) -> Value {
-        self.tell(
-            "renew",
-            worker,
-            json!({"running": running, "lease": 1_800_000}),
-        )
+        self.tell("renew", worker, json!({"running": running}))
     }
     fn is_loaded(&self, worker: usize, busy: u32, ram: u32, disk: u32) {
         let load = json!({"busy_percent": busy, "ram_for_jobs_mb": ram, "disk_free_mb": disk});
-        self.tell(
-            "renew",
-            worker,
-            json!({"running": [], "lease": 1_800_000, "load": load}),
-        );
+        self.tell("renew", worker, json!({"running": [], "load": load}));
     }
     fn finish(&self, worker: usize, job: i64, exit: u32, run_ms: u32) {
         let report =
@@ -1688,7 +1680,9 @@ fn copies_of_a_command_that_still_wait_hide_nothing_about_it() {
 
 #[test]
 fn the_coordinator_comes_back_by_itself_even_with_a_broken_database() {
-    let mut pool = Pool::start();
+    let mut pool = Pool::coordinator(&[json!({})], 10);
+    pool.set("restart_after_silent_seconds", 40.into());
+    pool.worker(0);
     let go = pool.dir.join("go");
     let kept = pool.submit(&["--", "true"]);
     pool.wait_for(kept, "completed");
@@ -1920,18 +1914,21 @@ fn a_new_database_can_reuse_job_numbers() {
 }
 
 #[test]
-fn a_silent_machine_loses_its_job_when_its_lease_ends() {
-    let pool = Pool::coordinator(&[], 1000);
+fn a_silent_machine_loses_its_job_sooner_if_the_job_is_young() {
+    let pool = Pool::coordinator(&[], 60);
     pool.pretend(0, 4);
-    let old_lease = pool.tell("renew", 0, json!({"running": [], "lease": 60_000}));
-    assert_eq!(old_lease, Value::Null);
-    let begun = Instant::now();
     let job = pool.submit(&["--", "true"]);
     assert_eq!(pool.placed(job), Some(0));
     let forget = || pool.run(&["forget", &pool.name(0)]).0;
     assert!(!forget(), "it has a job");
+    let lease = || pool.beat(0, json!([[job, 0]]))["jobs"][0]["lease"].as_u64();
+    assert_eq!(lease(), Some(120_000));
+    sleep(3000);
+    let (heard, last) = (Instant::now(), lease().unwrap());
+    assert!((180_000..600_000).contains(&last), "{last}");
     pool.wait_for(job, "waiting");
-    assert!(begun.elapsed().as_millis() > 1900, "{:?}", begun.elapsed());
+    let silent = heard.elapsed().as_millis() as u64 * 60;
+    assert!(silent >= last + 120_000, "{silent} {last}");
     assert!(pool.is(0, "suspect"));
     assert!(forget());
     assert!(!forget(), "it is gone");
@@ -2191,7 +2188,7 @@ impl Script {
         let job = |(number, script): (usize, &&str)| {
             let script = format!("echo $CARIBOU_ATTEMPT >> {}; {script}", self.mark.display());
             json!({"job": number + 1, "attempt": 0, "command": ["sh", "-c", script], "project": "p",
-                "source": null, "booked": {"cores": 1, "ram_mb": 64}})
+                "source": null, "booked": {"cores": 1, "ram_mb": 64}, "lease": LEASE.as_millis() as u64})
         };
         let jobs: Vec<Value> = scripts.iter().enumerate().map(job).collect();
         let jobs = json!({"jobs": jobs});
@@ -2261,16 +2258,17 @@ fn a_report_that_is_always_refused_keeps_no_machine_away() {
 #[test]
 fn a_worker_times_its_lease_from_when_it_asked() {
     let script = Script::start();
-    let job = script.give(&["sleep 600"]);
+    let mut jobs = script.give(&["sleep 600", "sleep 601"]);
+    jobs["jobs"][1]["lease"] = json!(600_000);
     let asked = std::cell::Cell::new(Instant::now());
     script.answer("renew", |_| {
         asked.set(Instant::now());
         sleep(1500);
-        job.clone()
+        jobs.clone()
     });
     let Script { pool, listener, .. } = script;
     drop(listener);
-    pool.wait("stop", |p| p.units().is_empty());
+    pool.wait("stop", |p| p.units().lines().count() == 1);
     let took = asked.get().elapsed();
     let allowed = LEASE - Duration::from_millis(500)..LEASE + Duration::from_millis(900);
     assert!(allowed.contains(&took), "{took:?}");

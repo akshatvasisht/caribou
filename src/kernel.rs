@@ -62,6 +62,7 @@ pub struct Part {
 #[serde(deny_unknown_fields)]
 pub struct Alloc {
     pub spec: Spec,
+    pub since: u64,
     pub parts: [Part; 1],
 }
 

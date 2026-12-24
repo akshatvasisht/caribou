@@ -54,6 +54,7 @@ struct Worker {
 }
 
 struct Running {
+    lease: u64,
     child: Child,
     copy: PathBuf,
     /// Closes with the output, which `child` holds open until it ends.
@@ -341,6 +342,7 @@ impl Worker {
             .open(self.log(attempt))?;
         let copy = self.free_copy(&order.project)?;
         let booked = order.booked.clone();
+        let lease = order.lease;
         let errand = Errand {
             order,
             worker: self.name.clone(),
@@ -396,6 +398,7 @@ impl Worker {
             main.unpark();
         });
         let job = Running {
+            lease,
             child,
             copy,
             writing,
@@ -601,11 +604,9 @@ impl Worker {
     }
 
     fn stop_if_lease_ran_out(&mut self) -> Res<()> {
-        if self.lease.elapsed(self.scale)? >= self.config.worker_lease {
-            for attempt in self.stop(|_, _| true)? {
-                self.report(attempt, Outcome::lost());
-            }
-            self.ready.clear();
+        let silent = self.lease.elapsed(self.scale)?;
+        for attempt in self.stop(|_, job| silent >= job.lease)? {
+            self.report(attempt, Outcome::lost());
         }
         Ok(())
     }
@@ -697,7 +698,6 @@ impl Worker {
         let held = self.running.keys().chain(&self.ready).copied();
         let renew = Renew {
             worker: self.name.clone(),
-            lease: self.config.worker_lease,
             running: held.chain(waiting).collect(),
             load: self.load.clone(),
         };
@@ -715,10 +715,14 @@ impl Worker {
         }
         let listed = std::mem::take(&mut self.ready);
         for (attempt, order) in wanted {
-            if self.running.contains_key(&attempt) || self.ended.contains(&attempt) {
+            if let Some(job) = self.running.get_mut(&attempt) {
+                job.lease = order.lease;
                 continue;
             }
-            if listed.contains(&attempt) {
+            if self.ended.contains(&attempt) {
+                continue;
+            }
+            if listed.contains(&attempt) && self.lease.elapsed(self.scale)? < order.lease {
                 if let Err(e) = self.start(order) {
                     println!("job {} attempt {}: {e}", attempt.0, attempt.1);
                     self.ended.insert(attempt);

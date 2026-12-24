@@ -28,7 +28,7 @@ open Caribou
 def r (mem loc : Nat) : Res (Fin 2) := fun i => if i = 0 then mem else loc
 def owned (n mem : Nat) : Event (Fin 2) := .join ⟨n, r mem 9, .up⟩
 def job (j mem loc : Nat) : Event (Fin 2) := .submit ⟨j, r mem 0, r 1 loc, 0⟩
-def run (es : List (Event (Fin 2))) : State (Fin 2) := es.foldl (step 100) State.empty
+def run (es : List (Event (Fin 2))) : State (Fin 2) := es.foldl (step fun _ => 100) State.empty
 def running (s : State (Fin 2)) := s.alloc.map fun a => (a.spec.id, a.parts.map (·.node))
 def waiting (s : State (Fin 2)) := s.queue.map fun q => (q.id, q.attempts)
 
@@ -52,7 +52,7 @@ example : waiting (run [owned 1 4, job 7 4 1, .place 7 [(1, r 4 1)], .fail 7 0, 
 def c (cores gpu : Nat) : Res (Fin 3) := fun i => if i = 0 then cores else if i = 1 then gpu else 0
 def machine (n cores gpu : Nat) : Event (Fin 3) := .join ⟨n, c cores gpu, .up⟩
 def work (j cores : Nat) : Event (Fin 3) := .submit ⟨j, c cores 0, fun _ => 0, 0⟩
-def after (es : List (Event (Fin 3))) : State (Fin 3) := es.foldl (step 100) State.empty
+def after (es : List (Event (Fin 3))) : State (Fin 3) := es.foldl (step fun _ => 100) State.empty
 def ask (j : Nat) (who := 0) (submitted := 1000) (only : Option (List Nat) := none)
     (runs : List (Nat × List Nat) := []) (failed : List Nat := []) (lost := false)
     (erred : List Nat := []) : Ask :=
@@ -66,7 +66,7 @@ def facts (asks : List Ask) (seen := [idle 1, idle 2]) (now := 1000) (going : Li
     silence := 60, leastDisk := 5, patience := 100, pause := 10, tooMany := 100, mostLost := 5
     rest := 500 }
 def placed (f : Facts (Fin 3)) (es : List (Event (Fin 3))) :=
-  (fill 100 f (after es)).1.alloc.reverse.map fun a => (a.spec.id, a.parts.map (·.node))
+  (fill (fun _ => 100) f (after es)).1.alloc.reverse.map fun a => (a.spec.id, a.parts.map (·.node))
 def two := [machine 1 4 0, machine 2 4 0]
 
 -- A job books what it used before, up to what one machine has. It may not take memory from one machine and
@@ -113,7 +113,7 @@ def long (j time : Nat) (who := 0) (submitted := 990) :=
 #guard placed (facts [ask 1 (only := some [])]) (two ++ [work 1 4]) = []
 /-- Why each job still waits after filling. -/
 def told (f : Facts (Fin 3)) (es : List (Event (Fin 3))) :=
-  let (s, goals) := fill 100 f (after es)
+  let (s, goals) := fill (fun _ => 100) f (after es)
   reasons f s goals
 #guard told (facts [ask 1 (only := some [1]), ask 2, ask 4 (failed := [1])] (now := 109))
     [machine 1 1 0, machine 2 4 0, work 1 2, work 2 5, work 4 2] = [(1, .tooBig), (2, .tooBig), (4, .pausing)]

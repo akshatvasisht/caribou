@@ -68,6 +68,8 @@ structure Part (ι : Type) where
 
 structure Alloc (ι : Type) where
   spec : Spec ι
+  /-- Its lease grows with the time since it was placed. -/
+  since : Nat
   parts : List (Part ι)
 
 structure State (ι : Type) where
@@ -128,10 +130,12 @@ def redate (s : State ι) (now : Nat) (due : Alloc ι → Part ι → Nat) : Sta
     clock := now
     alloc := s.alloc.map fun a => { a with parts := a.parts.map fun p => { p with deadline := due a p } } }
 
-/-- Heartbeat. It names the attempts it has as `(job, attempt)`, and only those are renewed. -/
-def doRenew (L : Nat) (s : State ι) (nid : Nat) (held : List (Nat × Nat)) : State ι :=
+/-- Heartbeat. It names the attempts it has as `(job, attempt)`, and only those are renewed. `L` is the lease for how
+long ago the attempt was placed. It never ends sooner than before: the worker may still go by an earlier answer. -/
+def doRenew (L : Nat → Nat) (s : State ι) (nid : Nat) (held : List (Nat × Nat)) : State ι :=
   redate s s.clock fun a p =>
-    if (a.spec.id, a.spec.attempts) ∈ held ∧ p.node = nid then s.clock + L else p.deadline
+    if (a.spec.id, a.spec.attempts) ∈ held ∧ p.node = nid then max p.deadline (s.clock + L (s.clock - a.since))
+    else p.deadline
 
 /-- The time the coordinator was away counts against no lease. No machine could reach it, and one may have finished
 its job meanwhile. -/
@@ -149,17 +153,17 @@ def Admissible (s : State ι) (a : Alloc ι) : Prop :=
 instance [DecidableRel (@Res.le ι)] (s : State ι) (a : Alloc ι) : Decidable (Admissible s a) :=
   inferInstanceAs (Decidable (_ ∧ _ ∧ _ ∧ _ ∧ _))
 
-def mkAlloc (sp : Spec ι) (d : Nat) (split : List (Nat × Res ι)) : Alloc ι :=
-  ⟨sp, split.map fun x => ⟨x.1, x.2, d⟩⟩
+def mkAlloc (L : Nat → Nat) (now : Nat) (sp : Spec ι) (split : List (Nat × Res ι)) : Alloc ι :=
+  ⟨sp, now, split.map fun x => ⟨x.1, x.2, now + L 0⟩⟩
 
 /-- A proposal `(machine, share)` list from an untrusted planner. All parts are placed or none. -/
-def doPlace [DecidableRel (@Res.le ι)] (L : Nat) (s : State ι) (jid : Nat)
+def doPlace [DecidableRel (@Res.le ι)] (L : Nat → Nat) (s : State ι) (jid : Nat)
     (split : List (Nat × Res ι)) : State ι :=
   match s.queue.find? (·.id == jid) with
   | none => s
   | some sp =>
-    if Admissible s (mkAlloc sp (s.clock + L) split) then
-      { s with queue := s.queue.eraseP (·.id == jid), alloc := mkAlloc sp (s.clock + L) split :: s.alloc }
+    if Admissible s (mkAlloc L s.clock sp split) then
+      { s with queue := s.queue.eraseP (·.id == jid), alloc := mkAlloc L s.clock sp split :: s.alloc }
     else s
 
 def doComplete (s : State ι) (jid att : Nat) : State ι :=
@@ -189,7 +193,7 @@ inductive Event (ι : Type)
   | tick (now : Nat)
   | away (now : Nat)
 
-def step [DecidableRel (@Res.le ι)] (L : Nat) (s : State ι) : Event ι → State ι
+def step [DecidableRel (@Res.le ι)] (L : Nat → Nat) (s : State ι) : Event ι → State ι
   | .submit sp => doSubmit s sp
   | .cancel j => doCancel s j
   | .join nd => doJoin s nd
@@ -359,7 +363,7 @@ theorem doTick_inv {s : State ι} (h : Inv s) (now : Nat) : Inv (doTick s now) :
 section ops
 variable [DecidableRel (@Res.le ι)]
 
-theorem doPlace_ids (L : Nat) (s : State ι) (jid : Nat) (split : List (Nat × Res ι)) :
+theorem doPlace_ids (L : Nat → Nat) (s : State ι) (jid : Nat) (split : List (Nat × Res ι)) :
     (doPlace L s jid split).ids.Perm s.ids := by
   unfold doPlace; split
   · rfl
@@ -367,7 +371,7 @@ theorem doPlace_ids (L : Nat) (s : State ι) (jid : Nat) (split : List (Nat × R
     have := (find_perm h).map (·.id)
     grind [State.ids, mkAlloc]
 
-theorem doPlace_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (jid : Nat)
+theorem doPlace_inv {s : State ι} (h : Inv s) (L : Nat → Nat) (hL : ∀ t, 0 < L t) (jid : Nat)
     (split : List (Nat × Res ι)) : Inv (doPlace L s jid split) := by
   have := doPlace_ids L s jid split
   unfold doPlace at this ⊢; split
@@ -403,7 +407,7 @@ section main
 variable [DecidableRel (@Res.le ι)]
 
 /-- **Every event preserves every invariant.** -/
-theorem step_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (e : Event ι) :
+theorem step_inv {s : State ι} (h : Inv s) (L : Nat → Nat) (hL : ∀ t, 0 < L t) (e : Event ι) :
     Inv (step L s e) := by
   cases e with
   | submit sp => exact doSubmit_inv h sp
@@ -413,7 +417,7 @@ theorem step_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (e : Event ι
     simp only [step]; split
     · exact h
     · exact doLeave_inv h n
-  | renew n r => exact redate_inv h fun a ha p hp => by have := h.lease a ha p hp; split <;> omega
+  | renew n r => exact redate_inv h fun a ha p hp => by have := h.lease a ha p hp; have := hL (s.clock - a.since); split <;> omega
   | place j sp => exact doPlace_inv h L hL j sp
   | complete j a => exact doComplete_inv h j a
   | fail j a => exact evict_inv h _
@@ -424,13 +428,13 @@ theorem empty_inv : Inv (State.empty : State ι) := by
   constructor <;> simp [State.empty, State.ids]
 
 /-- **No job is lost.** Only cancelling or completing a job closes it. -/
-theorem step_keeps (L : Nat) (s : State ι) (e : Event ι) {j : Nat} (hj : j ∈ s.ids)
+theorem step_keeps (L : Nat → Nat) (s : State ι) (e : Event ι) {j : Nat} (hj : j ∈ s.ids)
     (hc : e ≠ .cancel j) (hd : ∀ a, e ≠ .complete j a) : j ∈ (step L s e).ids := by
   cases e <;> grind [step, doSubmit, doJoin, doLeave, doFail, doTick, State.ids, doCancel_ids, evict_ids,
     doRenew, doAway, redate_ids, doPlace_ids, doComplete_ids]
 
 /-- **A closed job never comes back,** and nothing appears that was not submitted. -/
-theorem step_closed (L : Nat) (s : State ι) (e : Event ι) {j : Nat} (hn : j < s.next) (hj : j ∉ s.ids) :
+theorem step_closed (L : Nat → Nat) (s : State ι) (e : Event ι) {j : Nat} (hn : j < s.next) (hj : j ∉ s.ids) :
     j < (step L s e).next ∧ j ∉ (step L s e).ids := by
   cases e <;> grind [step, doSubmit, doCancel, doJoin, doLeave, doRenew, doPlace, doComplete, doFail, doTick,
     doAway, redate, evict, State.ids, doCancel_ids, evict_ids, redate_ids, doPlace_ids, doComplete_ids]
@@ -455,7 +459,7 @@ theorem never_on_node_lacking {s : State ι} (h : Inv s) {nd : Node ι} (hnd : n
   omega
 
 /-- **Forgetting a machine never takes a job back,** so none can start again while it still runs there. -/
-theorem leave_keeps_work (L : Nat) (s : State ι) (n : Nat) :
+theorem leave_keeps_work (L : Nat → Nat) (s : State ι) (n : Nat) :
     (step L s (.leave n)).alloc = s.alloc ∧ (step L s (.leave n)).queue = s.queue := by
   simp only [step]; split
   · simp
@@ -486,7 +490,7 @@ theorem evict_requeues (s : State ι) (pred : Alloc ι → Bool) {a : Alloc ι} 
 /-- **A crashed job is recovered even though its machine stays healthy.** However many heartbeats
 arrive, from any machines, if none of them lists this attempt then the job is back in the queue at
 the first tick past its deadline. -/
-theorem unlisted_job_recovered (L : Nat) {a : Alloc ι} {p : Part ι} (hp : p ∈ a.parts)
+theorem unlisted_job_recovered (L : Nat → Nat) {a : Alloc ι} {p : Part ι} (hp : p ∈ a.parts)
     (beats : List (Nat × List (Nat × Nat))) {s : State ι} (ha : a ∈ s.alloc)
     (hb : ∀ b ∈ beats, (a.spec.id, a.spec.attempts) ∉ b.2) {now : Nat} (hc : s.clock < now)
     (hd : p.deadline ≤ now) :
@@ -498,9 +502,10 @@ theorem unlisted_job_recovered (L : Nat) {a : Alloc ι} {p : Part ι} (hp : p �
     simp [hb b (by simp)]
 
 /-- **A heartbeat renews what it lists,** so a job is not handed on while its machine still reports it. -/
-theorem listed_job_renewed (L : Nat) {s : State ι} {a : Alloc ι} (ha : a ∈ s.alloc) (nid : Nat)
+theorem listed_job_renewed (L : Nat → Nat) {s : State ι} {a : Alloc ι} (ha : a ∈ s.alloc) (nid : Nat)
     {held : List (Nat × Nat)} (hh : (a.spec.id, a.spec.attempts) ∈ held) :
-    { a with parts := a.parts.map fun p => { p with deadline := if p.node = nid then s.clock + L else p.deadline } }
+    { a with parts := a.parts.map fun p =>
+        { p with deadline := if p.node = nid then max p.deadline (s.clock + L (s.clock - a.since)) else p.deadline } }
       ∈ (doRenew L s nid held).alloc :=
   List.mem_map.mpr ⟨a, ha, by simp [hh]⟩
 
@@ -520,10 +525,10 @@ def Fits (s : State ι) (q : Spec ι) (nd : Node ι) : Prop :=
 instance (s : State ι) (q : Spec ι) (nd : Node ι) : Decidable (Fits s q nd) :=
   inferInstanceAs (Decidable (Res.le _ _))
 
-def placeOn (L : Nat) (s : State ι) (q : Spec ι) (n : Nat) : State ι := doPlace L s q.id [(n, need q)]
+def placeOn (L : Nat → Nat) (s : State ι) (q : Spec ι) (n : Nat) : State ι := doPlace L s q.id [(n, need q)]
 
 /-- Try machines in the given order until one takes job `q`. -/
-def tryJob (L : Nat) (q : Spec ι) : List Nat → State ι → State ι
+def tryJob (L : Nat → Nat) (q : Spec ι) : List Nat → State ι → State ι
   | [], s => s
   | n :: ns, s =>
     if q.id ∈ (placeOn L s q n).queue.map (·.id) then tryJob L q ns s else placeOn L s q n
@@ -532,19 +537,19 @@ theorem queue_unique {s : State ι} (h : Inv s) {a b : Spec ι} (ha : a ∈ s.qu
     (e : a.id = b.id) : a = b :=
   inj_of_nodup_map (·.id) (List.nodup_append.mp h.ids).1 ha hb e
 
-theorem doPlace_mono (L : Nat) (s : State ι) (j : Nat) (sp : List (Nat × Res ι)) :
+theorem doPlace_mono (L : Nat → Nat) (s : State ι) (j : Nat) (sp : List (Nat × Res ι)) :
     (doPlace L s j sp).nodes = s.nodes ∧ (doPlace L s j sp).queue.Sublist s.queue ∧
     s.alloc.Sublist (doPlace L s j sp).alloc := by grind [doPlace]
 
 /-- **A placement that fits is always accepted.** -/
-theorem placeOn_accepts (L : Nat) {s : State ι} (h : Inv s) {q : Spec ι} (hq : q ∈ s.queue)
+theorem placeOn_accepts (L : Nat → Nat) {s : State ι} (h : Inv s) {q : Spec ι} (hq : q ∈ s.queue)
     {nd : Node ι} (hnd : nd ∈ s.nodes) (hup : nd.mode = Mode.up) (hfit : Fits s q nd) :
     q.id ∉ (placeOn L s q nd.id).queue.map (·.id) := by
   unfold placeOn doPlace; split
   · grind
   · rename_i sp htake
     obtain rfl : sp = q := by grind [queue_unique]
-    have hadm : Admissible s (mkAlloc sp (s.clock + L) [(nd.id, need sp)]) := by
+    have hadm : Admissible s (mkAlloc L s.clock sp [(nd.id, need sp)]) := by
       refine ⟨rfl, fun i => Nat.le_max_left _ _, ?_, ?_, fun m hm => ?_⟩
       · simp [mkAlloc, need, Res.le, Res.max, Nat.le_max_right]
       · simpa [mkAlloc] using ⟨nd, hnd, rfl, hup⟩
@@ -555,12 +560,12 @@ theorem placeOn_accepts (L : Nat) {s : State ι} (h : Inv s) {q : Spec ι} (hq :
     have := ((find_perm htake).map (·.id)).nodup_iff.mp (List.nodup_append.mp h.ids).1
     grind
 
-theorem tryJob_mono (L : Nat) (q : Spec ι) (ns : List Nat) (s : State ι) :
+theorem tryJob_mono (L : Nat → Nat) (q : Spec ι) (ns : List Nat) (s : State ι) :
     (tryJob L q ns s).nodes = s.nodes ∧ (tryJob L q ns s).queue.Sublist s.queue ∧
     s.alloc.Sublist (tryJob L q ns s).alloc := by
   induction ns with grind [tryJob, placeOn, doPlace_mono]
 
-theorem tryJob_inv (L : Nat) (hL : 0 < L) (q : Spec ι) (ns : List Nat) {s : State ι} (h : Inv s) :
+theorem tryJob_inv (L : Nat → Nat) (hL : ∀ t, 0 < L t) (q : Spec ι) (ns : List Nat) {s : State ι} (h : Inv s) :
     Inv (tryJob L q ns s) := by
   induction ns with grind [tryJob, placeOn, doPlace_inv]
 
@@ -568,7 +573,7 @@ theorem Fits.anti {s s' : State ι} {q : Spec ι} {nd : Node ι} (ha : s.alloc.S
     (h : Fits s' q nd) : Fits s q nd :=
   Res.le_trans (Res.add_le_add (Res.le_refl _) (load_sublist _ ha)) h
 
-theorem tryJob_blocked (L : Nat) (q : Spec ι) {s : State ι} (h : Inv s) (ns : List Nat)
+theorem tryJob_blocked (L : Nat → Nat) (q : Spec ι) {s : State ι} (h : Inv s) (ns : List Nat)
     (hq : q ∈ (tryJob L q ns s).queue) :
     ∀ nd ∈ s.nodes, nd.id ∈ ns → nd.mode = Mode.up → ¬ Fits (tryJob L q ns s) q nd := by
   induction ns with grind [tryJob, placeOn_accepts, tryJob_mono, Fits.anti]

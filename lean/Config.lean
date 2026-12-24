@@ -19,10 +19,13 @@ def ram : Kind := ⟨kinds.idxOf "ram_mb", by decide⟩
 def vram : Kind := ⟨kinds.idxOf "vram_mb", by decide⟩
 
 -- All times in milliseconds.
-/-- A worker that has gone this long without a heartbeat reply kills its own jobs. -/
-def workerLease : Nat := 30 * 60 * 1000
+/-- A worker that has gone this long without a heartbeat reply kills its own jobs, however long they have run. -/
+def longestLease : Nat := 30 * 60 * 1000
 /-- Extra time the coordinator waits before handing the job to someone else. -/
 def extraWait : Nat := 2 * 60 * 1000
+/-- Waiting for a machine that is cut off can save as much work as the job has done there, so it lasts that long.
+Less than the extra wait would save little of the time until the job starts elsewhere. -/
+def workerLease (age : Nat) : Nat := max extraWait (min age longestLease)
 /-- Longest time from a worker deciding to stop a job until the process is gone. -/
 def stopTime : Nat := 30 * 1000
 /-- Time between heartbeats, and the longest one may take to arrive. -/
@@ -33,20 +36,22 @@ def drift : Nat := 10000
 
 /-- The coordinator asks for something at every heartbeat, so if this passed without, it was away. A shorter
 absence leaves every lease enough time. -/
-def away : Nat := workerLease / 2
+def away : Nat := extraWait / 2
 
 /-- What the kernel uses. Nothing else should pass a lease length to `Caribou.step`. -/
-def coordinatorLease : Nat := workerLease + extraWait
+def coordinatorLease (age : Nat) : Nat := workerLease age + extraWait
 
-theorem lease_pos : 0 < coordinatorLease := by decide
+theorem lease_pos (age : Nat) : 0 < coordinatorLease age := by
+  simp only [coordinatorLease, extraWait]; omega
 
 /-- Safe: the old copy is dead before the job is handed on (`Lease.lease_safe`). -/
-theorem handover_safe :
-    Lease.MarginOK 1000000 (1000000 - drift) (1000000 + drift) workerLease
-      (coordinatorLease - workerLease) stopTime := by
-  decide
+theorem handover_safe (age : Nat) :
+    Lease.MarginOK 1000000 (1000000 - drift) (1000000 + drift) (workerLease age)
+      (coordinatorLease age - workerLease age) stopTime := by
+  simp only [Lease.MarginOK, coordinatorLease, workerLease, extraWait, longestLease, drift, stopTime]; omega
 
 /-- Live: a healthy machine is not evicted. -/
-theorem heartbeat_in_time : heartbeat + heartbeatDelay < workerLease := by decide
+theorem heartbeat_in_time (age : Nat) : heartbeat + heartbeatDelay < workerLease age := by
+  simp only [workerLease, heartbeat, heartbeatDelay, extraWait]; omega
 
 end Config

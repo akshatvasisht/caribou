@@ -6,14 +6,14 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 JAR = os.path.abspath(os.environ.get("JAR", os.path.join(HERE, "tla2tools.jar")))
 
-def tlc(module, spec, check, nodes=2, jobs=1, parts=1, tok=2, worker=1, coord=2, symm=True, without=None, joins=2, faults=("crash",), busy=None):
+def tlc(module, spec, check, nodes=2, jobs=1, parts=1, tok=2, short=1, worker=2, coord=3, symm=True, without=None, joins=2, faults=("crash",), busy=None):
     ns, js = (["%s%d" % (c, i) for i in range(1, k + 1)] for c, k in (("n", nodes), ("j", jobs)))
     rules = ", ".join(f'"{r}"' for r in RULES if r != without)
     happen = ", ".join(f'"{f}"' for f in faults)
     wire = f"MaxJoin = {joins} Rules = {{{rules}}} Faults = {{{happen}}} Busy = {{{', '.join(ns[:busy])}}}" if module == "Wire" else ""
     cfg = f"""CONSTANTS Nodes = {{{', '.join(ns)}}} Jobs = {{{', '.join(js)}}}
   {' '.join(f'{x} = {x}' for x in ns + js)}
-  WorkerLease = {worker} CoordLease = {coord} MaxTok = {tok} MaxParts = {parts} {wire}
+  ShortLease = {short} WorkerLease = {worker} CoordLease = {coord} MaxTok = {tok} MaxParts = {parts} {wire}
 SPECIFICATION {spec}
 {check}
 CHECK_DEADLOCK FALSE
@@ -32,14 +32,14 @@ CHECK_DEADLOCK FALSE
     states = [l for l in out.splitlines() if "distinct states found" in l]
     return violated, states[-1] if states else ""
 
-RULES = ("numbered", "from send", "listed", "ended", "stopped first")
+RULES = ("numbered", "from send", "listed", "ended", "stopped first", "never shorter")
 SAFE, LIVE = "INVARIANT Safety", "PROPERTY NeverStranded"
 MUST_HOLD = [
     ("safety, two jobs, whole machines", dict(jobs=2)),
     ("safety, two jobs, split jobs", dict(jobs=2, parts=2)),
     ("safety, three machines", dict(nodes=3, parts=1)),
     ("safety, three machines, split jobs", dict(nodes=3, parts=2)),
-    ("safety, two jobs, longer leases", dict(jobs=2, worker=2, coord=3)),
+    ("safety, two jobs, longer leases", dict(jobs=2, worker=3, coord=4)),
     ("nothing stranded, whole machines", dict(spec="Fair", check=LIVE, symm=False)),
     ("nothing stranded, split jobs", dict(spec="Fair", check=LIVE, symm=False, parts=2)),
     ("safety, requests and replies lost, late or repeated", dict(module="Wire", spec="WSpec")),
@@ -58,6 +58,7 @@ MUST_FAIL = [
     ("late join accepted", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="numbered")),
     ("lease timed from the reply", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="from send")),
     ("started before a heartbeat listed it", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="listed")),
+    ("a later lease ends earlier", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="never shorter", worker=3, coord=4, tok=1, joins=1)),
     ("an ended attempt started again", dict(module="Wire", spec="WSpec", check="INVARIANT StartOnce", without="ended")),
     ("late 'owner has left' accepted", dict(module="Wire", spec="WSpec", check="INVARIANT OwnerFirst", without="numbered", faults=("owner",))),
     ("owner's join sent before jobs stop", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="stopped first", faults=("owner",))),

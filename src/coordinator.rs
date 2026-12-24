@@ -628,8 +628,7 @@ impl Coordinator {
     }
 
     fn renew(&mut self, renew: Renew) -> Res<InPool<Assigned>> {
-        let node = self.heard_from(&renew.worker)?;
-        let Some(node) = node.filter(|_| renew.lease == self.config.worker_lease) else {
+        let Some(node) = self.heard_from(&renew.worker)? else {
             return Ok(None);
         };
         let running = renew.running;
@@ -735,6 +734,7 @@ impl Coordinator {
 
     fn assigned(&self, node: i64) -> Res<Vec<Order>> {
         let mut orders = Vec::new();
+        let taken = self.state.clock + self.config.coordinator_lease - self.config.worker_lease;
         for alloc in self.on(Some(node)) {
             let (job, attempt) = alloc.attempt();
             let (command, part, project, source): (String, _, String, Option<String>) =
@@ -746,6 +746,7 @@ impl Coordinator {
             orders.push(Order {
                 job,
                 attempt,
+                lease: alloc.parts[0].deadline.saturating_sub(taken),
                 command: command_of(&command, part)?,
                 project,
                 source: source.map(|s| serde_json::from_str(&s)).transpose()?,

@@ -11,8 +11,13 @@
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 
-CONSTANTS Nodes, Jobs, WorkerLease, CoordLease, MaxTok, MaxParts
-ASSUME WorkerLease >= 1
+CONSTANTS Nodes, Jobs, ShortLease, WorkerLease, CoordLease, MaxTok, MaxParts
+ASSUME 1 <= ShortLease /\ ShortLease <= WorkerLease
+
+\* Any length each time. The kernel takes as long as the attempt has run, within these limits.
+Lease == [Jobs -> ShortLease..WorkerLease]
+Margin == CoordLease - WorkerLease
+Max(a, b) == IF a > b THEN a ELSE b
 
 None == MaxTok + 1               \* "nothing running"
 Tok  == 0..MaxTok
@@ -70,7 +75,7 @@ Place(j, S) ==
   /\ \A n \in S : open[n] /\ On(n) = {}
   /\ phase' = [phase EXCEPT ![j] = "running"]
   /\ loc' = [loc EXCEPT ![j] = S]
-  /\ dl' = [dl EXCEPT ![j] = [n \in Nodes |-> IF n \in S THEN CoordLease ELSE 0]]
+  /\ dl' = [dl EXCEPT ![j] = [n \in Nodes |-> IF n \in S THEN ShortLease + Margin ELSE 0]]
   /\ UNCHANGED <<mach, boot, open, tok, run, wl, reps>>
 
 Expire(j) ==
@@ -101,12 +106,12 @@ Leave(n) ==
 \* for what the worker actually has: what it runs, and what finished there and waits to be reported.
 Heartbeat(n) ==
   /\ mach[n] = "up" /\ ~boot[n] /\ open[n]
-  /\ \E Crashed \in SUBSET {j \in On(n) : ~Current(j, n)} :   \* not running, and it stays that way
+  /\ \E Crashed \in SUBSET {j \in On(n) : ~Current(j, n)}, lease \in Lease :   \* not running, and it stays that way
        /\ {j \in On(n) : ended[j][n]} \subseteq Crashed
        /\ LET has == On(n) \ Crashed IN
           /\ run' = [j \in Jobs |-> [run[j] EXCEPT ![n] = IF j \in has THEN tok[j] ELSE None]]
-          /\ wl'  = [j \in Jobs |-> [wl[j]  EXCEPT ![n] = IF j \in has THEN WorkerLease ELSE 0]]
-          /\ dl'  = [j \in Jobs |-> [dl[j]  EXCEPT ![n] = IF j \in has \cup Unreported(n) THEN CoordLease ELSE @]]
+          /\ wl'  = [j \in Jobs |-> [wl[j]  EXCEPT ![n] = IF j \in has THEN Max(wl[j][n], lease[j]) ELSE 0]]
+          /\ dl'  = [j \in Jobs |-> [dl[j]  EXCEPT ![n] = IF j \in has \cup Unreported(n) THEN Max(@, lease[j] + Margin) ELSE @]]
   /\ UNCHANGED <<mach, boot, open, phase, loc, tok, reps>>
 
 Unknown(n) ==      \* the reply says the machine is not in the pool, so the worker stops all and joins
