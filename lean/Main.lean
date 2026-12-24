@@ -104,9 +104,13 @@ def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind ×
     (.mkObj [("type", "renew"), ("node", 1), ("running", toJson [(7, 0)])])).toOption.map fun r =>
       r.1.alloc.flatMap (·.parts.map (·.deadline))) = some [5 + coordinatorLease 3]
 
+-- The program refuses a kernel that was built from other rules than its own copy of these files.
+def source : String :=
+  (include_str "Kernel.lean") ++ (include_str "Order.lean") ++ (include_str "Config.lean") ++ (include_str "Main.lean")
+
 def handle (j : Json) : Except String Json := do
   if let .ok _ := j.getObjVal? "config" then
-    return .mkObj [("workerLease", toJson longestLease), ("coordinatorLease", toJson (longestLease + extraWait)),
+    return .mkObj [("source", source), ("workerLease", toJson longestLease), ("coordinatorLease", toJson (longestLease + extraWait)),
       ("stopTime", toJson stopTime), ("heartbeat", toJson heartbeat)]
   let before : State Kind ← get j "state"
   let (now, told) ← apply (← get j "now") before (← j.getObjVal? "event")

@@ -1242,6 +1242,19 @@ fn long_commands_run_and_one_that_is_too_long_is_refused() {
 }
 
 #[test]
+fn a_kernel_from_another_version_is_refused() {
+    let mut pool = Pool::coordinator(&[], 1);
+    pool.kill_coordinator();
+    let changed = pool.fake(
+        "kernel",
+        "read -r line; echo '{\"source\": \"other rules\"}'",
+    );
+    pool.set("kernel", changed.to_str().into());
+    let (code, _, said) = result(&mut pool.command(&["coordinator", "here"]));
+    assert!(code == 125 && said.contains("another version"), "{said}");
+}
+
+#[test]
 fn a_worker_that_could_hang_past_its_lease_runs_nothing() {
     let pool = Pool::coordinator(&[json!({})], 30);
     pool.set("restart_after_silent_seconds", 3600.into());

@@ -206,6 +206,13 @@ pub enum Why {
     Shut(Vec<(i64, Shut)>),
 }
 
+const SOURCE: &str = concat!(
+    include_str!("../lean/Kernel.lean"),
+    include_str!("../lean/Order.lean"),
+    include_str!("../lean/Config.lean"),
+    include_str!("../lean/Main.lean")
+);
+
 pub struct Kernel {
     path: PathBuf,
     process: Option<(Child, BufReader<UnixStream>)>,
@@ -219,8 +226,17 @@ impl Kernel {
         }
     }
 
+    /// A kernel from another version could refuse every job, or go by other rules.
     pub fn config(&mut self) -> Res<Config> {
-        self.ask(&serde_json::json!({"config": true}))
+        let reply: Value = self.ask(&serde_json::json!({"config": true}))?;
+        if reply["source"] != SOURCE {
+            return Err(format!(
+                "{} is from another version than this program: build and install both again",
+                self.path.display()
+            )
+            .into());
+        }
+        Ok(serde_json::from_value(reply)?)
     }
 
     pub fn step(&mut self, now: u64, state: &State, event: &Event) -> Res<Decision> {
