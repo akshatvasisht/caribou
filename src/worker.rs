@@ -1,3 +1,4 @@
+use crate::code;
 use crate::folder;
 use crate::machine::{
     can_read, disk_free_mb, largest_gpu_mb, machine_time, memory_mb, owner_is_here,
@@ -8,10 +9,12 @@ use crate::protocol::{
 };
 use crate::runner::{Errand, Outcome, Scope};
 use crate::service::{self, running_units, still_alive, systemctl, tell_systemd};
-use crate::wire::{self, MB, OUTPUT_BYTES, Refused, Res, SECOND_MS, Settings, Stamp};
+use crate::wire::{
+    self, MB, OUTPUT_BYTES, Refused, Res, SECOND_MS, SETTINGS_VARIABLE, Settings, Stamp,
+};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -43,8 +46,11 @@ struct Worker {
     joined_with_owner: bool,
     ended: HashSet<Attempt>,
     sent: HashMap<Attempt, u64>,
+    /// Halved each time one is not answered, since a slow link must pass it before the request times out.
+    piece: u64,
     reports: VecDeque<(Attempt, Ending)>,
     refused: bool,
+    unanswered: bool,
 }
 
 enum Trouble {
@@ -133,11 +139,18 @@ impl Worker {
     }
 
     /// Any refusal is taken for no answer, so the request is sent again.
-    fn ask<T, A: Ask<Reply = InPool<T>>>(&self, request: &A) -> Result<T, Trouble> {
-        match wire::call(&self.settings, request) {
-            Ok(InPool::No { .. }) => Err(Trouble::Rejoin),
-            Ok(InPool::Yes(reply)) => Ok(reply),
-            Err(_) => Err(Trouble::NoAnswer),
+    fn ask<T, A: Ask<Reply = InPool<T>>>(&mut self, request: &A) -> Result<T, Trouble> {
+        let said = wire::call(&self.settings, request).map_err(|e| {
+            wire::say_once(
+                &mut self.unanswered,
+                &format!("no answer, still trying: {e}"),
+            );
+            Trouble::NoAnswer
+        })?;
+        self.unanswered = false;
+        match said {
+            InPool::No { .. } => Err(Trouble::Rejoin),
+            InPool::Yes(reply) => Ok(reply),
         }
     }
 
@@ -215,25 +228,37 @@ impl Worker {
         Ok(())
     }
 
+    fn copies(&self) -> PathBuf {
+        self.dir.join("copies")
+    }
+
+    /// Those that no job is using, with the one used longest ago first.
+    fn unused_copies(&self) -> Res<Vec<PathBuf>> {
+        let mut copies = folder::entries(&self.copies())?;
+        copies.retain(|copy| !self.running.values().any(|(_, used)| used == copy));
+        let used = |copy: &PathBuf| {
+            copy.join("project")
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+        };
+        copies.sort_by_cached_key(used);
+        Ok(copies)
+    }
+
     fn free_copy(&self, project: &str) -> Res<PathBuf> {
-        let root = self.dir.join("copies");
-        std::fs::create_dir_all(&root)?;
-        let unused_days = self.settings.keep_unused_copies_days;
-        let mut best: Option<(SystemTime, PathBuf)> = None;
-        for copy in folder::entries(&root)? {
-            if self.running.values().any(|(_, used)| *used == copy) {
-                continue;
-            }
+        let root = self.copies();
+        let mut last = None;
+        for copy in self.unused_copies()? {
             let label = copy.join("project");
-            if older_than(&label, unused_days, self.scale) {
+            if older_than(&label, self.settings.keep_unused_copies_days, self.scale) {
                 self.throw_away(Some(&copy))?;
             } else if std::fs::read_to_string(&label).is_ok_and(|p| p == project) {
-                let used = label.metadata()?.modified()?;
-                best = best.max(Some((used, copy)));
+                last = Some(copy);
             }
         }
-        let copy = match best {
-            Some((_, copy)) => copy,
+        let copy = match last {
+            Some(copy) => copy,
             None => (0..)
                 .map(|n| root.join(n.to_string()))
                 .find(|path| !path.exists())
@@ -298,6 +323,7 @@ impl Worker {
             .arg("job")
             .arg(self.file(attempt, "order"))
             .arg(self.file(attempt, "report"))
+            .env(SETTINGS_VARIABLE, &self.settings.file)
             .env("CARIBOU_JOB", attempt.0.to_string())
             .env("CARIBOU_ATTEMPT", attempt.1.to_string())
             .stdin(Stdio::null())
@@ -307,11 +333,20 @@ impl Worker {
             .spawn()?;
         println!("job {} attempt {}: started", attempt.0, attempt.1);
         self.running.insert(attempt, (child, copy));
+        let most = self.settings.largest_transfer_mb * MB;
         let writing = std::thread::spawn(move || {
-            if let Err(e) = std::io::copy(&mut output, &mut log) {
+            let kept = std::io::copy(&mut (&mut output).take(most), &mut log);
+            let said = match kept {
+                Ok(kept) if kept == most => writeln!(
+                    log,
+                    "\ncaribou: the output is over {most} bytes, so the rest is not kept"
+                ),
+                kept => kept.map(drop),
+            };
+            if let Err(e) = said {
                 println!("job {} attempt {}: output lost: {e}", attempt.0, attempt.1);
-                let _ = std::io::copy(&mut output, &mut std::io::sink());
             }
+            let _ = std::io::copy(&mut output, &mut std::io::sink());
         });
         self.writing.insert(attempt, writing);
         Ok(())
@@ -323,7 +358,7 @@ impl Worker {
         let mut bytes = Vec::new();
         if let Ok(mut file) = File::open(self.log(attempt)) {
             let read = file.seek(SeekFrom::Start(at));
-            if let Err(e) = read.and_then(|_| file.take(OUTPUT_BYTES).read_to_end(&mut bytes)) {
+            if let Err(e) = read.and_then(|_| file.take(self.piece).read_to_end(&mut bytes)) {
                 println!(
                     "job {} attempt {}: output not read: {e}",
                     attempt.0, attempt.1
@@ -342,7 +377,12 @@ impl Worker {
             at,
             text,
         };
-        self.refused = self.ask(&output)?.later;
+        let stored = self.ask(&output);
+        self.piece = match stored {
+            Err(Trouble::NoAnswer) => (self.piece / 2).max(1),
+            _ => (self.piece * 2).min(OUTPUT_BYTES),
+        };
+        self.refused = stored?.later;
         if self.refused {
             return Ok(false);
         }
@@ -486,9 +526,13 @@ impl Worker {
                     self.joined_with_owner = owner;
                     let note = if owner { ", its owner is here" } else { "" };
                     println!("worker {} joined{note}", self.name);
-                    return Ok(());
+                    return tell_systemd("READY=1\nSTATUS=and joined");
                 }
-                Err(e) => wire::say_once(&mut told, &format!("waiting to join: {e}")),
+                Err(e) => {
+                    let why = format!("waiting to join: {e}");
+                    wire::say_once(&mut told, &why);
+                    tell_systemd(&format!("READY=1\nSTATUS=and {why}"))?;
+                }
             }
             self.wait_to_retry();
         }
@@ -509,12 +553,12 @@ impl Worker {
     /// The heartbeat goes first when it is due, as output may be too much for a slow link.
     fn talk(&mut self) -> Result<(), Trouble> {
         self.heartbeat()?;
+        self.send_reports()?;
         for attempt in self.running.keys().copied().collect::<Vec<_>>() {
             if !self.refused {
                 self.send_output(attempt)?;
             }
         }
-        self.send_reports()?;
         self.heartbeat()
     }
 
@@ -565,6 +609,12 @@ impl Worker {
                 ram_for_jobs_mb: memory_mb("MemAvailable:")? + jobs.sum::<u64>() / MB,
                 disk_free_mb: free,
             });
+            if free < self.settings.disk_reserve_mb
+                && let Some(copy) = self.unused_copies()?.first()
+            {
+                println!("only {free} MB of disk is free, so an unused copy is deleted");
+                self.throw_away(Some(copy))?;
+            }
         }
         self.measured = Some((Stamp::now()?, (busy, total)));
         Ok(())
@@ -586,6 +636,7 @@ impl Worker {
         let held = self.running.keys().chain(self.ready.keys()).chain(waiting);
         let renew = Renew {
             worker: self.name.clone(),
+            lease: self.config.worker_lease,
             running: held.copied().collect(),
             load: self.load.clone(),
         };
@@ -653,6 +704,35 @@ impl Worker {
     }
 }
 
+/// systemd runs this when the worker has ended. If someone stopped it, its jobs can start elsewhere at once
+/// and need not wait for the lease to end.
+pub fn goodbye(settings: &Settings, name: &str) -> Res<()> {
+    if std::env::var("SERVICE_RESULT").as_deref() != Ok("success") {
+        return Ok(());
+    }
+    Worker::stop_units(&[format!("caribou-{name}-*.scope")], Vec::new())?;
+    let mut request = Join {
+        worker: name.into(),
+        joins: 0,
+        capacity: capacity(settings, name)?,
+        mode: Mode::OwnerBusy,
+    };
+    while let Joined::Again { joins } = wire::call(settings, &request)? {
+        request.joins = joins;
+    }
+    Ok(())
+}
+
+/// Jobs read the settings their worker started with, so that a mistake in the file fails none of them.
+fn keep_settings(settings: &Settings, dir: &Path) -> Res<Settings> {
+    let file = dir.join("settings.json");
+    std::fs::copy(&settings.file, &file)?;
+    Ok(Settings {
+        file,
+        ..settings.clone()
+    })
+}
+
 pub fn run(settings: &Settings, name: &str) -> Res<()> {
     if name.is_empty()
         || !name
@@ -661,22 +741,29 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
     {
         return Err("a worker name may only have lowercase letters, digits and _".into());
     }
+    code::check_git()?;
     let unit = worker_unit(name);
     if !std::fs::read_to_string("/proc/self/cgroup")?
         .trim_end()
         .ends_with(&format!("/{unit}"))
     {
-        return service::start(settings, &unit, &["worker", name], &[]);
+        let me = std::env::current_exe()?;
+        let last = format!(
+            "--property=ExecStopPost=\"{}\" goodbye {name}",
+            me.display()
+        );
+        return service::start(settings, &unit, &["worker", name], &[&last]);
     }
     let dir = settings.data.join(name);
     folder::make_private(&dir)?;
-    tell_systemd("READY=1")?;
-    let owner = first_look(settings, name)?;
+    std::fs::create_dir_all(dir.join("copies"))?;
+    let settings = keep_settings(settings, &dir)?;
+    let owner = first_look(&settings, name)?;
     Worker {
         name: name.into(),
-        settings: settings.clone(),
         dir,
         scale: settings.time_scale.get(),
+        settings,
         config: Config::default(),
         lease: Stamp::now()?,
         last_beat: None,
@@ -690,8 +777,10 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
         measured: None,
         ended: HashSet::new(),
         sent: HashMap::new(),
+        piece: OUTPUT_BYTES,
         reports: VecDeque::new(),
         refused: false,
+        unanswered: false,
     }
     .work()
 }

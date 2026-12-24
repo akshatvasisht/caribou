@@ -107,9 +107,13 @@ fn submit(settings: &Settings, args: &[String]) -> Res<(i64, String)> {
 }
 
 fn bring_back(settings: &Settings, job: &Job) -> Res<()> {
-    let (Some(commit), Some(source), false) = (&job.result, &job.source, job.delivered) else {
+    let (Some(commit), Some(source)) = (&job.result, &job.source) else {
         return Ok(());
     };
+    if job.delivered {
+        eprintln!("caribou: the results were brought back before");
+        return Ok(());
+    }
     let mut top = source.top.clone();
     if !top.exists() {
         let here = std::env::current_dir()?;
@@ -318,6 +322,9 @@ fn main() {
             coordinator::run(&settings).map(|_| 0)
         }
         Some("coordinator") => coordinator::start(&settings).map(|_| 0),
+        Some("goodbye") => {
+            worker::goodbye(&settings, args.get(1).map_or("", String::as_str)).map(|_| 0)
+        }
         Some("worker") => worker::run(&settings, args.get(1).map_or("", String::as_str)).map(|_| 0),
         _ => Err(USAGE.into()),
     });

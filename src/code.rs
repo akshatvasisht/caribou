@@ -334,12 +334,15 @@ pub fn snapshot(
     out: &[String],
     resume: &[String],
 ) -> Res<(Option<Source>, Vec<String>)> {
-    let Ok(top) = at(folder).run(&["rev-parse", "--show-toplevel"]) else {
-        if out.is_empty() && resume.is_empty() {
+    let top = match top(folder) {
+        Ok(top) => top,
+        Err(e) if folder.ancestors().any(|f| f.join(".git").exists()) => return Err(e),
+        Err(_) if out.is_empty() && resume.is_empty() => {
             return Ok((None, sort_out(settings, None, folder, reads)?.1));
         }
-        return Err("--out and --resume need a project that is in Git".into());
+        Err(_) => return Err("--out and --resume need a project that is in Git".into()),
     };
+    check_git()?;
     let top_path = Path::new(&top);
     let named = |paths: &[String], flag| -> Res<Vec<String>> {
         paths
@@ -369,7 +372,7 @@ pub fn snapshot(
         commit,
         tree,
         folder: at(folder).run(&["rev-parse", "--show-prefix"])?,
-        top: top.into(),
+        top,
         out,
         resume,
     };
@@ -377,16 +380,18 @@ pub fn snapshot(
 }
 
 /// Files that Git ignores stay, as they hold packages and build caches. Those where the results go do not, or
-/// an earlier job's results would come back with this one's.
+/// an earlier job's results would come back with this one's. Git fetches again what no branch leads to. A
+/// clean-up in the background would be stopped with the job, and leave more behind each time.
 pub fn check_out(settings: &Settings, folder: &Path, source: &Source) -> Res<()> {
     let commit = &source.commit;
     std::fs::create_dir_all(folder)?;
     let git = at(folder);
     git.run(&["init", "--quiet"])?;
+    git.run(&["config", "gc.autoDetach", "false"])?;
     git.fetch(settings, commit, "code")?;
     let (off, _) = filters(&git);
     let off: Vec<&str> = off.iter().map(String::as_str).collect();
-    let args = ["checkout", "--quiet", "--force", "--detach", commit];
+    let args = ["checkout", "--quiet", "--force", "-B", "caribou", commit];
     git.run(&[&off[..], &args].concat())?;
     git.run(&["clean", "-ffd", "--quiet"])?;
     if !source.out.is_empty() {
@@ -395,6 +400,13 @@ pub fn check_out(settings: &Settings, folder: &Path, source: &Source) -> Res<()>
         git.run(&clean.into_iter().chain(out).collect::<Vec<_>>())?;
     }
     Ok(())
+}
+
+/// Older versions cannot leave attributes out, and would be found out only when a job's results are saved.
+pub fn check_git() -> Res<()> {
+    let found = at(Path::new("/")).run(&["--attr-source=HEAD", "version"]);
+    let why = |e| format!("Caribou needs Git 2.41 or newer: {e}");
+    Ok(found.map(drop).map_err(why)?)
 }
 
 /// Reads no attributes, so that results arrive exactly as they were made.
@@ -579,6 +591,10 @@ pub fn connect(settings: &Settings, service: &str) -> Res<()> {
     Ok(())
 }
 
+/// Git leaves out only what was committed. With `--shallow` it leaves out everything the machine already has.
+const LEAVE_OUT_MORE: &str =
+    r#"uploadpack.packObjectsHook=f() { shift 2; git pack-objects --shallow "$@"; }; f"#;
+
 /// Git refuses what is larger than the room there is. It takes 0 for no limit.
 pub fn serve(store: &Path, service: &str, room: u64, input: BufReader<TcpStream>) -> Res<()> {
     if !["upload-pack", "receive-pack"].contains(&service) {
@@ -590,6 +606,7 @@ pub fn serve(store: &Path, service: &str, room: u64, input: BufReader<TcpStream>
     let mut child = Command::new("git")
         .arg("-c")
         .arg(format!("receive.maxInputSize={}", room.max(1)))
+        .args(["-c", LEAVE_OUT_MORE])
         .arg(service)
         .arg(store)
         .stdin(Stdio::piped())

@@ -186,10 +186,22 @@ pub fn text_to_bytes(text: &str) -> Vec<u8> {
     text.chars().map(|c| c as u8).collect()
 }
 
+pub fn fingerprint(text: &str) -> i32 {
+    let mix = |sum: i32, byte| sum.wrapping_mul(31).wrapping_add(i32::from(byte));
+    text.bytes().fold(1, mix)
+}
+
+/// Another version could take a message for something else, or not understand the reply to one that counted.
+fn version() -> Value {
+    fingerprint(include_str!("protocol.rs")).into()
+}
+
 pub fn read_request(input: &mut impl BufRead) -> Res<Request> {
-    Ok(serde_json::from_value(read_message(
-        &mut input.take(LONGEST_REQUEST),
-    )?)?)
+    let message = read_message(&mut input.take(LONGEST_REQUEST))?;
+    if message.get("version").is_some_and(|v| *v != version()) {
+        return Err("the coordinator runs another version of caribou than this machine".into());
+    }
+    Ok(serde_json::from_value(message)?)
 }
 
 fn read_message(input: &mut impl BufRead) -> Res<Value> {
@@ -207,7 +219,9 @@ fn write_line(mut stream: &TcpStream, message: &impl Serialize) -> Res<()> {
 }
 
 pub fn write_request(stream: &TcpStream, request: &Request) -> Res<()> {
-    write_line(stream, request)
+    let mut message = serde_json::to_value(request)?;
+    message["version"] = version();
+    write_line(stream, &message)
 }
 
 pub fn write_reply(stream: &TcpStream, reply: &impl Serialize) -> Res<()> {
@@ -316,5 +330,7 @@ mod tests {
         assert!(misspelt.is_some_and(|e| e.contains("missing field `job`")));
         assert!(refusal(r#"{"do": "cancel", "job": 1}"#).is_some());
         assert_eq!(refusal("{\"do\": \"cancel\", \"job\": 1}\n"), None);
+        let older = refusal("{\"do\": \"cancel\", \"job\": 1, \"version\": 1}\n");
+        assert!(older.is_some_and(|e| e.contains("another version")));
     }
 }

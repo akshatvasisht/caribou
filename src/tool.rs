@@ -12,6 +12,7 @@ pub const QUICK: Duration = Duration::from_secs(2);
 pub fn output(tool: &str, args: &[&str], limit: Duration) -> Res<Option<Output>> {
     let started = Command::new(tool)
         .args(args)
+        .env_remove("NOTIFY_SOCKET")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

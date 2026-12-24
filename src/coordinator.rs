@@ -73,7 +73,7 @@ fn how_it_ended(event: &Event) -> (&str, Option<&str>) {
         Event::Cancel { .. } => ("cancelled", None),
         Event::Fail { why, lost, .. } => (why, Some(if *lost { "lost" } else { "unknown" })),
         Event::Join { node } if node.mode == Mode::OwnerBusy => {
-            ("its machine's owner came back", None)
+            ("its machine's owner came back or stopped it", None)
         }
         _ => LOST,
     }
@@ -226,7 +226,7 @@ impl Coordinator {
         let changed = !self.state.same_but_for_the_clock(&next);
         if matches!(event, Event::Fill { .. }) {
             self.told = decision.told.unwrap_or_default();
-            if !changed {
+            if !changed && next.clock < self.state.clock + self.config.heartbeat {
                 return Ok(false);
             }
         }
@@ -324,11 +324,9 @@ impl Coordinator {
 
     fn facts(&self) -> Res<Facts> {
         let mut open = self.db.prepare(
-            "WITH mine AS (SELECT id, submitter, machine, submitted, placed, paths FROM jobs WHERE closed IS NULL)
-             SELECT id, dense_rank() OVER (ORDER BY mine.submitter), coalesce(last, 0), submitted, placed, machine, paths
-             FROM mine LEFT JOIN (SELECT submitter, max(closed) AS last FROM jobs
-               WHERE submitter IN (SELECT submitter FROM mine) GROUP BY submitter) AS theirs
-             ON theirs.submitter = mine.submitter ORDER BY id",
+            "SELECT id, dense_rank() OVER (ORDER BY submitter),
+               coalesce((SELECT max(closed) FROM jobs WHERE submitter = mine.submitter), 0), submitted, placed,
+               machine, paths FROM jobs AS mine WHERE closed IS NULL ORDER BY id",
         )?;
         let (mut asks, mut going) = (Vec::new(), Vec::new());
         let mut rows = open.query([])?;
@@ -470,7 +468,7 @@ impl Coordinator {
     /// booking more than any of them has would leave the job waiting for ever.
     fn used_before(&self, request: &Submit) -> Res<(Amounts, Option<Vec<i64>>)> {
         let mut query = self.db.prepare(
-            "SELECT max(peak_mb), CAST(max((cpu_ms + run_ms - 1) / max(run_ms, 1)) AS INTEGER), json_group_array(DISTINCT machine) FROM
+            "SELECT max(peak_mb), CAST(max((cpu_ms + run_ms - 1) / run_ms) AS INTEGER), json_group_array(DISTINCT machine) FROM
                (SELECT id FROM jobs WHERE project = ?1 AND command = ?2 ORDER BY id DESC LIMIT ?3)
              JOIN attempts ON job = id",
         )?;
@@ -669,7 +667,8 @@ impl Coordinator {
     }
 
     fn renew(&mut self, renew: Renew) -> Res<InPool<Assigned>> {
-        let Some(node) = self.heard_from(&renew.worker)? else {
+        let node = self.heard_from(&renew.worker)?;
+        let Some(node) = node.filter(|_| renew.lease == self.config.worker_lease) else {
             return Ok(InPool::No { join: true });
         };
         let running = renew.running;

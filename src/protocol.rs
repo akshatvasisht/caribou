@@ -231,6 +231,8 @@ pub struct Usage {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Renew {
     pub worker: String,
+    /// A worker learns the lease when it joins, and the kernel's may have changed since.
+    pub lease: u64,
     pub running: Vec<Attempt>,
     pub load: Option<Usage>,
 }

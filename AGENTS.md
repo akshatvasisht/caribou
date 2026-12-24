@@ -16,8 +16,8 @@ Priorities in order: recovery, a simple command, starting fast, correct placemen
 
 ## Checks
 
-Needs Rust, Lean, Python, and Java with `tla2tools.jar` for TLA+. Build the kernel before the Rust tests. Run the
-Rust tests with nothing else going on, since the other checks use every core and upset their timing.
+Needs Rust, Lean, Python, and Java with `tla2tools.jar`. Build the kernel before the Rust tests, and run those with
+nothing else going on, since the other checks use every core and upset their timing.
 
 ```
 (cd lean && lake build)
@@ -71,10 +71,9 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
 ## Worker rules
 
 1. **Start:** make sure none of this worker's jobs from before is still running, then send `join` with capacity read
-   from the machine. `join` takes back everything recorded on that machine. Job names include the worker's name, so
-   that workers sharing a machine never stop each other's jobs. Joins are numbered and the coordinator accepts only
-   the next one: a join delayed by the network would otherwise take back jobs that are running. Any new message that
-   takes jobs back needs the same.
+   from the machine. A process that cannot be killed keeps the machine out. `join` takes back everything recorded on
+   that machine. Joins are numbered and the coordinator accepts only the next one: a join delayed by the network would
+   otherwise take back jobs that are running. Any new message that takes jobs back needs the same.
 2. **Heartbeat:** send `renew` listing `[job, attempt]` for what is running, about to start, or ended and not yet
    reported. The reply lists what this machine should have, and is the only instruction there is. First stop
    everything not in it. Then start what is missing, but only once a heartbeat that listed it has been answered.
@@ -96,7 +95,8 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
     `ram_reserve_mb` free for the system.
 11. **Worker gone:** jobs stop when their worker dies or hangs, without waiting for the lease. systemd runs the
     worker, kills it if its main loop goes quiet for `restart_after_silent_seconds`, and restarts it. That limit plus
-    `Config.stopTime` must fit in the gap between the two leases.
+    `Config.stopTime` must fit in the gap between the two leases. If someone stopped the worker, systemd sends the
+    `join` of rule 6 for it once its jobs are gone, so that they can start elsewhere at once.
 12. **Output:** write each attempt's text to its own file and send new bytes with their position, so a repeat writes
     the same bytes to the same place. The rest goes before the attempt is reported. The coordinator keeps the only
     lasting copy.
@@ -129,13 +129,12 @@ One failure costs the smallest thing it can: a request before an attempt, an att
 machine, a machine before the pool. Say what failed in `caribou status`.
 
 - **Whose fault** is recorded for each attempt. The command exited or used too much memory: the job's, so it is
-  finished. Killed or could not start: unknown, so try again. Machine lost: the same, counted apart with a higher
-  limit, since it is rarely the job. Owner returned or cancelled: nobody's.
+  finished. Killed, could not start, or the machine itself ran out of memory: unknown, so try again. Machine lost:
+  the same, counted apart with a higher limit, since it is rarely the job. Owner returned or cancelled: nobody's.
 - **Try elsewhere first.** A job avoids a machine where it failed, and every job avoids one where several different
   jobs in a row could not run, until it has rested. Avoiding is a preference: if no other machine could take the
   job, it runs there anyway, so this can never strand a job.
-- **Wait before trying again,** twice as long each time up to a limit, so a short outage does not use up every
-  attempt and a job that brings machines down does so rarely.
+- **Wait before trying again,** twice as long each time up to a limit, so a short outage does not use up every attempt.
 - **The coordinator** answers heartbeats even when placing jobs fails: running jobs are worth more than waiting
   ones. A kernel that does not answer is killed and asked again. Only a database or clock it cannot trust ends the
   coordinator: going on could hand out a job twice. systemd starts it again, and workers keep their jobs until the
@@ -157,8 +156,9 @@ machine, a machine before the pool. Say what failed in `caribou status`.
 - **Git carries both ways,** through one store on the coordinator's host. Code out: a snapshot including uncommitted
   changes, so a job can start with the submitter's machine off. Results back: what `--out` names, to the same place
   in the submitter's project. If the submitter is away it waits for `attach`.
-- A result over a size limit stays on its machine and Caribou prints where. Submodules and Git LFS files are sent
-  whole, so no machine needs access to where they come from. Ignored files are sent only if `--in` names them.
+- A result over a size limit stays on its machine and Caribou prints where. Output over it is not kept. Submodules and
+  Git LFS files are sent whole, so no machine needs access to where they come from.
+- **Edits are never lost:** a result does not replace a file of the sent code that was edited here since.
 - **Data outside the project is never moved:** `--in` limits the job to machines that have it. Workers look for a path
   when a job asks, so there is no list to keep true, and any storage or network works.
 - **Saved progress** (`--resume`) goes to the coordinator while the command runs, whole or not at all, and for a
@@ -168,10 +168,10 @@ machine, a machine before the pool. Say what failed in `caribou status`.
   holds deleted data for weeks. A save is deleted when its job closes. A run that continued is not used to learn how
   long the command takes.
 - A machine keeps its copy of a project, with packages and build caches, and fetches only changes. Two running jobs
-  never share a copy. Unused copies go after a set time.
-- **Setup:** for a new copy, run the project's setup script from `t3.json`, the one T3 Code runs for a new worktree.
-  It installs packages and copies secrets from a private folder on that machine.
-- **Attempt log:** one row per attempt, kept for good. Store no averages; compute them.
+  never share a copy. Unused copies go after a set time, or one by one while the disk is nearly full.
+- **Setup:** run the project's setup script from `t3.json`, the one T3 Code runs for a new worktree, once in each copy
+  and again from a clean one when it changes. It installs packages and copies secrets from that machine.
+- **Attempt log:** one row per attempt, kept for good. Store no averages.
 
 ## Access
 
@@ -192,10 +192,7 @@ Use the cheapest tool that can show the fault, before writing the code:
    small enough to finish in a minute or two.
 3. **A scripted coordinator or machine** to show that the Rust obeys one rule of the protocol. A model cannot show
    that. Each rule in `Wire.tla` has one.
-4. **Real processes** only for what the others cannot see: systemd, Git, SQLite, memory limits, time. One random mix
-   of every fault covers the rest.
+4. **Real processes** only for what the others cannot see: systemd, Git, SQLite, memory limits, time.
 
 A test earns its place by failing when a rule is removed and nothing cheaper does. Remove the rule and look before
-adding a test or deleting one.
-
-The proofs do not cover the worker, network, database, `Main.lean`, or whether measured costs are right.
+adding a test or deleting one. The proofs do not cover the worker, network, database, or `Main.lean`.

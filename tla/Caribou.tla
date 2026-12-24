@@ -121,6 +121,7 @@ Join(n) ==         \* first contact after the worker starts, or its owner return
   /\ UNCHANGED <<mach, run, wl, reps>>
 
 (* ---- machines ---- *)
+\* Also what happens when someone stops the worker.
 OwnerReturns(n) == /\ mach[n] = "up" /\ mach' = [mach EXCEPT ![n] = "owner"] /\ StopAll(n)
                    /\ boot' = [boot EXCEPT ![n] = TRUE]
                    /\ UNCHANGED <<open, phase, loc, tok, dl, reps>>

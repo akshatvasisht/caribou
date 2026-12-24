@@ -30,20 +30,16 @@ pub const BROKEN: &str = "broken-database-";
 const DATABASE: &str = "caribou.db";
 const BACKUP: &str = "caribou-backup.db";
 
-fn schema_number() -> i32 {
-    let mix = |sum: i32, byte| sum.wrapping_mul(31).wrapping_add(i32::from(byte));
-    SCHEMA.bytes().fold(1, mix)
-}
-
 fn use_database(path: &Path) -> Res<Connection> {
     let db = Connection::open(path)?;
     let made_by: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let tables: i64 = db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
-    if tables > 0 && made_by != schema_number() {
+    let schema = wire::fingerprint(SCHEMA);
+    if tables > 0 && made_by != schema {
         let path = path.display();
         return Err(format!("{path} is from another version of caribou: move it away").into());
     }
-    db.pragma_update(None, "user_version", schema_number())?;
+    db.pragma_update(None, "user_version", schema)?;
     db.pragma_update(None, "journal_mode", "WAL")?;
     db.pragma_update(None, "synchronous", "FULL")?;
     db.execute_batch(SCHEMA)?;

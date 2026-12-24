@@ -33,7 +33,7 @@ in TLA+.
 
 ## Install
 
-Every machine needs Linux with systemd, and Git. To build, you also need [Rust](https://rustup.rs) and
+Every machine needs Linux with systemd, and Git 2.41 or newer. To build, you also need [Rust](https://rustup.rs) and
 [Lean](https://lean-lang.org/install/).
 
 1. Build and install it:
@@ -60,17 +60,18 @@ Every machine needs Linux with systemd, and Git. To build, you also need [Rust](
    ```
 
    Each program reads the file on its own machine when it starts, so stop it and start it again after a change.
+   Do the same on every machine after installing another version: two versions do not understand each other.
 
 3. Start it. Both commands keep running in the background:
 
    ```
    caribou coordinator      # on one machine
    caribou worker NAME      # on each machine that runs jobs
-   caribou status           # shows the machines and what they lend
+   caribou status           # shows the machines, what they lend, and why a job waits
    ```
 
-   With Tailscale, `NAME` is the machine's Tailscale name, with `_` for each dash. Run `loginctl enable-linger` once on each
-   machine to keep Caribou running while you are logged out. After a reboot, run the same commands again.
+   With Tailscale, `NAME` is the machine's Tailscale name, with `_` for each dash. Run `loginctl enable-linger` once
+   on each machine to keep Caribou running while you are logged out. After a reboot, run the same commands again.
 
 4. To tell Claude Code about Caribou in all your projects, link the skill:
 
@@ -93,8 +94,9 @@ Every machine needs Linux with systemd, and Git. To build, you also need [Rust](
 
 `caribou help` lists everything.
 
-- **Files Git ignores are not sent** unless `--in` names them. What a new copy of the project needs, such as packages,
-  goes in a setup script in `t3.json`. It runs once in each copy, and again when the script changes:
+- **Files Git ignores are not sent** unless `--in` names them, and then again with every job. What a new copy of the
+  project needs, such as packages, goes in a setup script in `t3.json`. It runs once in each copy, and again when the
+  script changes:
 
   ```
   { "scripts": [{ "name": "Setup", "command": "npm ci", "runOnWorktreeCreate": true }] }
@@ -108,7 +110,8 @@ Every machine needs Linux with systemd, and Git. To build, you also need [Rust](
 - **Exit code 125** means the command did not run to its own end, for the reason shown. Any other code is the
   command's own.
 
-> **Warning:** jobs run as you and can reach your files. Run only code you trust.
+> **Warning:** jobs run as you and can reach your files. Run only code you trust. With Tailscale, every user and
+> program on your devices counts as you.
 
 ## Develop
 

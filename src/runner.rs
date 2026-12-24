@@ -18,6 +18,8 @@ const NOT_RUNNABLE: i32 = 126;
 const FROM_OUTSIDE: [i32; 4] = [1, 2, 9, 15];
 const CRASHED: i32 = 128;
 const SAMPLE: Duration = Duration::from_millis(100);
+/// When the machine runs out of memory, a job should die before the worker, which would take every job along.
+const KILLED_FIRST: &str = "1000";
 
 pub struct Scope(PathBuf);
 
@@ -38,6 +40,12 @@ impl Scope {
                 lines.find_map(|l| l.filter(|(k, _)| *k == key)?.1.parse().ok())
             })
             .unwrap_or(0)
+    }
+    /// Something was killed because the job reached its own limit, not because the machine was full.
+    fn is_over_its_memory(&self) -> bool {
+        ["oom", "oom_kill"]
+            .iter()
+            .all(|key| self.number("memory.events", key) > 0)
     }
     /// Without file caches, which the system takes back when memory is short.
     pub fn memory(&self) -> u64 {
@@ -235,10 +243,12 @@ impl Runner {
         Ok(None)
     }
 
-    fn blame_machine(&self, measured: Measured) -> Option<Outcome> {
+    fn blame_machine(&self, scope: &Scope, measured: Measured) -> Option<Outcome> {
         let gpu = self.errand.order.booked.vram_mb > 0;
         let free = disk_free_mb(&self.errand.copy).unwrap_or(u64::MAX);
-        let why = if free < self.settings.disk_reserve_mb {
+        let why = if scope.number("memory.events", "oom_kill") > 0 {
+            "its machine ran out of memory"
+        } else if free < self.settings.disk_reserve_mb {
             "its machine's disk is nearly full"
         } else if gpu && !gpu_answers() {
             "its machine's GPU does not answer"
@@ -267,8 +277,8 @@ impl Runner {
         progress.as_ref().map_or(Ok(()), Progress::clear)?;
         self.fetch()?;
         if let Some(status) = self.set_up()? {
-            let killed = scope.number("memory.events", "oom_kill") > 0;
-            if !killed && let Some(blame) = self.blame_machine(Measured::default()) {
+            let killed = scope.is_over_its_memory();
+            if !killed && let Some(blame) = self.blame_machine(&scope, Measured::default()) {
                 return Ok(blame);
             }
             return Ok(Outcome::of(Report {
@@ -296,17 +306,18 @@ impl Runner {
         let (busy_after, total_after) = machine_time();
         let run_ms = begun.elapsed().as_millis() as u64;
         let cpu_ms = (scope.number("cpu.stat", "usage_usec") - cpu) / 1000;
+        let killed = !status.success() && scope.is_over_its_memory();
+        let least = if killed { order.booked.ram_mb } else { 0 };
         let measured = Measured {
             run_ms: (!resumed).then_some(run_ms),
             cpu_ms: Some(cpu_ms),
-            peak_mb: Some(peak.load(Ordering::Relaxed).div_ceil(MB)),
+            peak_mb: Some(peak.load(Ordering::Relaxed).div_ceil(MB).max(least)),
             busy_percent: Some((busy_after - busy) * 100 / (total_after - total).max(1)),
         };
-        let killed = !status.success() && scope.number("memory.events", "oom_kill") > 0;
 
         if !status.success()
             && !killed
-            && let Some(blame) = self.blame_machine(measured)
+            && let Some(blame) = self.blame_machine(&scope, measured)
         {
             return Ok(blame);
         }
@@ -333,6 +344,7 @@ impl Runner {
 
 /// What it leaves in `report` is how the worker learns it finished.
 pub fn run(settings: &Settings, order: &Path, report: &Path) -> Res<()> {
+    std::fs::write("/proc/self/oom_score_adj", KILLED_FIRST)?;
     let errand: Errand = serde_json::from_str(&std::fs::read_to_string(order)?)?;
     let runner = Runner {
         settings: settings.clone(),
