@@ -84,7 +84,7 @@ struct Work {
     /// machines that have it are used
     #[arg(long = "in", value_name = "PATH")]
     reads: Vec<String>,
-    /// What the command makes, to bring back
+    /// What the command makes, to bring back. Emptied before the command runs, except for files sent with the code
     #[arg(long, value_name = "PATH")]
     out: Vec<String>,
     /// What the command saves as it runs and can continue from. If its machine is lost, the next one gets the last

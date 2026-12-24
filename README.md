@@ -1,120 +1,130 @@
 <p align="center">
-  <img src="logo.svg" alt="Caribou logo" width="220">
+  <img src="logo.svg" alt="Caribou logo" width="180">
 </p>
 
 <h1 align="center">Caribou</h1>
 
-<p align="center">Runs commands on whichever of your machines suits them best.</p>
+<p align="center">A job scheduler and load balancer for your own Linux machines.</p>
+
+Caribou runs shell commands as jobs on a pool of machines. It picks a machine with free capacity, sends your working
+tree there, streams the output, and returns the command's exit code. It is designed for coding agents and works from any
+shell.
 
 ```
-caribou run -- cargo test
+$ caribou run -- cargo test
+caribou: job 6 placed on desktop
+   Compiling caribou v0.1.0
+   ...
+test result: ok. 6 passed; 0 failed
+caribou: job 6 completed after 10 s, exit code 0
 ```
 
-Caribou sends your code, uncommitted changes included, to a machine with room. It shows the output live and exits with
-the command's own exit code. It is made for coding agents, which would otherwise all run their builds and tests on
-one machine, and it works as well by hand.
+## Features
 
-Caribou travel in great herds, and further than any other land animal.
+- **Load balancing.** Caribou prefers the machine where the command has run fastest.
+- **Resource reservations.** Each job reserves cores, memory, and GPU memory. Caribou estimates the cores and memory
+  from earlier runs.
+- **Fair scheduling.** Submitters take turns, so a large batch does not block a single job.
+- **Fault tolerance.** Heartbeats and leases detect a lost machine, and Caribou retries its jobs on another one.
+- **Checkpointing.** A retried job can resume from its last checkpoint.
+- **Job arrays.** One command can run as several parallel tasks.
+- **Build caching.** Each machine keeps a project's dependencies and build files between jobs.
+- **Tailscale authentication.** There are no keys or accounts to manage.
+- **Formal verification.** The scheduler's safety properties are proved in Lean. Its protocol is model-checked in TLA+.
 
-> **Status:** tested on one machine. Not yet tried on several real ones.
+## Architecture
 
-## What it does
+- The **coordinator** runs on one machine. It keeps the job queue in SQLite and assigns jobs to workers.
+- A **worker** runs on each machine. It connects to the coordinator, runs jobs under systemd, and reports the results.
+- The **kernel** makes every scheduling decision. It is a separate Lean program that the coordinator calls.
 
-- **Survives failures.** If a machine crashes or drops off the network, the job runs again on another.
-- **Books resources.** Each job has cores, memory and GPU memory set aside. Caribou learns cores and memory from past
-  runs, but not GPU memory.
-- **Picks the faster machine,** from how long the same command took on each.
-- **Continues long jobs** from their last saved progress, with `--resume`.
-- **Needs no keys.** Machines talk over your own [Tailscale](https://tailscale.com) network, and only your devices are
-  answered.
+## Getting started
 
-The rules that keep a job from being lost or run twice are proved in Lean. The protocol between machines is checked
-in TLA+.
+> **Security:** jobs run as your user, without a sandbox. With [Tailscale](https://tailscale.com), every user and
+> program on your devices can submit jobs.
 
-## Install
+You need Linux with systemd, Git 2.41 or newer, [Rust](https://rustup.rs), and [Lean](https://lean-lang.org/install/).
 
-Every machine needs Linux with systemd, and Git 2.41 or newer. To build, you also need [Rust](https://rustup.rs) and
-[Lean](https://lean-lang.org/install/).
-
-1. Build and install it:
+1. Build and install Caribou on each machine:
 
    ```
+   git clone https://github.com/akshatvasisht/caribou && cd caribou
    (cd lean && lake build)
    cargo install --path .
-   mkdir -p ~/.config/caribou
+   loginctl enable-linger   # keep the services running after logout
    ```
 
-2. Write `~/.config/caribou/settings.json` with these three settings:
+2. Create `~/.config/caribou/settings.json` on each machine, with full paths:
 
-   | Setting | Value |
-   |---|---|
-   | `listen` | Address and port of the machine that coordinates, the same on every machine |
-   | `kernel` | Full path of `lean/.lake/build/bin/cariboukernel` |
-   | `data` | Full path of a folder for Caribou's own files |
-
-   [defaults.json](defaults.json) has everything else. To change a setting, put it in your file too. For example, this
-   lends six cores of one machine, and gives that machine no work while you are using it:
-
-   ```
-   "machines": { "desktop": { "cores": 6, "yields_to_owner": true } }
+   ```json
+   {
+     "listen": "127.0.0.1:7171",
+     "kernel": "/home/you/caribou/lean/.lake/build/bin/cariboukernel",
+     "data": "/home/you/.local/share/caribou"
+   }
    ```
 
-   Each program reads the file on its own machine when it starts. After a change, stop it with the command it showed
-   then, and start it again. Do the same on every machine after installing another version: two versions do not
-   understand each other.
+   `listen` is the address of the coordinator. For more than one machine, use the coordinator's Tailscale address on all
+   of them.
 
-3. Start it. Both commands keep running in the background:
+3. Start the services. With Tailscale, `NAME` is the machine's Tailscale name, with `_` for each dash.
 
    ```
    caribou coordinator      # on one machine
-   caribou worker NAME      # on each machine that runs jobs
-   caribou status           # shows the machines, what they lend, and why a job waits
+   caribou worker NAME      # on every machine that runs jobs
    ```
 
-   With Tailscale, `NAME` is the machine's Tailscale name, with `_` for each dash. Run `loginctl enable-linger` once
-   on each machine to keep Caribou running while you are logged out. After a reboot, run the same commands again.
-
-4. To tell Claude Code about Caribou in all your projects, link the skill:
+4. Run a job. This one prints the name of the machine that ran it:
 
    ```
-   mkdir -p ~/.claude/skills && ln -s "$PWD/skills/caribou" ~/.claude/skills/caribou
+   caribou run -- hostname
    ```
 
-## Use
+To let Claude Code use Caribou in every project, link the skill:
 
-| To | Run |
+```
+mkdir -p ~/.claude/skills && ln -s "$PWD/skills/caribou" ~/.claude/skills/caribou
+```
+
+## Usage
+
+| Task | Command |
 |---|---|
-| Bring back what a command made | `caribou run --out dist -- npm run build` |
+| Submit a job without waiting for it | `caribou submit -- ./train.sh` |
+| Follow a job | `caribou attach 12` |
+| Show the pool, or one job | `caribou status`, `caribou status 12` |
+| Cancel a job | `caribou cancel 12` |
+| Fetch the files that a job makes | `caribou run --out dist -- npm run build` |
 | Send a file that Git ignores | `caribou run --in labels.csv -- ./train.sh` |
-| Use a dataset that some machines have | `caribou run --in /data/images -- ./train.sh` |
-| Book GPU memory | `caribou run --vram-mb 8000 -- ./train.sh` |
-| Continue if the machine is lost | `caribou run --resume ckpt -- ./train.sh` |
-| Run a test suite in four parts at once | `caribou run --parts 4 -- pytest --splits 4 --group {part}` |
-| Follow a job again | `caribou attach 12` |
-| See machines and jobs, or one job | `caribou status`, `caribou status 12` |
-| Stop a job | `caribou cancel 12` |
+| Use only machines that have a dataset | `caribou run --in /data/images -- ./train.sh` |
+| Reserve GPU memory | `caribou run --vram-mb 8000 -- ./train.sh` |
+| Resume from a checkpoint | `caribou run --resume ckpt -- ./train.sh` |
+| Run a job array | `caribou run --parts 4 -- pytest --splits 4 --group {part}` |
 
-`caribou help` lists the commands, and `caribou help run` its options.
+`caribou help run` lists all options.
 
-- **Files Git ignores are not sent** unless `--in` names them, and then again with every job. What a new copy of the
-  project needs, such as packages, goes in a setup script in `t3.json`. It runs once in each copy, and again when the
-  script changes:
+- **Dependencies.** Caribou does not send files that Git ignores, such as `node_modules`. Install them with a setup
+  script in `t3.json`. It runs once per copy of the project, and again when the script changes:
 
-  ```
+  ```json
   { "scripts": [{ "name": "Setup", "command": "npm ci", "runOnWorktreeCreate": true }] }
   ```
 
-- **Large data stays where it is.** Put it outside the project, at the same full path on each machine that should use
-  it. With `--in` and that path, the job runs only on machines that have it, and waits if none does.
-- **`--out` brings back only what this job made.** Its path is emptied first, except for files that are part of the
-  code. Name the file, not the folder, if that folder is also a build cache: `--out target/release/app`. A file of
-  the code that you changed while the job ran is not replaced: Caribou says so instead.
-- **Exit code 125** means that the command did not run to its own end, or that what it made at `--out` is not here,
-  for the reason shown. Any other code is the command's own, also if it did not make what `--out` names.
+- **Exit code 125.** Caribou could not finish the job or fetch its files, and it prints the reason. Any other exit code
+  comes from the command.
 
-> **Warning:** jobs run as you and can reach your files. Run only code you trust. With Tailscale, every user and
-> program on your devices counts as you.
+## Configuration
 
-## Develop
+[defaults.json](defaults.json) lists all other settings. Override any of them in your `settings.json`. This example
+lends six cores of one machine, and none while someone is using it:
 
-Rules and checks are in [AGENTS.md](AGENTS.md).
+```json
+"machines": { "desktop": { "cores": 6, "yields_to_owner": true } }
+```
+
+To apply new settings or an upgrade, stop each service with the `systemctl` command that it printed when it started.
+Then start it again. After a reboot, start the services again. All machines must run the same version.
+
+## Development
+
+[AGENTS.md](AGENTS.md) has the rules and checks for contributors.
