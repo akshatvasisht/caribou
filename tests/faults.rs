@@ -504,6 +504,8 @@ fn a_job_no_machine_can_run_says_so() {
     let args = ["--vram-mb", "6001", "--", "true"];
     let job = pool.submit_from("a-thread", &folder.join("part"), &args);
     let status = pool.wait_for(job, "too big for any machine");
+    let lends = " 6000 MB of GPU memory";
+    assert!(pool.run(&["status"]).1.contains(lends));
     let project = format!("project: {}\n", folder.display());
     assert!(status.contains("submitter: a-thread") && status.contains(&project));
 }
@@ -659,7 +661,7 @@ fn a_worker_that_cannot_join_says_why() {
     pool.kill_coordinator();
     let shown = result(&mut pool.command(&["worker", &pool.name(0)])).1;
     assert!(
-        shown.starts_with("started and waiting to join: "),
+        shown.starts_with("started and waiting to join: ") && shown.contains("caribou coordinator"),
         "{shown}"
     );
 }
@@ -1278,6 +1280,9 @@ fn a_mistake_in_the_settings_fails_no_job_of_a_running_worker() {
 #[test]
 fn a_mistake_in_the_arguments_is_named_and_sends_nothing() {
     let pool = Pool::coordinator(&[], 1);
+    let mut nowhere = pool.command(&["status"]);
+    let (_, _, said) = result(nowhere.env("CARIBOU_SETTINGS", "/nowhere"));
+    assert!(said.contains("README.md"), "{said}");
     for (args, says) in [
         (&["statsu"][..], "'status'"),
         (&["run", "cargo", "test"], "-- <COMMAND>"),
@@ -2280,9 +2285,9 @@ fn a_kernel_that_hangs_or_refuses_does_not_stop_running_jobs() {
     let beat = || pool.beat(0, json!([[running, 0]]));
     assert_eq!(beat()["jobs"][0]["job"], running);
     let waiting = pool.submit(&["--", "true"]);
-    let shown = pool.run(&["status"]).1;
+    let shown = pool.status(waiting);
     assert!(
-        shown.contains("cannot be placed: kernel: broken on purpose"),
+        shown.contains("waiting: jobs cannot be placed: kernel: broken on purpose"),
         "{shown}"
     );
     std::fs::remove_file(refuse).unwrap();

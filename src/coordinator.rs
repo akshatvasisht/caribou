@@ -919,6 +919,9 @@ impl Coordinator {
                 format!("waiting: {}", said.collect::<Res<Vec<_>>>()?.join(", "))
             }
             Some(Why::Room) => "waiting for a machine with room".into(),
+            None if !self.cannot_place.is_empty() => {
+                format!("waiting: jobs cannot be placed: {}", self.cannot_place)
+            }
             None => "waiting".into(),
         })
     }

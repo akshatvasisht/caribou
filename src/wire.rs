@@ -118,7 +118,9 @@ impl Settings {
         let path = std::env::var(SETTINGS_VARIABLE).or_else(|_| {
             std::env::var("HOME").map(|home| format!("{home}/.config/caribou/settings.json"))
         })?;
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+        let text = std::fs::read_to_string(&path).map_err(|e| {
+            format!("{path}: {e}. It needs listen, kernel and data, as Caribou's README.md shows")
+        })?;
         let mut settings = Settings::parse(&text).map_err(|e| format!("{path}: {e}"))?;
         settings.file = Path::new(&path).canonicalize()?;
         Ok(settings)
@@ -245,7 +247,8 @@ impl Answer {
 pub fn connect(settings: &Settings) -> Res<TcpStream> {
     let address = settings.address()?;
     let failed = |e: &dyn std::fmt::Display| Error::other(format!("coordinator at {address}: {e}"));
-    let stream = TcpStream::connect_timeout(&address, TIMEOUT).map_err(|e| failed(&e))?;
+    let stream = TcpStream::connect_timeout(&address, TIMEOUT)
+        .map_err(|e| failed(&format!("{e}. To start it there: caribou coordinator")))?;
     Access::check_coordinator(&stream).map_err(|e| failed(&e))?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;

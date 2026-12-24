@@ -18,8 +18,8 @@ mod worker;
 use clap::{Args, Parser};
 use code::Brought;
 use protocol::{
-    Amounts, Cancel, Delivered, Follow, Followed, Forget, Job, Machine, Needs, PART, Status,
-    Submit, Submitted, fill_in,
+    Cancel, Delivered, Follow, Followed, Forget, Job, Machine, Needs, PART, Status, Submit,
+    Submitted, fill_in,
 };
 use std::io::Write;
 use std::num::NonZeroU32;
@@ -292,11 +292,11 @@ fn show_machine(out: &mut impl Write, machine: &Machine) -> Res<()> {
     } else {
         ""
     };
-    let Amounts { cores, ram_mb, .. } = machine.lends;
+    let lends = &machine.lends;
     Ok(writeln!(
         out,
-        "machine {:<12} {:<10} lends {cores} cores and {ram_mb} MB, {heard}{load}{avoided}",
-        machine.name, machine.mode
+        "machine {:<12} {:<10} lends {} cores, {} MB of memory, {} MB of GPU memory, {heard}{load}{avoided}",
+        machine.name, machine.mode, lends.cores, lends.ram_mb, lends.vram_mb
     )?)
 }
 
