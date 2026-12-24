@@ -186,6 +186,7 @@ impl Pool {
     }
     /// What the kernel was last told before it placed anything.
     fn facts(&self) -> Value {
+        self.run(&["status"]);
         let last = "SELECT json_extract(event, '$.facts') FROM events
             WHERE json_extract(event, '$.type') = 'fill' ORDER BY id DESC";
         serde_json::from_str(&self.query::<String>(last)).unwrap()
@@ -2101,6 +2102,7 @@ fn a_kernel_that_hangs_or_refuses_does_not_stop_running_jobs() {
     pool.restart_with(json!({"kernel": kernel}));
     pool.pretend(0, 4);
     let running = pool.submit(&["--", "true"]);
+    assert_eq!(pool.placed(running), Some(0));
     let refuse = pool.dir.join("refuse");
     write(&refuse, "");
     let beat = || pool.beat(0, json!([[running, 0]]));
@@ -2113,8 +2115,9 @@ fn a_kernel_that_hangs_or_refuses_does_not_stop_running_jobs() {
     );
     std::fs::remove_file(refuse).unwrap();
     write(pool.dir.join("hang"), "");
-    assert_eq!(beat()["jobs"].as_array().unwrap().len(), 2);
+    beat();
     let shown = pool.wait_for(waiting, "placed on");
+    assert_eq!(beat()["jobs"].as_array().unwrap().len(), 2);
     assert!(!shown.contains("cannot be placed"), "{shown}");
 }
 

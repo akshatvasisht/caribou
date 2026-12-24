@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{JoinHandle, sleep};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread::{self, Thread, park_timeout, sleep};
 use std::time::{Duration, Instant, SystemTime};
 
 const POLL: Duration = Duration::from_millis(100);
@@ -55,12 +56,14 @@ struct Worker {
 struct Running {
     child: Child,
     copy: PathBuf,
-    writing: JoinHandle<()>,
+    /// Closes with the output, which `child` holds open until it ends.
+    writing: Receiver<()>,
 }
 
 impl Running {
     fn has_ended(&mut self) -> bool {
-        !matches!(self.child.try_wait(), Ok(None))
+        self.writing.try_recv() == Err(TryRecvError::Disconnected)
+            || !matches!(self.child.try_wait(), Ok(None))
     }
 }
 
@@ -105,7 +108,7 @@ fn first_look(settings: &Settings, name: &str) -> Res<Option<(bool, Instant)>> {
 }
 
 /// Looks for paths here because a dead network disk can take seconds to answer, and heartbeats cannot wait.
-fn listen_for_news(settings: Settings, worker: String, news: Arc<AtomicBool>) {
+fn listen_for_news(settings: Settings, worker: String, news: Arc<AtomicBool>, main: Thread) {
     let mut ask = News {
         worker,
         seen: None,
@@ -117,6 +120,7 @@ fn listen_for_news(settings: Settings, worker: String, news: Arc<AtomicBool>) {
                 if ask.seen.as_ref() != Some(&seen) {
                     ask.seen = Some(seen);
                     news.store(true, Ordering::Relaxed);
+                    main.unpark();
                 }
                 let looked = look_for.into_iter().map(|path| (can_read(&path), path));
                 ask.paths = looked.map(|(there, path)| (path, there)).collect();
@@ -251,8 +255,8 @@ impl Worker {
         let names: Vec<String> = attempts.iter().map(|a| self.unit(*a)).collect();
         Worker::stop_units(&names, children)?;
         let begun = Instant::now();
-        while !writing.iter().all(JoinHandle::is_finished) && begun.elapsed() < LAST_OUTPUT {
-            sleep(POLL);
+        for output in writing {
+            let _ = output.recv_timeout(LAST_OUTPUT.saturating_sub(begun.elapsed()));
         }
         Ok(attempts)
     }
@@ -381,11 +385,15 @@ impl Worker {
             .spawn()?;
         println!("job {} attempt {}: started", attempt.0, attempt.1);
         let most = self.settings.largest_transfer_mb * MB;
-        let writing = std::thread::spawn(move || {
+        let (written, writing) = mpsc::channel();
+        let main = thread::current();
+        thread::spawn(move || {
             if let Err(e) = keep_both_ends(&mut output, &mut log, most) {
                 println!("job {} attempt {}: output lost: {e}", attempt.0, attempt.1);
             }
             let _ = std::io::copy(&mut output, &mut std::io::sink());
+            drop(written);
+            main.unpark();
         });
         let job = Running {
             child,
@@ -728,10 +736,11 @@ impl Worker {
         self.join()?;
         let (settings, name) = (self.settings.clone(), self.name.clone());
         let news = self.news.clone();
-        std::thread::spawn(move || listen_for_news(settings, name, news));
+        let main = thread::current();
+        thread::spawn(move || listen_for_news(settings, name, news, main));
         loop {
             if self.ready.is_empty() {
-                sleep(POLL);
+                park_timeout(POLL);
             }
             still_alive()?;
             self.stop_if_lease_ran_out()?;

@@ -60,6 +60,7 @@ struct Coordinator {
     paths: HashMap<i64, BTreeMap<String, bool>>,
     told: Told,
     cannot_place: String,
+    unsettled: bool,
 }
 
 const LOST: (&str, Option<&str>) = ("its machine was lost", Some("lost"));
@@ -200,6 +201,7 @@ impl Coordinator {
             paths: HashMap::new(),
             told: Told::default(),
             cannot_place: String::new(),
+            unsettled: false,
         };
         c.clock()?;
         c.look_at_disk();
@@ -221,6 +223,7 @@ impl Coordinator {
     }
 
     fn event(&mut self, event: &Event, new_job: Option<(&Submit, Option<i64>)>) -> Res<bool> {
+        self.unsettled = !matches!(event, Event::Fill { .. });
         let now = self.clock()?;
         let decision = self.kernel.step(now, &self.state, event)?;
         let next = decision.state;
@@ -560,7 +563,6 @@ impl Coordinator {
             Request::Submit(submit) => Answer::reply::<Submit>(self.submit(&submit)?),
             Request::Cancel(Cancel { job }) => {
                 let cancelled = self.event(&Event::Cancel { job }, None)?;
-                self.settle()?;
                 Answer::reply::<Cancel>(Cancelled { cancelled })
             }
             Request::Join(join) => Answer::reply::<Join>(self.join(&join)?),
@@ -605,7 +607,6 @@ impl Coordinator {
         };
         self.event(&Event::Join { node }, None)?;
         self.heard.insert(id, Instant::now());
-        self.settle()?;
         let config = self.config.clone();
         Ok(Joined::Yes { config })
     }
@@ -623,7 +624,6 @@ impl Coordinator {
             )
             .into());
         }
-        self.settle()?;
         Ok(Done {})
     }
 
@@ -637,7 +637,6 @@ impl Coordinator {
         if let Some(load) = renew.load {
             self.loads.insert(node, load);
         }
-        self.settle()?;
         let jobs = self.assigned(node)?;
         Ok(Some(Assigned { jobs }))
     }
@@ -650,7 +649,6 @@ impl Coordinator {
             return Ok(Some(Accepted { accepted: false }));
         }
         let accepted = self.event(&Event::End(ended), None)?;
-        self.settle()?;
         Ok(Some(Accepted { accepted }))
     }
 
@@ -732,7 +730,6 @@ impl Coordinator {
             only: named.map(|id| vec![id]).or(ran_on),
         };
         self.event(&Event::Submit { job, wish }, Some((submit, named)))?;
-        self.settle()?;
         Ok(Submitted { job })
     }
 
@@ -1165,20 +1162,26 @@ pub fn run(settings: &Settings) -> Res<()> {
                 held.push(one);
             }
         }
-        match requests.recv_timeout(wait) {
-            Ok((request @ (Request::News(_) | Request::Follow(_)), reply)) => {
+        let first = match requests.recv_timeout(wait) {
+            Ok(first) => first,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let arrived: Vec<_> = std::iter::once(first).chain(requests.try_iter()).collect();
+        for (request, reply) in arrived {
+            if matches!(request, Request::News(_) | Request::Follow(_)) {
                 survive("paths not noted", coordinator.note_paths(&request))?;
                 held.push(Held {
                     request,
                     reply,
                     since: Instant::now(),
                 });
-            }
-            Ok((request, reply)) => {
+            } else {
                 let _ = reply.send(answer(coordinator.handle(request))?);
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(e) => return Err(e.into()),
+        }
+        if coordinator.unsettled {
+            coordinator.settle()?;
         }
     }
 }
