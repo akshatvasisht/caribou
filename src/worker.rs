@@ -27,8 +27,8 @@ struct Worker {
     lease: Stamp,
     last_beat: Option<Stamp>,
     ready: HashMap<Attempt, Value>,
-    running: HashMap<Attempt, Child>,
-    copies: HashMap<Attempt, PathBuf>,
+    /// Each with the copy of the project it uses.
+    running: HashMap<Attempt, (Child, PathBuf)>,
     news: Arc<AtomicBool>,
     load: Value,
     measured: Option<(Stamp, (u64, u64))>,
@@ -175,16 +175,15 @@ impl Worker {
     fn log(&self, attempt: Attempt) -> PathBuf {
         self.file(attempt, "log")
     }
-    fn units(&self) -> Res<Vec<String>> {
-        let pattern = format!("pool-{}-*.scope", self.name);
-        let list = systemctl(&[
+    fn units(patterns: &[String]) -> Res<Vec<String>> {
+        let mut args = vec![
             "list-units",
             "--state=active,activating,deactivating",
             "--plain",
             "--no-legend",
-            &pattern,
-        ])?;
-        Ok(list
+        ];
+        args.extend(patterns.iter().map(String::as_str));
+        Ok(systemctl(&args)?
             .lines()
             .filter_map(|l| l.split_whitespace().next())
             .map(String::from)
@@ -225,38 +224,22 @@ impl Worker {
         Duration::from_millis(self.config["stopTime"].as_u64().unwrap_or(0) / self.scale / 3)
     }
 
-    fn stop_units(
-        &mut self,
-        stopping: &mut HashMap<Attempt, Child>,
-        only: Option<&[String]>,
-    ) -> Res<()> {
-        let grace = self.grace();
-        let begun = Instant::now();
+    /// Waits until systemd has stopped everything in these units, by force after `grace`. A job so new
+    /// that it has no unit yet is killed, and then looked for again.
+    fn stop_units(patterns: &[String], mut starting: Vec<Child>) -> Res<()> {
         loop {
-            let mut left = self.units()?;
-            if let Some(names) = only {
-                left.retain(|u| names.contains(u));
-            }
-            stopping.retain(|_, child| !matches!(child.try_wait(), Ok(Some(_))));
-            if left.is_empty() && stopping.is_empty() {
+            let units = Worker::units(patterns)?;
+            if units.is_empty() && starting.is_empty() {
                 return Ok(());
             }
-            let force = begun.elapsed() >= grace;
-            for unit in &left {
-                systemctl(&[
-                    "kill",
-                    if force {
-                        "--signal=KILL"
-                    } else {
-                        "--signal=TERM"
-                    },
-                    unit,
-                ])?;
+            if !units.is_empty() {
+                let units = units.iter().map(String::as_str);
+                systemctl(&["stop"].into_iter().chain(units).collect::<Vec<_>>())?;
             }
-            if force {
-                stopping.values_mut().for_each(|child| drop(child.kill()));
+            for mut child in starting.drain(..) {
+                child.kill()?;
+                child.wait()?;
             }
-            sleep(POLL);
         }
     }
 
@@ -265,25 +248,20 @@ impl Worker {
             return Ok(());
         }
         let names: Vec<String> = attempts.iter().map(|a| self.unit(*a)).collect();
-        let mut stopping = HashMap::new();
+        let mut stopping = Vec::new();
         for attempt in attempts {
             self.ended.insert(attempt);
-            if let Some(mut child) = self.running.remove(&attempt) {
+            if let Some((mut child, _)) = self.running.remove(&attempt) {
                 let how = if matches!(child.try_wait(), Ok(Some(_))) {
                     "ended"
                 } else {
                     "stopping"
                 };
                 println!("job {} attempt {}: {how}", attempt.0, attempt.1);
-                stopping.insert(attempt, child);
+                stopping.push(child);
             }
         }
-        let stopped: Vec<Attempt> = stopping.keys().copied().collect();
-        self.stop_units(&mut stopping, Some(&names))?;
-        for attempt in stopped {
-            self.copies.remove(&attempt);
-        }
-        Ok(())
+        Worker::stop_units(&names, stopping)
     }
 
     /// Deleting can take minutes, so the main loop only moves the folder out of the way.
@@ -309,7 +287,7 @@ impl Worker {
         let unused_days = self.settings.num("forget_copy_after_days")?;
         let mut best: Option<(SystemTime, PathBuf)> = None;
         for copy in entries(&root)? {
-            if self.copies.values().any(|used| *used == copy) {
+            if self.running.values().any(|(_, used)| *used == copy) {
                 continue;
             }
             let label = copy.join("project");
@@ -366,7 +344,7 @@ impl Worker {
         };
         let owner = worker_unit(&self.name);
         let child = Command::new("systemd-run")
-            .args(["--user", "--scope", "--quiet"])
+            .args(["--user", "--scope", "--quiet", "--collect"])
             .args([
                 "--property=MemorySwapMax=0",
                 "--property=OOMPolicy=continue",
@@ -396,8 +374,7 @@ impl Worker {
             .process_group(0)
             .spawn()?;
         println!("job {} attempt {}: started", attempt.0, attempt.1);
-        self.running.insert(attempt, child);
-        self.copies.insert(attempt, copy);
+        self.running.insert(attempt, (child, copy));
         Ok(())
     }
 
@@ -468,7 +445,7 @@ impl Worker {
 
     fn collect_finished(&mut self) -> Res<()> {
         let mut finished = Vec::new();
-        for (attempt, child) in &mut self.running {
+        for (attempt, (child, _)) in &mut self.running {
             if child.try_wait()?.is_some() {
                 finished.push(*attempt);
             }
@@ -502,9 +479,8 @@ impl Worker {
     /// Forgets every earlier attempt: they are taken back, and a new database reuses their numbers.
     fn join(&mut self) -> Res<()> {
         self.stop(self.running.keys().copied().collect())?;
-        self.stop_units(&mut HashMap::new(), None)?;
-        systemctl(&["reset-failed", &format!("pool-{}-*.scope", self.name)])?;
-        self.copies.clear();
+        let all = format!("pool-{}-*.scope", self.name);
+        Worker::stop_units(&[all], Vec::new())?;
         self.reports.clear();
         self.ready.clear();
         self.ended.clear();
@@ -709,7 +685,6 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
         .trim_end()
         .ends_with(&format!("/{unit}"))
     {
-        systemctl(&["reset-failed", &format!("pool-{name}-*.scope")])?;
         return service::start(settings, &unit, &["worker", name]);
     }
     let dir = settings.path("data")?.join(name);
@@ -726,7 +701,6 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
         last_beat: None,
         ready: HashMap::new(),
         running: HashMap::new(),
-        copies: HashMap::new(),
         news: Arc::new(AtomicBool::new(false)),
         owner,
         joined_with_owner: false,
