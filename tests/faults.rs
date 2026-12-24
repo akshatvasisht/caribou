@@ -2435,7 +2435,11 @@ fn what_finished_is_reported_even_if_its_worker_is_gone() {
             }
             Value::Null
         });
-        let output = script.answer("output", |_| json!({"later": false}));
+        let output = script.answer("output", |_| {
+            let ready = |p: &Pool| systemctl(&["is-active", &p.worker_unit(0)]).trim() == "active";
+            script.pool.wait("ready", |p| stopped || ready(p));
+            json!({"later": false})
+        });
         let report = script.answer("ended", |_| json!({"accepted": true}));
         assert!(output["text"] == "said\n" && report["exit"] == 3);
         script.answer("join", |_| Value::Null);

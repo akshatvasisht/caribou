@@ -528,8 +528,12 @@ impl Worker {
         Ok(())
     }
 
-    /// Joining takes back everything on this machine, and with it what finished but was not reported.
+    /// Joining takes back everything on this machine, and with it what finished but was not reported. This can take
+    /// longer than systemd waits for a program to be ready.
     fn send_last_reports(&mut self) -> Res<()> {
+        if !self.reports.is_empty() {
+            tell_systemd("READY=1\nSTATUS=and sending what had finished before")?;
+        }
         loop {
             let refused = match self.send_all_reports() {
                 Err(Trouble::NoAnswer) => false,
