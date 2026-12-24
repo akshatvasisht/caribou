@@ -82,6 +82,7 @@ def books (learned : Res (Fin 3)) :=
 #guard (inTurn (facts [ask 1, ask 2, ask 3 1] (going := of [0]))).map (·.2.job) = [3, 1, 2]
 -- In one turn the shortest goes first, by the machine where it is fastest, and new commands before those.
 -- Another submitter's turn does not move.
+#guard usual (ask 1 (runs := [(1, [9]), (2, [5])])) = 5
 def long (j time : Nat) (who := 0) (submitted := 990) :=
   ask j who submitted (runs := [(1, []), (2, [1, time, 9999])])
 #guard (inTurn (facts [long 1 9, long 2 7, ask 3 (submitted := 990), long 4 2, long 5 900 1])).map (·.2.job)
@@ -100,6 +101,7 @@ def long (j time : Nat) (who := 0) (submitted := 990) :=
 -- Jobs arriving together spread out. The least busy comes first, and close loads count as equal.
 #guard placed (facts [ask 1, ask 2]) (two ++ [work 1 1, work 2 1]) = [(1, [2]), (2, [1])]
 #guard placed (facts [ask 1] [⟨2, 0, 50, none, none⟩, ⟨1, 0, 9, none, none⟩]) (two ++ [work 1 1]) = [(1, [1])]
+#guard placed (facts [ask 1] [⟨2, 0, 9, none, none⟩, ⟨1, 0, 1, none, none⟩]) (two ++ [work 1 1]) = [(1, [2])]
 -- A GPU machine comes last for a job that needs none, but is used.
 #guard placed (facts [ask 1, ask 2]) [machine 1 4 0, machine 2 4 8, work 1 4, work 2 4]
     = [(1, [1]), (2, [2])]
@@ -117,18 +119,23 @@ def told (f : Facts (Fin 3)) (es : List (Event (Fin 3))) :=
     [machine 1 1 0, machine 2 4 0, work 1 2, work 2 5, work 4 2] = [(1, .tooBig), (2, .tooBig), (4, .pausing)]
 #guard told (facts [ask 2 (submitted := 300), ask 3])
     [machine 2 4 0, work 1 4, .place 1 [(2, c 4 0)], work 2 2, work 3 2] = [(2, .next 2), (3, .room)]
--- One that no machine takes now is told what is wrong with each that is big enough.
-#guard told (facts [ask 1] [⟨1, 61, 0, none, none⟩, ⟨2, 0, 0, none, some 4⟩, idle 3])
-    (two ++ [machine 3 1 0, work 1 2]) = [(1, .shut [(2, .disk), (1, .silent)])]
 -- Jobs that start together do not count on the same free memory.
 def uses (cores ram : Nat) : Res (Fin 3) := fun i => [cores, 0, ram].getD i 0
 def eight (j : Nat) : Event (Fin 3) := .submit ⟨j, uses 1 8, fun _ => 0, 0⟩
+def big (n : Nat) (mode := Mode.up) : Event (Fin 3) := .join ⟨n, uses 4 64, mode⟩
 #guard placed (facts [ask 1, ask 2] [⟨1, 0, 0, some 10, none⟩]) [.join ⟨1, uses 4 64, .up⟩, eight 1, eight 2]
     = [(1, [1])]
--- Past runs decide.
-def past (a b : List Nat) := facts [ask 1 (runs := [(2, a), (1, b)])]
+-- One that no machine takes now is told what is wrong with each that is big enough.
+#guard told (facts [ask 1] [⟨1, 61, 0, none, none⟩, ⟨2, 0, 0, none, some 4⟩, ⟨3, 0, 0, some 7, none⟩, idle 4, idle 5])
+    [big 1, big 2, big 3, big 4 .ownerBusy, .join ⟨5, uses 4 7, .up⟩, eight 1]
+    = [(1, .shut [(4, .owner), (3, .memory), (2, .disk), (1, .silent)])]
+#guard told (facts [ask 1, ask 2] [⟨1, 61, 0, none, none⟩, idle 2]) (two ++ [work 1 4, work 2 1]) = [(2, .room)]
+-- Just enough is enough.
+#guard placed (facts [ask 1] [⟨1, 0, 0, some 8, some 5⟩]) [big 1, eight 1] = [(1, [1])]
+-- Past runs decide, even for an overdue job, which has no plan.
+def past (a b : List Nat) := facts [ask 1 (submitted := 300) (runs := [(2, a), (1, b)])]
 #guard placed (past [10] [4]) (two ++ [work 1 1]) = [(1, [1])]
-#guard placed (past [5, 10, 30] [4, 7, 90]) (two ++ [work 1 1]) = [(1, [1])]
+#guard placed (past [5, 10, 30] [6, 7, 90]) (two ++ [work 1 1]) = [(1, [1])]
 -- A machine never tried comes first among the least busy, but not ahead of them. One where the
 -- command was tried and never finished comes after one where it did.
 def only2 := [(2, [10])]
@@ -171,6 +178,7 @@ def fast (j : Nat) := ask j (runs := [(1, [100]), (2, [300])])
 #guard behind 0 [100] [fast 1, fast 2] = [(1, 1), (2, 1)]
 #guard placed (busy 4 4 0 [100] [fast 1, fast 2]).1 (busy 4 4 0 [100] []).2 = [(0, [1]), (2, [2])]
 #guard spread (facts []) ⟨1, c 4 8, .up⟩ (c 2 8) 100 = 100
+#guard spread (facts []) ⟨1, c 3 1, .up⟩ (c 1 0) 100 = 34
 #guard spread (facts []) ⟨1, fun _ => 4, .up⟩ (fun i => if i = 2 then 4 else 1) 100 = 100
 -- A job does not wait if it never ran or never finished on the free machine.
 #guard behind 0 [10] [ask 1 (runs := [(1, [100])])] = []
@@ -193,6 +201,9 @@ def spare (slow : Nat) := placed (facts [ask 2 (runs := [(1, [9000]), (2, [2000]
 #guard told (facts [twice] (going := [⟨0, 0, 1000, [9]⟩])) [machine 1 4 0, work 0 4, .place 0 [(1, c 4 0)], work 1 1]
     = [(1, .room)]
 
+#guard told (facts [ask 2 (runs := [(1, [1000]), (2, [2000])])] (going := [⟨0, 0, 1000, [900]⟩, ⟨1, 0, 1000, [950]⟩]))
+    (two ++ [work 0 4, .place 0 [(1, c 4 0)], work 1 4, .place 1 [(2, c 4 0)], work 2 1]) = [(2, .room)]
+
 -- A job goes elsewhere after a failure.
 def failedOn (l : List Nat) (now := 1000) := facts [ask 1 (failed := l) (lost := true)] (now := now)
 #guard placed (failedOn [2]) (two ++ [work 1 1]) = [(1, [1])]
@@ -202,6 +213,7 @@ def failedOn (l : List Nat) (now := 1000) := facts [ask 1 (failed := l) (lost :=
 #guard placed (failedOn [2] 109) (two ++ [work 1 1]) = []
 #guard placed (failedOn [2] 110) (two ++ [work 1 1]) = [(1, [1])]
 #guard placed (failedOn [2, 2] 119) (two ++ [work 1 1]) = []
+#guard pausing (facts [] (now := 209)) { ask 1 with failures := [⟨2, 100, false⟩, ⟨2, 190, false⟩] }
 -- A job given up holds nothing.
 def strict (asks : List Ask) := { facts asks with tooMany := 3 }
 #guard placed (strict [ask 1 (submitted := 300) (failed := [1, 1, 1]), ask 2]) [machine 1 4 0, work 1 1, work 2 1]
@@ -209,6 +221,7 @@ def strict (asks : List Ask) := { facts asks with tooMany := 3 }
 -- The oldest overdue job is promised a machine, but none that has gone quiet.
 #guard promise (facts [ask 1 (submitted := 300), ask 2 (submitted := 400)] [idle 1, ⟨2, 61, 0, none, none⟩])
     (after (two ++ [work 1 1, work 2 1])) = some (1, 1)
+#guard promise (facts [ask 1 (submitted := 300)]) (after [machine 1 4 0, machine 2 4 8, work 1 1]) = some (1, 1)
 -- None is where programs outside the pool leave too little, as that would only stop the others.
 #guard promise (facts [ask 1 (submitted := 300)] [⟨1, 0, 0, none, some 4⟩]) (after [machine 1 4 0, work 1 1]) = none
 -- An overdue job that is waiting to try again keeps no machine from others, and is not promised a
