@@ -1,5 +1,5 @@
 use crate::tool;
-use crate::wire::{Res, SECOND_MS, SETTINGS_VARIABLE, Settings, TIMEOUT};
+use crate::wire::{Res, SECOND_MS, SETTINGS_VARIABLE, Settings, TIMEOUT, say};
 use std::os::unix::net::UnixDatagram;
 use std::process::Command;
 
@@ -55,8 +55,9 @@ pub fn start(settings: &Settings, unit: &str, args: &[&str], more: &[&str]) -> R
     };
     match state()?.trim() {
         "active" => {
-            println!("already running, with the settings from when it started\n{where_to}");
-            return Ok(());
+            return say(&format!(
+                "already running, with the settings from when it started\n{where_to}"
+            ));
         }
         "activating" => return not_ready(),
         _ => {}
@@ -87,6 +88,5 @@ pub fn start(settings: &Settings, unit: &str, args: &[&str], more: &[&str]) -> R
         return not_ready();
     }
     let said = systemctl(&["show", "--property=StatusText", "--value", unit])?;
-    println!("started {}\n{where_to}", said.trim());
-    Ok(())
+    say(&format!("started {}\n{where_to}", said.trim()))
 }

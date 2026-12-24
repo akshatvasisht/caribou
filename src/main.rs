@@ -24,7 +24,7 @@ use protocol::{
 use std::io::Write;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use wire::{NOT_THE_COMMAND, Res, Settings, call, insist};
+use wire::{NOT_THE_COMMAND, Res, Settings, call, insist, say};
 
 const EXIT_CODES: &str = "Example: caribou run --out dist -- npm run build
 
@@ -265,15 +265,12 @@ fn attach(settings: &Settings, id: i64, key: Option<String>, before: &mut Brough
 
 fn cancel(settings: &Settings, job: i64) -> Res<()> {
     let done = call(settings, &Cancel { job })?.cancelled;
-    println!(
-        "job {job}: {}",
-        if done {
-            "cancelled; a machine that runs it is told to stop"
-        } else {
-            "had already ended"
-        }
-    );
-    Ok(())
+    let how = if done {
+        "cancelled; a machine that runs it is told to stop"
+    } else {
+        "had already ended"
+    };
+    say(&format!("job {job}: {how}"))
 }
 
 fn show_machine(out: &mut impl Write, machine: &Machine) -> Res<()> {
@@ -366,7 +363,7 @@ fn obey(what: Do) -> Res<i32> {
         Do::Run(work) => return run(settings, work),
         Do::Submit(work) => {
             for (job, _) in submit(settings, work)? {
-                println!("{job}");
+                say(&job.to_string())?;
             }
         }
         Do::Attach { job } => return attach(settings, job, None, &mut Brought::new()),
@@ -378,7 +375,7 @@ fn obey(what: Do) -> Res<i32> {
         }
         Do::Forget { machine } => {
             call(settings, &Forget { machine })?;
-            println!("forgotten; it comes back if its worker runs");
+            say("forgotten; it comes back if its worker runs")?;
         }
         Do::Coordinator { here: Some(_) } => coordinator::run(settings)?,
         Do::Coordinator { here: None } => coordinator::start(settings)?,

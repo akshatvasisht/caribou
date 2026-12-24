@@ -187,6 +187,11 @@ pub fn bytes_to_text(bytes: &[u8]) -> String {
     bytes.iter().map(|b| char::from(*b)).collect()
 }
 
+/// `println!` crashes if its reader, such as `head`, has gone.
+pub fn say(text: &str) -> Res<()> {
+    Ok(writeln!(std::io::stdout(), "{text}")?)
+}
+
 pub fn text_to_bytes(text: &str) -> Vec<u8> {
     text.chars().map(|c| c as u8).collect()
 }
