@@ -192,11 +192,15 @@ fn attach(settings: &Settings, id: i64, key: Option<String>, before: &mut Brough
         at: 0,
         state: None,
     };
-    let mut told = 0;
+    let (mut told, mut unfinished) = (0, false);
     loop {
         let Some(Followed { job, at, text }) = insist(settings, || call(settings, &seen))? else {
             continue;
         };
+        if unfinished && (text.is_empty() || job.attempt != seen.attempt) {
+            eprintln!();
+        }
+        unfinished = !text.is_empty() && !text.ends_with('\n');
         let earlier = job.attempts.len().saturating_sub(job.closed.into());
         for ended in job.attempts.iter().take(earlier).skip(told) {
             let (attempt, machine) = (ended.attempt, &ended.machine);

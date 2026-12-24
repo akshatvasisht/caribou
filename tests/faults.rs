@@ -1363,12 +1363,13 @@ fn a_job_outlives_whoever_follows_it() {
 fn only_the_attempt_that_finished_gives_results() {
     let pool = Pool::start();
     let folder = pool.project();
-    let script = "echo $CARIBOU_ATTEMPT | tee made; test $CARIBOU_ATTEMPT = 1 || kill -KILL $$";
+    let script = "printf $CARIBOU_ATTEMPT | tee made; test $CARIBOU_ATTEMPT = 1 || kill -KILL $$";
     let (code, shown, said) = pool.run_script(&folder, "made", script);
-    assert_eq!((code, shown.as_str()), (0, "0\n1\n"), "{said}");
-    let killed = format!("caribou: attempt 0 on {}: killed after ", pool.name(0));
+    assert_eq!((code, shown.as_str()), (0, "01"), "{said}");
+    let killed = format!("\n\ncaribou: attempt 0 on {}: killed after ", pool.name(0));
     assert!(said.contains(&killed), "{said}");
-    assert_eq!(read(folder.join("made")), "1\n");
+    assert_eq!(said.matches("\n\ncaribou: ").count(), 2, "{said}");
+    assert_eq!(read(folder.join("made")), "1");
 }
 
 #[test]
