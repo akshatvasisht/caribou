@@ -208,12 +208,16 @@ fn attach(settings: &Settings, id: i64, key: Option<String>, before: &mut Brough
         shown.write_all(&wire::text_to_bytes(&text))?;
         shown.flush()?;
         if job.closed && text.is_empty() {
-            bring_back(settings, &job, before)?;
-            show_end(&job);
-            return Ok(match (job.state.as_str(), job.exit) {
+            let code = match (job.state.as_str(), job.exit) {
                 ("completed" | "failed", Some(code)) => code as i32,
                 _ => NOT_THE_COMMAND,
-            });
+            };
+            match bring_back(settings, &job, before) {
+                Err(e) if code != 0 => eprintln!("caribou: {e}"),
+                brought => brought?,
+            }
+            show_end(&job);
+            return Ok(code);
         }
         seen = Follow {
             job: id,
