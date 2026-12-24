@@ -317,11 +317,15 @@ fn status(settings: &Settings, args: &[String]) -> Res<()> {
     }
     for one in &shown.jobs {
         let command = one.command.join(" ");
+        let command = match command.split_once('\n') {
+            Some((first, _)) if job.is_none() => format!("{first} ..."),
+            _ => command,
+        };
         let time = one.placed_seconds_ago.map_or(String::new(), |s| {
             format!(" for {}h {}m", s / 3600, s / 60 % 60)
         });
         let state = one.state.clone() + &time;
-        writeln!(out, "job {:<5} {state:<24} {command}", one.job)?;
+        writeln!(out, "job {:<5} {state:<24}  {command}", one.job)?;
         if job.is_some() {
             show_details(&mut out, one)?;
         }
