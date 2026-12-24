@@ -8,11 +8,13 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 const SCHEMA: &str = "
@@ -23,10 +25,10 @@ const SCHEMA: &str = "
     joins INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, request TEXT UNIQUE NOT NULL,
     submitter TEXT NOT NULL, project TEXT NOT NULL, command TEXT NOT NULL, source TEXT, tree TEXT,
-    submitted INTEGER NOT NULL, placed INTEGER, fails INTEGER NOT NULL DEFAULT 0, outcome TEXT, closed INTEGER,
-    machine TEXT, result TEXT, delivered INTEGER NOT NULL DEFAULT 0);
+    submitted INTEGER NOT NULL, placed INTEGER, outcome TEXT, closed INTEGER,
+    machine INTEGER, result TEXT, delivered INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS attempts (job INTEGER NOT NULL, attempt INTEGER NOT NULL,
-    machine TEXT NOT NULL, ended INTEGER NOT NULL, how TEXT NOT NULL,
+    machine INTEGER NOT NULL, ended INTEGER NOT NULL, how TEXT NOT NULL,
     fault TEXT, exit INTEGER, run_ms INTEGER,
     cpu_ms INTEGER, peak_mb INTEGER, busy_percent INTEGER, PRIMARY KEY (job, attempt)) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS attempts_there ON attempts (machine, ended);
@@ -46,26 +48,7 @@ const NEWS_BYTES: u64 = 128 * 1024;
 
 struct Kernel {
     path: PathBuf,
-    process: Option<(Child, Sender<String>, Receiver<String>)>,
-}
-
-/// Passes lines to the kernel and back, so that a kernel that hangs only holds up this thread.
-fn talk(
-    mut input: ChildStdin,
-    output: ChildStdout,
-    lines: Receiver<String>,
-    replies: Sender<String>,
-) {
-    let mut output = BufReader::new(output);
-    for line in lines {
-        let mut reply = String::new();
-        let talked = input
-            .write_all(line.as_bytes())
-            .and_then(|()| output.read_line(&mut reply));
-        if talked.is_err() || replies.send(reply).is_err() {
-            return;
-        }
-    }
+    process: Option<(Child, BufReader<UnixStream>)>,
 }
 
 impl Kernel {
@@ -82,22 +65,21 @@ impl Kernel {
     }
     fn exchange(&mut self, line: &str) -> Res<Value> {
         if self.process.is_none() {
-            let mut child = Command::new(&self.path)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
+            let (ours, theirs) = UnixStream::pair()?;
+            ours.set_read_timeout(Some(KERNEL_TIMEOUT))?;
+            ours.set_write_timeout(Some(KERNEL_TIMEOUT))?;
+            let child = Command::new(&self.path)
+                .stdin(OwnedFd::from(theirs.try_clone()?))
+                .stdout(OwnedFd::from(theirs))
                 .spawn()
                 .map_err(|e| format!("{}: {e}", self.path.display()))?;
-            let input = child.stdin.take().ok_or("kernel stdin")?;
-            let output = child.stdout.take().ok_or("kernel stdout")?;
-            let ((lines, to_send), (to_reply, replies)) = (mpsc::channel(), mpsc::channel());
-            std::thread::spawn(move || talk(input, output, to_send, to_reply));
-            self.process = Some((child, lines, replies));
+            self.process = Some((child, BufReader::new(ours)));
         }
-        let (_, lines, replies) = self.process.as_ref().ok_or("kernel")?;
-        lines.send(line.into())?;
-        let reply = replies
-            .recv_timeout(KERNEL_TIMEOUT)
-            .map_err(|_| "the kernel did not answer")?;
+        let (_, link) = self.process.as_mut().ok_or("kernel")?;
+        link.get_mut().write_all(line.as_bytes())?;
+        let mut reply = String::new();
+        link.read_line(&mut reply)
+            .map_err(|e| format!("the kernel did not answer: {e}"))?;
         Ok(serde_json::from_str(&reply)?)
     }
     fn stop(&mut self) {
@@ -106,16 +88,6 @@ impl Kernel {
             let _ = child.wait();
         }
     }
-}
-
-struct NewJob<'a> {
-    id: i64,
-    request: &'a str,
-    submitter: &'a str,
-    project: &'a str,
-    command: &'a Value,
-    source: &'a Value,
-    machine: Option<&'a str>,
 }
 
 /// A request for news that waits for its answer.
@@ -140,20 +112,10 @@ struct Coordinator {
     started: Instant,
     heard: HashMap<i64, Instant>,
     loads: HashMap<i64, Value>,
-    /// What the kernel last said about filling: `promise`, `tooBig`, `waits`, `pausing` and `resting`.
+    /// What the kernel last said about filling: `waiting`, `resting` and `silent`.
     told: Value,
     /// Why jobs cannot be placed right now, or empty.
     trouble: String,
-}
-
-/// What the kernel needs to know about an open job but does not keep.
-struct Open {
-    machine: Option<String>,
-    submitted: i64,
-    placed: i64,
-    /// The same number for every open job of one submitter, whose last job closed at `since`.
-    who: usize,
-    since: i64,
 }
 
 fn items(v: &Value) -> impl Iterator<Item = &Value> {
@@ -275,7 +237,7 @@ impl Coordinator {
         Ok(now)
     }
 
-    fn event(&mut self, event: Value, new_job: Option<NewJob>) -> Res<bool> {
+    fn event(&mut self, event: Value, new_job: Option<&Value>) -> Res<bool> {
         let now = self.clock()?;
         let reply = self
             .kernel
@@ -287,9 +249,9 @@ impl Coordinator {
         let changed = !same(&self.state, &next);
         if event["type"] == "fill" {
             self.told = reply.clone();
-        }
-        if event["type"] == "fill" && !changed {
-            return Ok(false);
+            if !changed {
+                return Ok(false);
+            }
         }
 
         let tx = self.db.transaction()?;
@@ -298,15 +260,15 @@ impl Coordinator {
                 "INSERT INTO jobs (id, request, submitter, project, command, source, submitted, machine, tree)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
-                    job.id,
-                    job.request,
-                    job.submitter,
-                    job.project,
-                    job.command.to_string(),
-                    Some(job.source).filter(|s| s.is_object()).map(Value::to_string),
+                    event["job"].as_i64(),
+                    job["request"].as_str(),
+                    job["submitter"].as_str(),
+                    job["project"].as_str(),
+                    job["command"].to_string(),
+                    Some(&job["source"]).filter(|s| s.is_object()).map(Value::to_string),
                     now as i64,
-                    job.machine,
-                    job.source["tree"].as_str()
+                    job["on"].as_i64(),
+                    job["source"]["tree"].as_str()
                 ],
             )?;
         }
@@ -324,7 +286,7 @@ impl Coordinator {
             Some("complete") if event["out_of_memory"] == true => ("out of memory", Some("job")),
             Some("complete") if event["exit"] == 0 => ("completed", Some("job")),
             Some("complete") => ("failed", Some("job")),
-            Some("cancel") if event["gave_up"] == true => ("gave up", None),
+            Some("fill") => ("gave up", None),
             Some("cancel") => ("cancelled", None),
             Some("fail") if event["exit"].is_null() => {
                 (event["why"].as_str().unwrap_or(lost.0), lost.1)
@@ -343,12 +305,8 @@ impl Coordinator {
         }
         if changed && matches!(event["type"].as_str(), Some("complete" | "fail")) {
             tx.execute(
-                "UPDATE jobs SET fails = fails + ?2, result = ?3 WHERE id = ?1",
-                params![
-                    event["job"].as_i64(),
-                    i64::from(event["exit"].is_i64() && event["type"] == "fail"),
-                    event["result"].as_str()
-                ],
+                "UPDATE jobs SET result = ?2 WHERE id = ?1",
+                params![event["job"].as_i64(), event["result"].as_str()],
             )?;
         }
         let key = |alloc: &Value| {
@@ -370,20 +328,19 @@ impl Coordinator {
             let (outcome, fault) = if named { (outcome, fault) } else { lost };
             let number = |name: &str| event[name].as_i64().filter(|_| named);
             tx.execute(
-                "INSERT INTO attempts SELECT ?1, ?2, name, ?4, ?5, ?11, ?6, ?7, ?8, ?9, ?10
-                 FROM nodes WHERE id = ?3",
+                "INSERT INTO attempts VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     job,
                     attempt,
                     node.as_i64(),
                     now as i64,
                     outcome,
+                    fault,
                     number("exit"),
                     number("run_ms"),
                     number("cpu_ms"),
                     number("peak_mb"),
-                    number("busy_percent"),
-                    fault
+                    number("busy_percent")
                 ],
             )?;
         }
@@ -434,116 +391,75 @@ impl Coordinator {
 
     fn tick(&mut self) -> Res<()> {
         self.look_at_disk()?;
-        let limit = self.beat()? * self.settings.num("suspect_after_heartbeats")? as u32;
-        for id in self.silent(limit) {
-            self.event(json!({"type": "suspect", "node": id}), None)?;
-        }
         self.settle()
-    }
-
-    fn place_jobs(&mut self) -> Res<()> {
-        let limit = self.settings.num("give_up_after")? as i64;
-        let most_lost = self.settings.num("give_up_after_lost")? as i64;
-        let hopeless: Vec<i64> = self
-            .db
-            .prepare(
-                "SELECT id FROM jobs WHERE closed IS NULL AND (fails >= ?1 OR ?2 <=
-                   (SELECT count(*) FROM attempts WHERE job = id AND fault = 'lost'))",
-            )?
-            .query_map([limit, most_lost], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        for id in hopeless {
-            self.event(json!({"type": "cancel", "job": id, "gave_up": true}), None)?;
-        }
-        let facts = self.facts()?;
-        self.event(json!({"type": "fill", "facts": facts}), None)?;
-        Ok(())
     }
 
     /// Everything the kernel needs to know to decide who goes next, and where.
     fn facts(&self) -> Res<Value> {
-        let open = self.open_jobs()?;
-        let ids: HashMap<String, i64> = self.names()?.into_iter().map(|(id, n)| (n, id)).collect();
-        let patience = self.settings.num("hold_after_minutes")? * 60 * 1000;
-        let cutoff = self.clock()?.saturating_sub(patience) as i64;
-        let mut queue: Vec<i64> = items(&self.state["queue"])
-            .filter_map(|job| job["id"].as_i64())
-            .collect();
-        queue.sort();
-        let mut asks = Vec::new();
-        for id in queue {
-            let job = open
-                .get(&id)
-                .ok_or("a waiting job is not in the database")?;
-            let failures = self.failures_of(id)?;
-            let failed: Vec<i64> = failures
-                .iter()
-                .map(|(name, _)| ids.get(name).copied().unwrap_or(0))
-                .collect();
-            let erred = self.erred(id)?;
-            let runs: Vec<Value> = self
-                .runs_like(id)?
-                .into_iter()
-                .map(|(machine, times)| json!([ids.get(&machine), times]))
-                .collect();
-            asks.push(json!({"job": id, "who": job.who, "since": job.since,
-                "overdue": job.submitted <= cutoff, "runs": runs,
-                "failed": failed, "erred": erred, "lastFailed": failures.iter().map(|f| f.1).max().unwrap_or(0),
-                "only": job.machine.as_ref().and_then(|name| ids.get(name))}));
+        let num = |key: &str| self.settings.num(key);
+        let mut open = self.db.prepare(
+            "WITH mine AS (SELECT id, submitter, machine, submitted, placed FROM jobs WHERE closed IS NULL)
+             SELECT id, dense_rank() OVER (ORDER BY mine.submitter), coalesce(last, 0), submitted, placed, machine
+             FROM mine LEFT JOIN (SELECT submitter, max(closed) AS last FROM jobs
+               WHERE submitter IN (SELECT submitter FROM mine) GROUP BY submitter) AS theirs
+             ON theirs.submitter = mine.submitter ORDER BY id",
+        )?;
+        let (mut asks, mut going) = (Vec::new(), Vec::new());
+        let mut rows = open.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let number = |i: usize| row.get::<_, Option<i64>>(i);
+            let mut runs = self.runs_like(id)?;
+            if let Some(alloc) = items(&self.state["alloc"]).find(|a| a["spec"]["id"] == id) {
+                let node = alloc["parts"][0]["node"].as_i64().unwrap_or(0);
+                going.push(json!({"job": id, "who": number(1)?, "placed": number(4)?,
+                    "runs": runs.remove(&node).unwrap_or_default()}));
+            } else {
+                asks.push(json!({"job": id, "who": number(1)?, "since": number(2)?,
+                    "submitted": number(3)?, "only": number(5)?, "failures": self.failures_of(id)?,
+                    "erred": self.erred(id)?, "runs": runs.into_iter().collect::<Vec<_>>()}));
+            }
         }
-        let mut placed = Vec::new();
-        let mut going = Vec::new();
-        for alloc in items(&self.state["alloc"]) {
-            let id = alloc["spec"]["id"].as_i64().unwrap_or(0);
-            let job = open.get(&id).ok_or("a placed job is not in the database")?;
-            let machine = self.name(&alloc["parts"][0]["node"])?;
-            let runs = self.runs_like(id)?.remove(&machine).unwrap_or_default();
-            placed.push(job.who);
-            going.push(json!({"job": id, "placed": job.placed, "runs": runs}));
-        }
-        let least_disk = self.settings.num("disk_reserve_mb")?;
         let mut seen = Vec::new();
-        for node in items(&self.state["nodes"]) {
-            let Some(load) = node["id"].as_i64().and_then(|id| self.loads.get(&id)) else {
-                continue;
-            };
-            let low = load["disk_free_mb"].as_u64() < Some(least_disk);
-            let free: Vec<Value> = items(&self.config["kinds"])
-                .zip(items(&node["cap"]))
-                .map(|(kind, cap)| match kind.as_str() {
-                    _ if low => 0.into(),
-                    Some("ram_mb") => load["ram_free_mb"].clone(),
-                    _ => cap.clone(),
-                })
-                .collect();
-            seen.push(json!({"node": node["id"], "busy": load["busy_percent"], "free": free}));
+        for id in items(&self.state["nodes"]).filter_map(|node| node["id"].as_i64()) {
+            let heard = self.heard.get(&id).unwrap_or(&self.started);
+            let load = self.loads.get(&id).unwrap_or(&Value::Null);
+            seen.push(
+                json!({"node": id, "quiet": heard.elapsed().as_millis() as u64 * self.scale,
+                "busy": load["busy_percent"].as_u64().unwrap_or(0),
+                "ram": load["ram_free_mb"], "disk": load["disk_free_mb"]}),
+            );
         }
+        let beat = self.config["heartbeat"].as_u64().ok_or("kernel config")?;
         Ok(
-            json!({"asks": asks, "placed": placed, "seen": seen, "going": going,
-            "step": self.settings.num("load_step_percent")?.max(1),
-            "margin": self.settings.num("time_margin_percent")?,
-            "now": self.clock()?, "pause": self.settings.num("retry_after_seconds")? * 1000,
-            "trouble": self.machines_in_trouble()?, "tooMany": self.settings.num("give_up_after")?,
-            "rest": self.settings.num("machine_rest_minutes")? * 60 * 1000}),
+            json!({"asks": asks, "going": going, "seen": seen, "trouble": self.machines_in_trouble()?,
+            "now": self.clock()?, "step": num("load_step_percent")?.max(1),
+            "margin": num("time_margin_percent")?, "silence": num("suspect_after_heartbeats")? * beat,
+            "leastDisk": num("disk_reserve_mb")?, "patience": num("hold_after_minutes")? * 60 * 1000,
+            "pause": num("retry_after_seconds")? * 1000, "tooMany": num("give_up_after")?,
+            "mostLost": num("give_up_after_lost")?, "rest": num("machine_rest_minutes")? * 60 * 1000}),
         )
     }
 
     /// Where and when a job's attempts failed or were lost.
-    fn failures_of(&self, job: i64) -> Res<Vec<(String, i64)>> {
+    fn failures_of(&self, job: i64) -> Res<Vec<Value>> {
         let mut query = self.db.prepare(
-            "SELECT machine, ended FROM attempts WHERE job = ?1 AND fault IN ('unknown', 'lost')",
+            "SELECT machine, ended, fault = 'lost' FROM attempts
+             WHERE job = ?1 AND fault IN ('unknown', 'lost')",
         )?;
-        let rows = query.query_map([job], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let rows = query.query_map([job], |r| {
+            let (node, time, lost): (i64, i64, bool) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            Ok(json!({"node": node, "time": time, "lost": lost}))
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Machines where the same code and command exited with an error and never finished well.
     fn erred(&self, job: i64) -> Res<Vec<i64>> {
         let mut query = self.db.prepare(
-            "SELECT nodes.id FROM jobs AS this JOIN jobs AS other
+            "SELECT attempts.machine FROM jobs AS this JOIN jobs AS other
                ON other.tree = this.tree AND other.command = this.command AND other.project = this.project
-             JOIN attempts ON job = other.id JOIN nodes ON name = attempts.machine
-             WHERE this.id = ?1 GROUP BY nodes.id
+             JOIN attempts ON job = other.id WHERE this.id = ?1 GROUP BY attempts.machine
              HAVING max(how = 'failed') AND NOT max(how = 'completed')",
         )?;
         let rows = query.query_map([job], |r| r.get(0))?;
@@ -554,9 +470,9 @@ impl Coordinator {
     /// error exit counts only if the same code and command finished well on another machine.
     fn machines_in_trouble(&self) -> Res<Vec<(i64, (i64, i64))>> {
         let mut query = self.db.prepare(
-            "SELECT nodes.id, count(DISTINCT job), max(ended) FROM nodes JOIN attempts AS bad ON machine = name
+            "SELECT nodes.id, count(DISTINCT job), max(ended) FROM nodes JOIN attempts AS bad ON machine = nodes.id
              WHERE ended > (SELECT coalesce(max(ended), 0) FROM attempts
-               WHERE machine = name AND how = 'completed')
+               WHERE machine = nodes.id AND how = 'completed')
              AND (fault = 'unknown' OR (how = 'failed' AND EXISTS (SELECT 1 FROM jobs AS this
                JOIN jobs AS other ON other.tree = this.tree AND other.command = this.command
                  AND other.project = this.project
@@ -568,49 +484,9 @@ impl Coordinator {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    fn silent(&self, limit: Duration) -> Vec<Value> {
-        let up = items(&self.state["nodes"]).filter(|n| n["mode"] == "up");
-        let last_heard = |id: &Value| {
-            let heard = id.as_i64().and_then(|id| self.heard.get(&id));
-            heard.unwrap_or(&self.started).elapsed()
-        };
-        up.map(|node| node["id"].clone())
-            .filter(|id| last_heard(id) > limit)
-            .collect()
-    }
-
-    fn open_jobs(&self) -> Res<HashMap<i64, Open>> {
-        let mut query = self.db.prepare(
-            "WITH mine AS (SELECT id, submitter, machine, submitted, placed FROM jobs WHERE closed IS NULL)
-             SELECT id, machine, submitted, dense_rank() OVER (ORDER BY mine.submitter), coalesce(last, 0),
-               coalesce(placed, 0)
-             FROM mine LEFT JOIN (SELECT submitter, max(closed) AS last FROM jobs
-               WHERE submitter IN (SELECT submitter FROM mine) GROUP BY submitter) AS theirs
-             ON theirs.submitter = mine.submitter",
-        )?;
-        let rows = query.query_map([], |r| {
-            let who: i64 = r.get(3)?;
-            let job = Open {
-                machine: r.get(1)?,
-                submitted: r.get(2)?,
-                who: who as usize,
-                since: r.get(4)?,
-                placed: r.get(5)?,
-            };
-            Ok((r.get(0)?, job))
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    fn names(&self) -> Res<HashMap<i64, String>> {
-        let mut query = self.db.prepare("SELECT id, name FROM nodes")?;
-        let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<Result<_, _>>()?)
-    }
-
     /// How long the last completed runs of the same command in the same project took, sorted, for
     /// each machine where the command itself ended.
-    fn runs_like(&self, job: i64) -> Res<HashMap<String, Vec<u64>>> {
+    fn runs_like(&self, job: i64) -> Res<HashMap<i64, Vec<u64>>> {
         let most = self.settings.num("recent_runs")?;
         let mut query = self.db.prepare(
             "SELECT machine, how = 'completed', run_ms FROM (SELECT id FROM jobs WHERE (project, command) =
@@ -618,7 +494,7 @@ impl Coordinator {
              JOIN attempts ON job = id WHERE fault = 'job' ORDER BY job DESC",
         )?;
         let limit = most * 2 * items(&self.state["nodes"]).count() as u64;
-        let mut runs: HashMap<String, Vec<u64>> = HashMap::new();
+        let mut runs: HashMap<i64, Vec<u64>> = HashMap::new();
         let mut rows = query.query([job, limit as i64])?;
         while let Some(row) = rows.next()? {
             let times = runs.entry(row.get(0)?).or_default();
@@ -631,44 +507,22 @@ impl Coordinator {
         Ok(runs)
     }
 
-    /// What the last runs of a command used, with some spare memory, but never under the default.
-    fn learned_needs(&self, project: &str, command: &Value) -> Res<Value> {
+    /// What the last runs of a command used, with some spare memory.
+    fn used_before(&self, request: &Value) -> Res<Value> {
         let mut query = self.db.prepare(
             "SELECT max(peak_mb), max((cpu_ms + run_ms - 1) / max(run_ms, 1)) FROM
                (SELECT id FROM jobs WHERE project = ?1 AND command = ?2 ORDER BY id DESC LIMIT ?3)
              JOIN attempts ON job = id",
         )?;
         let recent = self.settings.num("recent_runs")? as i64;
+        let command = request["command"].to_string();
         let (peak, cores): (Option<i64>, Option<i64>) = query
-            .query_row(params![project, command.to_string(), recent], |r| {
+            .query_row(params![request["project"].as_str(), command, recent], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?;
         let spare = 100 + self.settings.num("spare_memory_percent")?;
         let ram = (peak.unwrap_or(0) as u64 * spare).div_ceil(100);
         Ok(json!({"ram_mb": ram, "cores": cores}))
-    }
-
-    /// The submitter's word is final. What is learned may not ask for more than a machine has.
-    fn needs(&self, request: &Value, machine: Option<&str>) -> Res<Value> {
-        let project = request["project"].as_str().ok_or("project missing")?;
-        let learned = self.learned_needs(project, &request["command"])?;
-        let names = self.names()?;
-        let mut needs = json!({});
-        for (i, kind) in items(&self.config["kinds"]).enumerate() {
-            let kind = kind.as_str().unwrap_or("");
-            let Ok(least) = self.settings.num(&format!("default_job.{kind}")) else {
-                continue;
-            };
-            let allowed = items(&self.state["nodes"]).filter(|node| {
-                let name = node["id"].as_i64().and_then(|id| names.get(&id));
-                machine.is_none() || name.map(String::as_str) == machine
-            });
-            let largest = allowed.filter_map(|node| node["cap"][i].as_u64()).max();
-            let wanted = learned[kind].as_u64().unwrap_or(0);
-            let wanted = wanted.min(largest.unwrap_or(0)).max(least);
-            needs[kind] = request["needs"][kind].as_u64().unwrap_or(wanted).into();
-        }
-        Ok(needs)
     }
 
     fn vector(&self, amounts: &Value) -> Value {
@@ -677,22 +531,28 @@ impl Coordinator {
             .collect()
     }
 
-    fn node(&self, request: &Value) -> Res<i64> {
-        let name = request["worker"].as_str().ok_or("worker name missing")?;
-        let id = self
-            .db
-            .query_row("SELECT id FROM nodes WHERE name = ?1", [name], |r| r.get(0));
-        Ok(id.optional()?.unwrap_or(0))
+    fn node(&self, name: &Value) -> Res<Option<i64>> {
+        let name = name.as_str().ok_or("machine name missing")?;
+        let id = "SELECT id FROM nodes WHERE name = ?1";
+        Ok(self.db.query_row(id, [name], |r| r.get(0)).optional()?)
+    }
+
+    /// The jobs placed on a machine, each with what it was given there.
+    fn on(&self, node: i64) -> impl Iterator<Item = (&Value, &Value)> {
+        items(&self.state["alloc"]).filter_map(move |alloc| {
+            let part = items(&alloc["parts"]).find(|p| p["node"] == node)?;
+            Some((&alloc["spec"], part))
+        })
     }
 
     /// Whether the attempt in a request is or was this machine's.
     fn has(&self, node: i64, request: &Value) -> Res<bool> {
         let (job, attempt) = (&request["job"], &request["attempt"]);
-        let now = items(&self.state["alloc"])
-            .filter(|a| a["spec"]["id"] == *job && a["spec"]["attempts"] == *attempt)
-            .any(|a| items(&a["parts"]).any(|p| p["node"] == node));
-        let before = "SELECT EXISTS (SELECT 1 FROM attempts JOIN nodes ON name = machine
-            WHERE job = ?1 AND attempt = ?2 AND nodes.id = ?3)";
+        let now = self
+            .on(node)
+            .any(|(spec, _)| spec["id"] == *job && spec["attempts"] == *attempt);
+        let before = "SELECT EXISTS (SELECT 1 FROM attempts
+            WHERE job = ?1 AND attempt = ?2 AND machine = ?3)";
         let ended = params![job.as_i64(), attempt.as_i64(), node];
         Ok(now || self.db.query_row(before, ended, |r| r.get(0))?)
     }
@@ -708,12 +568,13 @@ impl Coordinator {
 
     fn handle(&mut self, request: &Value) -> Res<Value> {
         let kind = request["do"].as_str().unwrap_or("");
+        let mut worker = 0;
         if matches!(kind, "renew" | "complete" | "fail" | "output") {
-            let id = self.node(request)?;
-            if !items(&self.state["nodes"]).any(|n| n["id"] == id) {
+            worker = self.node(&request["worker"])?.unwrap_or(0);
+            if !items(&self.state["nodes"]).any(|n| n["id"] == worker) {
                 return Ok(json!({"join": true}));
             }
-            self.heard.insert(id, Instant::now());
+            self.heard.insert(worker, Instant::now());
         }
         let reply = match kind {
             "submit" => self.submit(request)?,
@@ -721,18 +582,13 @@ impl Coordinator {
                 json!({"cancelled": self.event(json!({"type": "cancel", "job": request["job"]}), None)?})
             }
             "join" => {
-                let name = request["worker"].as_str().ok_or("worker name missing")?;
-                self.db.execute(
-                    "INSERT INTO nodes (name) VALUES (?1) ON CONFLICT (name) DO NOTHING",
-                    [name],
+                let (id, joins): (i64, i64) = self.db.query_row(
+                    "INSERT INTO nodes (name) VALUES (?1) ON CONFLICT (name) DO UPDATE SET name = name
+                     RETURNING id, joins",
+                    [request["worker"].as_str().ok_or("worker name missing")?],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                let id = self.node(request)?;
                 if !self.is_next_join(id, request["joins"].as_i64())? {
-                    let joins: i64 =
-                        self.db
-                            .query_row("SELECT joins FROM nodes WHERE id = ?1", [id], |r| {
-                                r.get(0)
-                            })?;
                     return Ok(json!({"joins": joins}));
                 }
                 let owner = request["mode"] == "ownerBusy";
@@ -743,19 +599,16 @@ impl Coordinator {
                 json!({"config": self.config})
             }
             "renew" => {
-                let id = self.node(request)?;
-                self.event(
-                    json!({"type": "renew", "node": id, "running": request["running"]}),
-                    None,
-                )?;
+                let event = json!({"type": "renew", "node": worker, "running": request["running"]});
+                self.event(event, None)?;
                 if request["load"].is_object() {
-                    self.loads.insert(id, request["load"].clone());
+                    self.loads.insert(worker, request["load"].clone());
                 }
                 self.settle()?;
-                return self.assigned(id);
+                return self.assigned(worker);
             }
             "complete" | "fail" => {
-                if !self.has(self.node(request)?, request)? {
+                if !self.has(worker, request)? {
                     return Ok(json!({"accepted": false}));
                 }
                 let mut event = request.clone();
@@ -763,14 +616,13 @@ impl Coordinator {
                 json!({"accepted": self.event(event, None)?})
             }
             "output" => {
-                if !self.has(self.node(request)?, request)? {
-                    return Ok(json!({}));
-                }
-                if self.full.load(Ordering::Relaxed) {
-                    return Ok(json!({"later": true}));
-                }
-                if let Err(e) = self.save_output(request) {
-                    println!("output not saved: {e}");
+                if self.has(worker, request)? {
+                    if self.full.load(Ordering::Relaxed) {
+                        return Ok(json!({"later": true}));
+                    }
+                    if let Err(e) = self.save_output(request) {
+                        println!("output not saved: {e}");
+                    }
                 }
                 return Ok(json!({}));
             }
@@ -790,10 +642,12 @@ impl Coordinator {
 
     /// Placing waiting jobs. If that fails, running jobs and other requests go on.
     fn settle(&mut self) -> Res<()> {
-        let trouble = match self.place_jobs() {
+        let facts = self.facts();
+        let filled = facts.and_then(|f| self.event(json!({"type": "fill", "facts": f}), None));
+        let trouble = match filled {
             Err(e) if is_fatal(&*e) => return Err(e),
             Err(e) => e.to_string(),
-            Ok(()) => String::new(),
+            Ok(_) => String::new(),
         };
         if trouble != self.trouble && !trouble.is_empty() {
             println!("jobs cannot be placed: {trouble}");
@@ -821,70 +675,59 @@ impl Coordinator {
             .query_row("SELECT coalesce(max(id), 0) + 1 FROM jobs", [], |r| {
                 r.get(0)
             })?;
-        let machine = request["on"].as_str();
-        let needs = self.needs(request, machine)?;
-        if needs["cores"].as_u64().unwrap_or(0) == 0 || needs["ram_mb"].as_u64().unwrap_or(0) == 0 {
-            return Err("a job needs at least 1 core and 1 MB of memory".into());
+        for key in ["submitter", "project"] {
+            request[key].as_str().ok_or(format!("{key} missing"))?;
         }
-        let names = self.names()?;
-        if let Some(name) = machine
-            && !names.values().any(|known| known == name)
-        {
-            let mut known: Vec<String> = names.into_values().collect();
-            known.sort();
-            return Err(
-                format!("no machine is called {name}; there is {}", known.join(", ")).into(),
-            );
+        let mut request = request.clone();
+        if request["on"].is_string() {
+            let Some(machine) = self.node(&request["on"])? else {
+                let known = "SELECT coalesce(group_concat(name, ', '), 'none') FROM (SELECT name FROM nodes ORDER BY name)";
+                let known: String = self.db.query_row(known, [], |r| r.get(0))?;
+                let name = &request["on"];
+                return Err(format!("no machine is called {name}; there is {known}").into());
+            };
+            request["on"] = machine.into();
         }
-        let demand = self.vector(&needs);
-        let job = json!({"id": id, "demand": demand, "each": self.vector(&json!({"local": 1}))});
-        let row = NewJob {
-            id,
-            request: key,
-            submitter: request["submitter"].as_str().ok_or("submitter missing")?,
-            project: request["project"].as_str().ok_or("project missing")?,
-            command: &request["command"],
-            source: &request["source"],
-            machine,
-        };
-        self.event(json!({"type": "submit", "job": job}), Some(row))?;
+        let kinds = items(&self.config["kinds"]).filter_map(Value::as_str);
+        let given: Vec<Option<u64>> = kinds.map(|k| request["needs"][k].as_u64()).collect();
+        let wish = json!({"given": given, "only": request["on"],
+            "least": self.vector(self.settings.default_job()),
+            "learned": self.vector(&self.used_before(&request)?),
+            "each": self.vector(&json!({"local": 1}))});
+        let event = json!({"type": "submit", "job": id, "wish": wish});
+        self.event(event, Some(&request))?;
         Ok(json!({"job": id}))
     }
 
     fn assigned(&self, node: i64) -> Res<Value> {
         let mut jobs = Vec::new();
-        for alloc in items(&self.state["alloc"]) {
-            if let Some(part) = items(&alloc["parts"]).find(|p| p["node"] == node) {
-                let id = alloc["spec"]["id"].as_i64();
-                let (command, project, source): (String, String, Option<String>) =
-                    self.db.query_row(
-                        "SELECT command, project, source FROM jobs WHERE id = ?1",
-                        [id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )?;
-                let command: Value = serde_json::from_str(&command)?;
-                let source: Value = serde_json::from_str(source.as_deref().unwrap_or("null"))?;
-                let booked: serde_json::Map<String, Value> = items(&self.config["kinds"])
-                    .zip(items(&part["demand"]))
-                    .filter_map(|(kind, amount)| Some((kind.as_str()?.into(), amount.clone())))
-                    .collect();
-                jobs.push(json!({"job": id, "attempt": alloc["spec"]["attempts"],
-                    "command": command, "project": project, "source": source, "booked": booked}));
-            }
+        for (spec, part) in self.on(node) {
+            let (command, project, source): (String, String, Option<String>) = self.db.query_row(
+                "SELECT command, project, source FROM jobs WHERE id = ?1",
+                [spec["id"].as_i64()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let command: Value = serde_json::from_str(&command)?;
+            let source: Value = serde_json::from_str(source.as_deref().unwrap_or("null"))?;
+            let booked: serde_json::Map<String, Value> = items(&self.config["kinds"])
+                .zip(items(&part["demand"]))
+                .filter_map(|(kind, amount)| Some((kind.as_str()?.into(), amount.clone())))
+                .collect();
+            jobs.push(json!({"job": spec["id"], "attempt": spec["attempts"],
+                "command": command, "project": project, "source": source, "booked": booked}));
         }
         Ok(json!({"jobs": jobs}))
     }
 
     /// Writes at the position given, so a repeated or late message changes nothing.
     fn save_output(&self, request: &Value) -> Res<()> {
-        let number = |key: &str| request[key].as_u64().ok_or(format!("{key} missing"));
-        let name = format!("{}-{}.log", number("job")?, number("attempt")?);
+        let number = |key: &str| request[key].as_i64().ok_or(format!("{key} missing"));
         let mut file = File::options()
             .create(true)
             .write(true)
             .truncate(false)
-            .open(self.output.join(name))?;
-        file.seek(SeekFrom::Start(number("at")?))?;
+            .open(self.output_file(number("job")?, number("attempt")?))?;
+        file.seek(SeekFrom::Start(number("at")? as u64))?;
         let text = request["text"].as_str().ok_or("text missing")?;
         Ok(file.write_all(&wire::text_to_bytes(text))?)
     }
@@ -892,11 +735,10 @@ impl Coordinator {
     /// What has changed since the request was sent, or nothing yet.
     fn news(&self, request: &Value) -> Res<Option<Value>> {
         if request["worker"].is_string() {
-            let node = self.node(request)?;
-            let has = |a: &&Value| items(&a["parts"]).any(|p| p["node"] == node);
-            let assigned: Value = items(&self.state["alloc"])
-                .filter(has)
-                .map(|a| json!([a["spec"]["id"], a["spec"]["attempts"]]))
+            let node = self.node(&request["worker"])?.unwrap_or(0);
+            let assigned: Value = self
+                .on(node)
+                .map(|(spec, _)| json!([spec["id"], spec["attempts"]]))
                 .collect();
             let changed = assigned != request["seen"];
             return Ok(changed.then(|| json!({"seen": assigned})));
@@ -953,12 +795,14 @@ impl Coordinator {
     fn status(&self, request: &Value) -> Res<Value> {
         let mut nodes = Vec::new();
         for node in items(&self.state["nodes"]) {
-            let heard = node["id"].as_i64().and_then(|id| self.heard.get(&id));
+            let id = node["id"].as_i64().unwrap_or(0);
+            let told = |what: &str| items(&self.told[what]).any(|one| *one == id);
+            let quiet = node["mode"] == "up" && told("silent");
             nodes.push(
-                json!({"name": self.name(&node["id"])?, "mode": node["mode"],
-                "resting": items(&self.told["resting"]).any(|one| *one == node["id"]),
-                "load": node["id"].as_i64().and_then(|id| self.loads.get(&id)),
-                "heard_seconds_ago": heard.map(|t| t.elapsed().as_secs())}),
+                json!({"name": self.name(&node["id"])?, "resting": told("resting"),
+                "mode": if quiet { "suspect".into() } else { node["mode"].clone() },
+                "load": self.loads.get(&id),
+                "heard_seconds_ago": self.heard.get(&id).map(|t| t.elapsed().as_secs())}),
             );
         }
         let mut jobs = self.jobs(request["job"].as_i64())?;
@@ -988,8 +832,10 @@ impl Coordinator {
             .map(|a| (a["spec"]["id"].as_i64(), a))
             .collect();
         let mut query = self.db.prepare(
-            "SELECT id, request, command, outcome, fails, submitter, project, source, result, delivered,
-               attempts.machine, attempts.attempt, attempts.exit, how, run_ms, peak_mb, jobs.machine
+            "SELECT id, request, command, outcome,
+               (SELECT count(*) FROM attempts WHERE job = id AND fault = 'unknown'), submitter, project, source, result, delivered,
+               (SELECT name FROM nodes WHERE nodes.id = attempts.machine), attempts.attempt, attempts.exit,
+               how, run_ms, peak_mb, (SELECT name FROM nodes WHERE nodes.id = jobs.machine)
              FROM jobs LEFT JOIN attempts ON job = id AND attempt =
                (SELECT max(attempt) FROM attempts WHERE job = id)
              WHERE ?1 = id OR (?1 IS NULL AND (closed IS NULL OR id IN
@@ -1016,19 +862,24 @@ impl Coordinator {
                 job["state"] = format!("placed on {name}").into();
                 job["attempt"] = alloc["spec"]["attempts"].clone();
             } else if job["closed"] == false {
-                job["state"] = if items(&self.told["tooBig"]).any(|big| *big == id) {
-                    let machine = text(16)?.unwrap_or("any machine".into());
-                    format!("too big for {machine}").into()
-                } else if items(&self.told["pausing"]).any(|one| *one == id) {
-                    "waiting to try again".into()
-                } else if self.told["promise"][0] == id {
-                    format!("next on {}", self.name(&self.told["promise"][1])?).into()
-                } else if let Some(wait) = items(&self.told["waits"]).find(|wait| wait[0] == id) {
-                    let name = self.name(&wait[1])?;
-                    format!("waiting for {name}, which should finish it sooner").into()
-                } else {
-                    "waiting".into()
-                };
+                let mut waiting = items(&self.told["waiting"]);
+                let why = waiting.find(|w| w[0] == id).map_or(&Value::Null, |w| &w[1]);
+                job["state"] = match why[0].as_str() {
+                    Some("tooBig") => {
+                        format!(
+                            "too big for {}",
+                            text(16)?.as_deref().unwrap_or("any machine")
+                        )
+                    }
+                    Some("pausing") => "waiting to try again".into(),
+                    Some("next") => format!("next on {}", self.name(&why[1])?),
+                    Some("behind") => {
+                        let name = self.name(&why[1])?;
+                        format!("waiting for {name}, which should finish it sooner")
+                    }
+                    _ => "waiting".into(),
+                }
+                .into();
             }
             jobs.push(job);
         }
@@ -1044,12 +895,9 @@ impl Coordinator {
         )?;
         for (job, _, path) in self.outputs()? {
             still_alive()?;
-            let old = "SELECT count(*) FROM jobs WHERE id = ?1 AND closed < ?2";
-            if self
-                .db
-                .query_row(old, [job, cutoff as i64], |r| r.get::<_, i64>(0))?
-                == 1
-            {
+            let old = "SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND closed < ?2)";
+            let old: bool = self.db.query_row(old, [job, cutoff as i64], |r| r.get(0))?;
+            if old {
                 std::fs::remove_file(path)?;
             }
         }
@@ -1115,6 +963,17 @@ fn answer(result: Res<Value>) -> Res<Value> {
     }
 }
 
+/// Goes on after anything that is not a broken database or clock.
+fn survive(what: &str, done: Res<()>) -> Res<()> {
+    match done {
+        Err(e) if !is_fatal(&*e) => {
+            println!("{what}: {e}");
+            Ok(())
+        }
+        done => done,
+    }
+}
+
 /// Whether the clock has been right since this machine started. A clock that is ahead ends leases
 /// early, and then a job could run twice. The kernel forgets this after hours without internet.
 fn clock_was_set() -> Res<bool> {
@@ -1136,10 +995,10 @@ pub fn start(settings: &Settings) -> Res<()> {
 pub fn run(settings: &Settings) -> Res<()> {
     let mut told = false;
     while !clock_was_set()? {
-        if !told {
-            println!("waiting for the clock to be set from the network");
-            told = true;
-        }
+        wire::say_once(
+            &mut told,
+            "waiting for the clock to be set from the network",
+        );
         std::thread::sleep(settings.pause());
     }
     let listen = settings.text("listen")?;
@@ -1170,17 +1029,11 @@ pub fn run(settings: &Settings) -> Res<()> {
     loop {
         still_alive()?;
         if cleaned.is_none_or(|t| t.elapsed() > Duration::from_millis(DAY_MS)) {
-            if let Some(e) =
-                answer(coordinator.forget_old_history().map(|()| Value::Null))?["error"].as_str()
-            {
-                println!("old history not deleted: {e}");
-            }
+            survive("old history not deleted", coordinator.forget_old_history())?;
             cleaned = Some(Instant::now());
         }
         if ticked.elapsed() >= beat {
-            if let Some(e) = answer(coordinator.tick().map(|()| Value::Null))?["error"].as_str() {
-                println!("missed a beat: {e}");
-            }
+            survive("missed a beat", coordinator.tick())?;
             ticked = Instant::now();
         }
         let mut wait = beat.saturating_sub(ticked.elapsed());

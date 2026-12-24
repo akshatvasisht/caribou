@@ -14,52 +14,66 @@ set_option autoImplicit false
 namespace Pool
 variable {ι : Type}
 
+/-- One attempt that did not end by itself: it could not run or was killed, or its machine was lost. -/
+structure Failure where
+  node : Nat
+  time : Nat
+  lost : Bool
+
 /-- What the caller knows about a waiting job. `since` is when its submitter's last job closed. -/
 structure Ask where
   job : Nat
   who : Nat
   since : Nat
-  overdue : Bool
+  submitted : Nat
   only : Option Nat
-  /-- Where its earlier attempts failed or were lost, one entry for each, and when the last one was. -/
-  failed : List Nat
-  lastFailed : Nat
+  failures : List Failure
   /-- Where the same code and command exited with an error and never finished well. -/
   erred : List Nat
   /-- How long the last completed runs of the same command took, sorted, for each machine it was tried
   on. -/
   runs : List (Nat × List Nat)
 
-/-- A placed job: when it was placed, and `Ask.runs` for the machine it is on. -/
+/-- A placed job: whose it is, when it was placed, and `Ask.runs` for the machine it is on. -/
 structure Going where
   job : Nat
+  who : Nat
   placed : Nat
   runs : List Nat
 
-/-- What a machine last reported: how busy it is, and the most a new job may ask of it. -/
-structure Seen (ι : Type) where
+/-- How long ago a machine was heard from, or the caller started if that is later, and what the machine
+last measured, if it has. -/
+structure Seen where
   node : Nat
+  quiet : Nat
   busy : Nat
-  free : Res ι
+  ram : Option Nat
+  disk : Option Nat
 
 structure Facts (ι : Type) where
   asks : List Ask
-  /-- The submitter of each job already placed. -/
-  placed : List Nat
-  seen : List (Seen ι)
   going : List Going
+  seen : List Seen
+  /-- For each machine, how many different jobs in a row could not run there, and when the last was. -/
+  trouble : List (Nat × Nat × Nat)
   cores : ι
   gpu : ι
+  ram : ι
+  now : Nat
   /-- Loads closer than this count as equal. -/
   step : Nat
   margin : Nat
-  now : Nat
+  /-- A machine quiet for longer gets no new work. -/
+  silence : Nat
+  leastDisk : Nat
+  /-- How long a job waits before one machine is kept clear for it. -/
+  patience : Nat
   /-- How long a job waits after its first failure. -/
   pause : Nat
-  /-- For each machine, how many different jobs in a row could not run there, and when the last was. -/
-  trouble : List (Nat × Nat × Nat)
-  /-- A machine is avoided for `rest` once this many jobs in a row could not run there. -/
+  /-- A job that failed this often is given up, and a machine where this many jobs in a row could not
+  run is avoided for `rest`. -/
   tooMany : Nat
+  mostLost : Nat
   rest : Nat
 
 /-! ## Order: submitters take turns -/
@@ -73,7 +87,8 @@ def before (x y : Nat × Ask) : Bool :=
   decide (x.1 < y.1 ∨ (x.1 = y.1 ∧ x.2.since ≤ y.2.since))
 
 /-- `asks` is oldest first, and equal turns stay in that order. -/
-def inTurn (f : Facts ι) : List (Nat × Ask) := (turns f.placed f.asks).mergeSort before
+def inTurn (f : Facts ι) : List (Nat × Ask) :=
+  (turns (f.going.map (·.who)) f.asks).mergeSort before
 
 theorem turns_jobs : ∀ (asks : List Ask) (placed : List Nat), (turns placed asks).map (·.2) = asks
   | [], _ => rfl
@@ -81,7 +96,7 @@ theorem turns_jobs : ∀ (asks : List Ask) (placed : List Nat), (turns placed as
 
 /-- **Nobody is left out.** -/
 theorem inTurn_perm (f : Facts ι) : ((inTurn f).map (·.2)).Perm f.asks := by
-  have h := (List.mergeSort_perm (turns f.placed f.asks) before).map (·.2)
+  have h := (List.mergeSort_perm (turns (f.going.map (·.who)) f.asks) before).map (·.2)
   rwa [turns_jobs] at h
 
 /-- **Turns are kept.** Nobody's next job goes ahead of someone who has had fewer turns. -/
@@ -92,21 +107,81 @@ theorem inTurn_sorted (f : Facts ι) : (inTurn f).Pairwise fun x y => x.1 ≤ y.
     · intro a b; simp only [before, Bool.or_eq_true, decide_eq_true_eq]; omega
   exact h.imp fun {x y} hxy => by simp only [before, decide_eq_true_eq] at hxy; omega
 
+/-! ## What to book -/
+
+/-- What is known about a new job: what its submitter gave, the least to book where nothing was given, and
+what past runs used. -/
+structure Wish (ι : Type) where
+  given : ι → Option Nat
+  least : Res ι
+  learned : Res ι
+  each : Res ι
+  only : Option Nat
+
+/-- What was learned counts only as far as a machine has it. -/
+def Wish.upTo (w : Wish ι) (cap : Res ι) : Res ι := fun i =>
+  (w.given i).getD (Nat.max (w.least i) (Nat.min (w.learned i) (cap i)))
+
+def mayUse (only : Option Nat) (nd : Node ι) : Bool := only.isNone || only == some nd.id
+
+/-- The machine that allows the most memory, since running out of it ends a job. -/
+def bookFor [DecidableRel (@Res.le ι)] (ram cores : ι) (w : Wish ι) (nodes : List (Node ι)) :
+    Option (Node ι) :=
+  let able := nodes.filter fun nd => mayUse w.only nd && decide (Res.le (Res.max (w.upTo nd.cap) w.each) nd.cap)
+  let more (x y : Node ι) := let (x, y) := (w.upTo x.cap, w.upTo y.cap)
+    decide (y ram < x ram ∨ (y ram = x ram ∧ y cores ≤ x cores))
+  (able.mergeSort more).head?
+
+def book [DecidableRel (@Res.le ι)] (ram cores : ι) (w : Wish ι) (nodes : List (Node ι)) : Res ι :=
+  w.upTo ((bookFor ram cores w nodes).elim Res.zero (·.cap))
+
+/-- **The submitter's word is final.** -/
+theorem book_given [DecidableRel (@Res.le ι)] {ram cores i : ι} {w : Wish ι} {nodes : List (Node ι)}
+    {n : Nat} (h : w.given i = some n) : book ram cores w nodes i = n := by
+  simp [book, Wish.upTo, h]
+
+theorem book_least [DecidableRel (@Res.le ι)] {ram cores i : ι} {w : Wish ι} {nodes : List (Node ι)}
+    (h : w.given i = none) : w.least i ≤ book ram cores w nodes i := by
+  simp only [book, Wish.upTo, h, Option.getD_none]; exact Nat.le_max_left _ _
+
+/-- **What was learned never makes a job too big.** If a machine could run it with nothing learned, one can
+run it with what is booked. -/
+theorem book_fits [DecidableRel (@Res.le ι)] {ram cores : ι} {w : Wish ι} {nodes : List (Node ι)}
+    {nd : Node ι} (hn : nd ∈ nodes) (hu : mayUse w.only nd = true)
+    (h : Res.le (Res.max (w.upTo Res.zero) w.each) nd.cap) :
+    ∃ m ∈ nodes, mayUse w.only m = true ∧ Res.le (Res.max (book ram cores w nodes) w.each) m.cap := by
+  cases hb : bookFor ram cores w nodes with
+  | none => exact ⟨nd, hn, hu, by simpa [book, hb] using h⟩
+  | some m =>
+    have hm := List.mem_filter.mp ((List.mergeSort_perm _ _).subset (List.mem_of_head? hb))
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hm
+    exact ⟨m, hm.1, hm.2.1, by simpa [book, hb] using hm.2.2⟩
+
 /-! ## Which machines a job may use -/
 
 variable [DecidableRel (@Res.le ι)]
 
 /-- Big enough when empty, and the one asked for if one was. -/
 def couldRun (a : Ask) (q : Spec ι) (nd : Node ι) : Bool :=
-  decide (Res.le (need q) nd.cap) && (a.only.isNone || a.only == some nd.id)
+  decide (Res.le (need q) nd.cap) && mayUse a.only nd
 
 def wastesGpu (f : Facts ι) (q : Spec ι) (nd : Node ι) : Bool :=
   decide (0 < nd.cap f.gpu) && q.demand f.gpu == 0
 
 def specOf (s : State ι) (a : Ask) : Option (Spec ι) := s.queue.find? (·.id == a.job)
 
+def answers (f : Facts ι) (nd : Node ι) : Bool :=
+  f.seen.any fun m => m.node == nd.id && decide (m.quiet ≤ f.silence)
+
+/-- Its owner is away, and it was heard from not long ago. -/
+def ready (f : Facts ι) (nd : Node ι) : Bool := nd.mode == .up && answers f nd
+
+/-- What a machine measured last leaves room for this job. -/
 def hasRoom (f : Facts ι) (q : Spec ι) (nd : Node ι) : Bool :=
-  f.seen.all fun m => m.node != nd.id || decide (Res.le q.demand m.free)
+  f.seen.all fun m => m.node != nd.id ||
+    (m.ram.all (decide <| q.demand f.ram ≤ ·) && m.disk.all (decide <| f.leastDisk ≤ ·))
+
+def overdue (f : Facts ι) (a : Ask) : Bool := decide (a.submitted + f.patience ≤ f.now)
 
 /-! ### After a failure -/
 
@@ -116,16 +191,22 @@ def wait (pause : Nat) : Nat → Nat
   | n + 1 => pause * 2 ^ min n 6
 
 def pausing (f : Facts ι) (a : Ask) : Bool :=
-  decide (f.now < a.lastFailed + wait f.pause a.failed.length)
+  let last := (a.failures.map (·.time)).foldl max 0
+  decide (f.now < last + wait f.pause a.failures.length)
+
+/-- It failed too often, or it was on too many machines when they were lost. -/
+def gaveUp (f : Facts ι) (a : Ask) : Bool :=
+  let (lost, failed) := a.failures.partition (·.lost)
+  decide (f.tooMany ≤ failed.length ∨ f.mostLost ≤ lost.length)
 
 def resting (f : Facts ι) (n : Nat) : Bool :=
   f.trouble.any fun (m, jobs, last) => m == n && decide (f.tooMany ≤ jobs ∧ f.now < last + f.rest)
 
 def doubtful (f : Facts ι) (a : Ask) (nd : Node ι) : Bool :=
-  a.failed.contains nd.id || a.erred.contains nd.id || resting f nd.id
+  a.failures.any (·.node == nd.id) || a.erred.contains nd.id || resting f nd.id
 
 def canTake (f : Facts ι) (a : Ask) (q : Spec ι) (nd : Node ι) : Bool :=
-  nd.mode == .up && couldRun a q nd && hasRoom f q nd
+  ready f nd && couldRun a q nd && hasRoom f q nd
 
 /-- Open to this job, and not doubtful unless every machine open to it is. -/
 def suits (f : Facts ι) (nodes : List (Node ι)) (a : Ask) (q : Spec ι) (nd : Node ι) : Bool :=
@@ -146,9 +227,9 @@ theorem wait_le (pause n : Nat) : wait pause n ≤ pause * 64 := by
 /-- The oldest overdue job that some machine can run, and the machine kept clear for it. -/
 def promise (f : Facts ι) (s : State ι) : Option (Nat × Nat) :=
   f.asks.findSome? fun a => do
-    guard (a.overdue && !pausing f a)
+    guard (overdue f a && !pausing f a)
     let q ← specOf s a
-    let kept := s.nodes.filter fun nd => nd.mode == .up && couldRun a q nd
+    let kept := s.nodes.filter fun nd => ready f nd && couldRun a q nd
     let trusted := kept.filter (!doubtful f a ·)
     let able := if trusted.isEmpty then kept else trusted
     let nd ← (able.find? (!wastesGpu f q ·)).or able.head?
@@ -168,21 +249,26 @@ theorem promised_is_kept {f : Facts ι} {j m : Nat} {nodes : List (Node ι)} {a 
   · exact absurd hm.symm h
   · exact h.symm
 
-/-- **A job goes only where it was allowed to,** and never where outside work has left no room. -/
+/-- **A job goes only where it was allowed to,** to a machine that still answers, and never where outside
+work has left too little memory or disk. -/
 theorem able_allowed {f : Facts ι} {k : Option (Nat × Nat)} {nodes : List (Node ι)} {a : Ask}
     {q : Spec ι} {nd : Node ι} (h : nd ∈ able f k nodes a q) :
-    (∀ n, a.only = some n → nd.id = n) ∧
-    ∀ m ∈ f.seen, m.node = nd.id → Res.le q.demand m.free := by
+    (∀ n, a.only = some n → nd.id = n) ∧ (∃ m ∈ f.seen, m.node = nd.id ∧ m.quiet ≤ f.silence) ∧
+    ∀ m ∈ f.seen, m.node = nd.id →
+      (∀ ram, m.ram = some ram → q.demand f.ram ≤ ram) ∧ ∀ disk, m.disk = some disk → f.leastDisk ≤ disk := by
   simp only [able, List.mem_filter, Bool.and_eq_true] at h
   have ho := suits_open h.2.1.1
-  simp only [canTake, couldRun, hasRoom, Bool.and_eq_true, List.all_eq_true, Bool.or_eq_true,
-    decide_eq_true_eq] at ho
-  refine ⟨fun n hn => ?_, fun m hm e => ?_⟩
+  simp only [canTake, ready, answers, couldRun, mayUse, hasRoom, Bool.and_eq_true, List.all_eq_true, List.any_eq_true,
+    Bool.or_eq_true, decide_eq_true_eq] at ho
+  obtain ⟨m, hm, he, hq⟩ := ho.1.1.2
+  refine ⟨fun n hn => ?_, ⟨m, hm, by simpa using he, hq⟩, fun m hm e => ?_⟩
   · have := ho.1.2.2
     simp [hn] at this
     exact this.symm
   · have := ho.2 m hm
-    simpa [e] using this
+    simp only [e, bne_self_eq_false, Bool.false_eq_true, false_or, Option.all_eq_true,
+      decide_eq_true_eq] at this
+    exact this
 
 /-- **A doubtful machine is the last resort:** it is used only if every machine open to the job is. -/
 theorem doubt_is_kept {f : Facts ι} {k : Option (Nat × Nat)} {nodes : List (Node ι)} {a : Ask}
@@ -310,7 +396,7 @@ structure Wait where
 with room by more than the margin. `ahead` are the jobs already waiting, counted one after another. -/
 def waits (f : Facts ι) (kept : Option (Nat × Nat)) (ahead : List Wait) (s : State ι) (a : Ask) :
     Option Wait := do
-  guard !a.overdue
+  guard !overdue f a
   let q ← specOf s a
   let nodes := ranked f s q (able f kept s.nodes a q)
   let here ← favourite f s a q nodes
@@ -330,7 +416,7 @@ theorem guard_some {p : Prop} [Decidable p] {u : Unit} : (guard p : Option Unit)
 overdue. -/
 theorem waits_sooner {f : Facts ι} {k : Option (Nat × Nat)} {ahead : List Wait} {s : State ι}
     {a : Ask} {w : Wait} (h : waits f k ahead s a = some w) :
-    a.overdue = false ∧ ∃ q here nd room, specOf s a = some q ∧
+    overdue f a = false ∧ ∃ q here nd room, specOf s a = some q ∧
       here ∈ able f k s.nodes a q ∧ past a here ≠ [] ∧
       nd ∈ able f k s.nodes a q ∧ nd.id = w.node ∧ past a nd ≠ [] ∧ opens f s q nd = some room ∧
       (room + median (past a nd)) * (100 + f.margin) ≤ median (past a here) * 100 := by
@@ -370,14 +456,39 @@ def serveAll (L : Nat) (f : Facts ι) (kept : Option (Nat × Nat)) :
     | some w => serveAll L f kept rest (w :: ahead) s
     | none => serveAll L f kept rest ahead (serve L f kept s a)
 
-/-- The jobs placed, and those left waiting for a machine that should finish them sooner. -/
-def fill (L : Nat) (f : Facts ι) (s : State ι) : State ι × List Wait :=
-  serveAll L f (promise f s) ((inTurn f).map (·.2)) [] s
+def giveUp (s : State ι) (asks : List Ask) : State ι := asks.foldl (fun s a => doCancel s a.job) s
 
-/-- Waiting jobs that no machine here could run even when empty. -/
-def tooBig (f : Facts ι) (s : State ι) : List Nat :=
-  if s.nodes.isEmpty then [] else
-  (f.asks.filter fun a => (specOf s a).any fun q => s.nodes.all fun nd => !couldRun a q nd).map (·.job)
+def trying (f : Facts ι) : Facts ι := { f with asks := f.asks.filter (!gaveUp f ·) }
+
+def onlyTried (f : Facts ι) (s : State ι) : State ι := giveUp s (f.asks.filter (gaveUp f))
+
+/-- The machine kept clear while filling, and for which job. -/
+def kept (f : Facts ι) (s : State ι) : Option (Nat × Nat) := promise (trying f) (onlyTried f s)
+
+/-- Closes the jobs that were tried too often and places the others. Also says which are left waiting
+for a machine that should finish them sooner. -/
+def fill (L : Nat) (f : Facts ι) (s : State ι) : State ι × List Wait :=
+  serveAll L (trying f) (kept f s) ((inTurn (trying f)).map (·.2)) [] (onlyTried f s)
+
+/-- Why a job is still waiting. -/
+inductive Why
+  | tooBig            -- no machine here could run it even when empty
+  | pausing
+  | next (node : Nat) -- kept clear for it
+  | behind (node : Nat)
+  | room
+  deriving DecidableEq, Repr
+
+def why (f : Facts ι) (s : State ι) (waiting : List Wait) (a : Ask) (q : Spec ι) : Why :=
+  if !s.nodes.isEmpty && s.nodes.all fun nd => !couldRun a q nd then .tooBig
+  else if pausing f a then .pausing
+  else match (promise f s).filter (·.1 == a.job), waiting.find? (·.job == a.job) with
+    | some (_, n), _ => .next n
+    | none, some w => .behind w.node
+    | none, none => .room
+
+def reasons (f : Facts ι) (s : State ι) (waiting : List Wait) : List (Nat × Why) :=
+  f.asks.filterMap fun a => (specOf s a).map fun q => (a.job, why f s waiting a q)
 
 theorem serve_mono (L : Nat) (f : Facts ι) (k : Option (Nat × Nat)) (s : State ι) (a : Ask) :
     (serve L f k s a).nodes = s.nodes ∧ (serve L f k s a).queue.Sublist s.queue ∧
@@ -414,9 +525,48 @@ theorem serveAll_inv (L : Nat) (hL : 0 < L) (f : Facts ι) (k : Option (Nat × N
     · exact serveAll_inv L hL f k rest _ s h
     · exact serveAll_inv L hL f k rest ahead _ (serve_inv h L hL f k a)
 
+omit [DecidableRel (@Res.le ι)] in
+theorem giveUp_inv : ∀ (asks : List Ask) (s : State ι), Inv s → Inv (giveUp s asks)
+  | [], _, h => h
+  | a :: rest, _, h => giveUp_inv rest _ (doCancel_inv h a.job)
+
 /-- Filling is safe whatever the caller reports. -/
 theorem fill_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (f : Facts ι) :
-    Inv (fill L f s).1 := serveAll_inv L hL f _ _ _ s h
+    Inv (fill L f s).1 := serveAll_inv L hL _ _ _ _ _ (giveUp_inv _ s h)
+
+omit [DecidableRel (@Res.le ι)] in
+theorem doCancel_mono (s : State ι) (j : Nat) :
+    (doCancel s j).nodes = s.nodes ∧ (doCancel s j).queue.Sublist s.queue := by
+  unfold doCancel; split
+  · exact ⟨rfl, List.filter_sublist⟩
+  · exact ⟨rfl, .refl _⟩
+
+omit [DecidableRel (@Res.le ι)] in
+theorem giveUp_mono : ∀ (asks : List Ask) (s : State ι),
+    (giveUp s asks).nodes = s.nodes ∧ (giveUp s asks).queue.Sublist s.queue
+  | [], _ => ⟨rfl, .refl _⟩
+  | a :: rest, s => by
+    have h1 := doCancel_mono s a.job
+    have h2 := giveUp_mono rest (doCancel s a.job)
+    exact ⟨h2.1.trans h1.1, h2.2.trans h1.2⟩
+
+omit [DecidableRel (@Res.le ι)] in
+theorem giveUp_closes : ∀ (asks : List Ask) (s : State ι), ∀ a ∈ asks,
+    ∀ q ∈ (giveUp s asks).queue, q.id ≠ a.job
+  | b :: rest, s, a, ha, q, hq => by
+    rcases List.mem_cons.mp ha with rfl | ha
+    · have hm := (giveUp_mono rest (doCancel s a.job)).2.subset hq
+      unfold doCancel at hm
+      split at hm
+      · simpa using (List.mem_filter.mp hm).2
+      · rename_i hn
+        exact fun e => hn (List.mem_append_left _ (List.mem_map.mpr ⟨q, hm, e⟩))
+    · exact giveUp_closes rest _ a ha q hq
+
+/-- **No job is tried for ever.** One that failed or was lost too often is closed, not left waiting. -/
+theorem fill_gives_up (L : Nat) (f : Facts ι) (s : State ι) {a : Ask} (ha : a ∈ f.asks)
+    (hg : gaveUp f a = true) : ∀ q ∈ (fill L f s).1.queue, q.id ≠ a.job := fun q hq =>
+  giveUp_closes _ s a (List.mem_filter.mpr ⟨ha, hg⟩) q ((serveAll_mono L _ _ _ _ _).2.1.subset hq)
 
 /-- At some point while filling, the job was better off waiting. -/
 def ChoseToWait (f : Facts ι) (k : Option (Nat × Nat)) (s : State ι) (a : Ask) : Prop :=
@@ -457,8 +607,8 @@ theorem serveAll_idle (L : Nat) (hL : 0 < L) (f : Facts ι) (k : Option (Nat × 
           have := (List.mem_filter.mp hnd).2
           simp only [Bool.and_eq_true] at this
           have := suits_open this.1.1
-          simp only [canTake, Bool.and_eq_true] at this
-          exact eq_of_beq this.1.1
+          simp only [canTake, ready, Bool.and_eq_true] at this
+          exact eq_of_beq this.1.1.1
         refine tryJob_blocked L a.job h _ q hq1 hqa nd (List.mem_filter.mp hnd).1
           (mem_arrange.mpr ⟨nd, hnd, rfl⟩) hup ?_
         rw [← hserve]
@@ -473,16 +623,29 @@ theorem serveAll_idle (L : Nat) (hL : 0 < L) (f : Facts ι) (k : Option (Nat × 
 of the machines it may use, or `waits_sooner` says why it was better off waiting. -/
 theorem fill_idle_only_to_finish_sooner {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L)
     (f : Facts ι) {a : Ask} (ha : a ∈ f.asks) {q : Spec ι} (hq : q ∈ (fill L f s).1.queue)
-    (hqa : q.id = a.job) {nd : Node ι} (hnd : nd ∈ able f (promise f s) s.nodes a q) :
-    ¬ Fits (fill L f s).1 q nd ∨ ChoseToWait f (promise f s) s a :=
-  serveAll_idle L hL f _ _ _ s h a ((inTurn_perm f).symm.subset ha) q hq hqa nd hnd
+    (hqa : q.id = a.job) {nd : Node ι} (hnd : nd ∈ able f (kept f s) s.nodes a q) :
+    ¬ Fits (fill L f s).1 q nd ∨ ChoseToWait (trying f) (kept f s) s a := by
+  have hn : (onlyTried f s).nodes = s.nodes := (giveUp_mono _ s).1
+  have hg : gaveUp f a = false := by
+    cases hg : gaveUp f a with
+    | false => rfl
+    | true => exact absurd hqa (fill_gives_up L f s ha hg q hq)
+  have ht : a ∈ (inTurn (trying f)).map (·.2) :=
+    (inTurn_perm (trying f)).symm.subset (List.mem_filter.mpr ⟨ha, by simp [hg]⟩)
+  rcases serveAll_idle L hL (trying f) (kept f s) _ [] _ (giveUp_inv _ s h) a ht q hq hqa nd
+    (by rw [show (giveUp s _).nodes = s.nodes from hn]; exact hnd) with h | ⟨x, s', w, hs, hw⟩
+  · exact .inl h
+  · exact .inr ⟨x, s', w, hs.trans hn, hw⟩
 
 /-- **Nothing usable is left idle for an overdue job,** so waiting to finish sooner has a limit. -/
 theorem fill_leaves_nothing_idle_when_overdue {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L)
-    (f : Facts ι) {a : Ask} (ha : a ∈ f.asks) (ho : a.overdue = true) {q : Spec ι}
+    (f : Facts ι) {a : Ask} (ha : a ∈ f.asks) (ho : a.submitted + f.patience ≤ f.now) {q : Spec ι}
     (hq : q ∈ (fill L f s).1.queue) (hqa : q.id = a.job) {nd : Node ι}
-    (hnd : nd ∈ able f (promise f s) s.nodes a q) : ¬ Fits (fill L f s).1 q nd :=
+    (hnd : nd ∈ able f (kept f s) s.nodes a q) : ¬ Fits (fill L f s).1 q nd :=
   (fill_idle_only_to_finish_sooner h L hL f ha hq hqa hnd).resolve_right
-    fun ⟨_, _, _, _, hw⟩ => by simp [(waits_sooner hw).1] at ho
+    fun ⟨_, _, _, _, hw⟩ => by
+      have := (waits_sooner hw).1
+      simp only [overdue, decide_eq_false_iff_not] at this
+      exact this ho
 
 end Pool

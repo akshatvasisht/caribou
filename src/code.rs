@@ -52,18 +52,12 @@ impl Git<'_> {
             }
             match wire::call(settings, &json!({"do": "status", "job": 0})) {
                 Ok(reply) if reply["full"] == true => {
-                    if !told {
-                        eprintln!("pool: waiting: the coordinator's disk is nearly full");
-                        told = true;
-                    }
+                    let why = "waiting: the coordinator's disk is nearly full";
+                    wire::say_once(&mut told, why);
                 }
                 Ok(_) => tries += 1,
                 Err(e) if e.is::<Refused>() => return Err(e),
-                Err(e) if !told => {
-                    eprintln!("pool: waiting for an answer: {e}");
-                    told = true;
-                }
-                Err(_) => {}
+                Err(e) => wire::say_once(&mut told, &format!("waiting for an answer: {e}")),
             }
             if tries == TRIES {
                 let said = String::from_utf8_lossy(&out.stderr);

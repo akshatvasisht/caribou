@@ -262,6 +262,14 @@ impl Pool {
         settings[key] = value;
         std::fs::write(path, settings.to_string()).unwrap();
     }
+    fn restart_with(&mut self, settings: Value) {
+        for (key, value) in settings.as_object().unwrap() {
+            self.set(key, value.clone());
+        }
+        self.kill_coordinator();
+        self.restart_coordinator();
+        self.wait("coordinator", |p| p.run(&["status"]).0);
+    }
     fn lose_database(&mut self) {
         self.kill_coordinator();
         for file in ["pool.db", "pool.db-wal", "pool.db-shm"] {
@@ -733,7 +741,8 @@ fn run_sends_the_code_as_it_is_and_brings_results_back() {
     ];
     let (code, shown, said) = pool.run_in(&folder.join("part"), &args);
     assert_eq!(code, 3, "{shown}{said}");
-    assert_eq!(pool.count("outcome = 'failed' AND fails = 0"), 1);
+    let blamed = "outcome = 'failed' AND (SELECT fault FROM attempts) = 'job'";
+    assert_eq!(pool.count(blamed), 1);
     let expected = "setting up\nnew\nfile\nuntracked\ncache\npart\nt3.json\n1\n";
     assert_eq!(shown, expected, "{said}");
     let read = |path: &str| std::fs::read_to_string(folder.join(path)).unwrap();
@@ -856,7 +865,7 @@ fn every_attempt_is_measured_and_logged() {
     pool.wait_for(&job, "completed");
     let db = pool.db();
     let mut query = db
-        .prepare("SELECT how, exit, run_ms, peak_mb, cpu_ms, busy_percent, machine FROM attempts")
+        .prepare("SELECT how, exit, run_ms, peak_mb, cpu_ms, busy_percent, name FROM attempts JOIN nodes ON id = machine")
         .unwrap();
     type Row = (String, i64, i64, i64, i64, i64, String);
     let rows: Vec<Row> = query
@@ -917,9 +926,7 @@ fn unused_copies_and_sent_code_are_deleted() {
         0
     );
     std::thread::sleep(Duration::from_secs(1));
-    pool.kill_coordinator();
-    pool.restart_coordinator();
-    pool.wait("coordinator", |p| p.run(&["status"]).0);
+    pool.restart_with(json!({}));
     let refs = Command::new("git")
         .args(["for-each-ref"])
         .current_dir(pool.dir.join("data/code.git"))
@@ -956,12 +963,8 @@ fn load(busy: u32, ram: u32, disk: u32) -> Value {
 
 #[test]
 fn a_job_goes_to_the_least_busy_machine_with_room() {
-    let pool = Pool::coordinator(&[], 1);
-    pool.set("disk_reserve_mb", 1000.into());
-    let mut pool = pool;
-    pool.kill_coordinator();
-    pool.restart_coordinator();
-    pool.wait("coordinator", |p| p.run(&["status"]).0);
+    let mut pool = Pool::coordinator(&[], 1);
+    pool.restart_with(json!({"disk_reserve_mb": 1000}));
     let size = json!({"cores": 10, "ram_mb": 8000, "local": 10});
     pretend_machine(&pool, 0, size.clone(), load(90, 8000, 9000));
     pretend_machine(&pool, 1, size.clone(), load(20, 8000, 9000));
@@ -1187,10 +1190,7 @@ fn a_job_waits_for_a_faster_machine_that_is_nearly_free() {
 #[test]
 fn a_job_stops_waiting_when_the_faster_machine_is_not_freed() {
     let mut pool = Pool::coordinator(&[], 60);
-    pool.set("hold_after_minutes", 60.into());
-    pool.kill_coordinator();
-    pool.restart_coordinator();
-    pool.wait("coordinator", |p| p.run(&["status"]).0);
+    pool.restart_with(json!({"hold_after_minutes": 60}));
     let size = json!({"cores": 1, "ram_mb": 8000, "local": 1});
     for worker in 0..2 {
         pretend_machine(&pool, worker, size.clone(), Value::Null);
@@ -1329,10 +1329,7 @@ fn nothing_is_lost_while_the_coordinators_disk_is_nearly_full() {
         });
     }
     let mut reserve = |amount: u32| {
-        pool.kill_coordinator();
-        pool.set("disk_reserve_mb", amount.into());
-        pool.restart_coordinator();
-        pool.wait("coordinator", |p| p.run(&["status"]).0);
+        pool.restart_with(json!({"disk_reserve_mb": amount}));
     };
     reserve(u32::MAX);
     for job in ["1", "2"] {
@@ -1523,17 +1520,16 @@ fn the_kernel_is_told_whose_turn_it_is_and_who_is_overdue() {
         b["since"].as_u64() > Some(0) && a["since"].as_u64() > b["since"].as_u64(),
         "{facts}"
     );
-    assert!(b["overdue"] == true && a["overdue"] == false, "{facts}");
+    let due = |ask: &Value| ask["submitted"].as_u64().unwrap() + 120_000;
+    assert_eq!(facts["patience"], 120_000);
+    let now = facts["now"].as_u64().unwrap();
+    assert!(due(b) <= now && now < due(a), "{facts}");
 }
 
 #[test]
 fn a_job_that_failed_on_one_machine_goes_to_another() {
-    let pool = Pool::coordinator(&[], 1);
-    pool.set("retry_after_seconds", 0.into());
-    let mut pool = pool;
-    pool.kill_coordinator();
-    pool.restart_coordinator();
-    pool.wait("coordinator", |p| p.run(&["status"]).0);
+    let mut pool = Pool::coordinator(&[], 1);
+    pool.restart_with(json!({"retry_after_seconds": 0}));
     let size = json!({"cores": 4, "ram_mb": 8000, "local": 4});
     pretend_machine(&pool, 0, size.clone(), load(0, 8000, 90000));
     pretend_machine(&pool, 1, size, load(90, 8000, 90000));
@@ -1623,11 +1619,7 @@ fn an_unwell_machine_is_blamed_for_an_error() {
 #[test]
 fn a_job_lost_with_its_machine_too_often_is_given_up() {
     let mut pool = Pool::coordinator(&[], 1);
-    pool.set("retry_after_seconds", 0.into());
-    pool.set("give_up_after_lost", 2.into());
-    pool.kill_coordinator();
-    pool.restart_coordinator();
-    pool.wait("coordinator", |p| p.run(&["status"]).0);
+    pool.restart_with(json!({"retry_after_seconds": 0, "give_up_after_lost": 2}));
     let join = |joins: u32, mode: &str| {
         pool.send(
             &json!({"do": "join", "joins": joins, "worker": pool.name(0), "mode": mode,

@@ -48,7 +48,7 @@ theorem step_after (L : Nat) (s : State ι) (d : List Nat) (e : Event ι)
     simp only [step, doComplete, State.after]
     cases takeBy (isAttempt j a) s.alloc <;> rfl
   | tick t => by_cases hc : t ≤ s.clock <;> simp [step, doTick, State.after, hc] <;> rfl
-  | join _ | leave _ | ownerActive _ | ownerIdle _ | suspect _ | renew _ _ | fail _ _ => rfl
+  | join _ | leave _ | renew _ _ | fail _ _ => rfl
 
 /-- **Closed jobs can be left out of every event** whose job number is new. -/
 theorem step_short (L : Nat) {s : State ι} {next : Nat} (hs : ∀ j ∈ s.ids, j < next) {e : Event ι}
@@ -112,11 +112,22 @@ theorem serveAll_after (L : Nat) (f : Facts ι) (k : Option (Nat × Nat)) (d : L
     · exact serveAll_after L f k d rest _ s
     · exact serveAll_after L f k d rest ahead _
 
+theorem giveUp_after (d : List Nat) : ∀ (asks : List Ask) (s : State ι),
+    giveUp (s.after d) asks = (giveUp s asks).after d
+  | [], _ => rfl
+  | a :: rest, s => by
+    show giveUp (doCancel (s.after d) a.job) rest = _
+    rw [show doCancel (s.after d) a.job = (doCancel s a.job).after d from
+      step_after 0 s d (.cancel a.job) (by simp)]
+    exact giveUp_after d rest _
+
 /-- **Closed jobs can be left out when filling.** -/
 theorem fill_short (L : Nat) (f : Facts ι) (s : State ι) :
     fill L f s = ((fill L f s.open).1.after s.done, (fill L f s.open).2) := by
   conv => lhs; rw [← open_after s]
-  exact serveAll_after L f _ s.done _ _ s.open
+  unfold fill kept onlyTried
+  rw [giveUp_after]
+  exact serveAll_after L _ _ s.done _ _ _
 
 theorem tryJob_ids (L j : Nat) : ∀ (ns : List Nat) (s : State ι), (tryJob L j ns s).ids.Perm s.ids
   | [], _ => .refl _
@@ -139,8 +150,26 @@ theorem serveAll_ids (L : Nat) (f : Facts ι) (k : Option (Nat × Nat)) :
       · exact .refl _
       · exact tryJob_ids ..
 
+omit [DecidableRel (@Res.le ι)] in
+theorem giveUp_ids : ∀ (asks : List Ask) (s : State ι), ∀ j ∈ (giveUp s asks).ids, j ∈ s.ids
+  | [], _, _, h => h
+  | a :: rest, s, j, h => by
+    have := giveUp_ids rest _ j h
+    revert this
+    show j ∈ (doCancel s a.job).ids → _
+    unfold doCancel
+    split
+    · rename_i hm
+      simp only [State.ids, List.mem_append, List.mem_map, List.mem_filter, List.mem_cons] at hm ⊢
+      rintro ((⟨x, hx, e⟩ | ⟨x, hx, e⟩) | rfl | hd)
+      · exact .inl (.inl ⟨x, hx.1, e⟩)
+      · exact .inl (.inr ⟨x, hx.1, e⟩)
+      · exact .inl hm
+      · exact .inr hd
+    · exact id
+
 theorem fill_next (L : Nat) (f : Facts ι) {s : State ι} {next : Nat} (hs : ∀ j ∈ s.ids, j < next) :
     ∀ j ∈ (fill L f s).1.ids, j < next :=
-  fun j hj => hs j ((serveAll_ids L f _ _ _ s).subset hj)
+  fun j hj => hs j (giveUp_ids _ s j ((serveAll_ids L _ _ _ _ _).subset hj))
 
 end Pool

@@ -32,7 +32,8 @@ struct Worker {
     news: Arc<AtomicBool>,
     load: Value,
     measured: Option<(Stamp, (u64, u64))>,
-    owner: Arc<AtomicBool>,
+    /// Whether the owner was here when last asked, and when that was. None if this machine never yields.
+    owner: Option<(bool, Instant)>,
     joined_with_owner: bool,
     ended: HashSet<Attempt>,
     sent: HashMap<Attempt, u64>,
@@ -41,10 +42,17 @@ struct Worker {
     refused: bool,
 }
 
-enum Contact {
-    Fine,
-    Lost,
+/// Why the worker has to stop talking to the coordinator for now.
+enum Trouble {
+    NoAnswer,
     Rejoin,
+    Broken(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl<E: Into<Box<dyn std::error::Error + Send + Sync>>> From<E> for Trouble {
+    fn from(e: E) -> Trouble {
+        Trouble::Broken(e.into())
+    }
 }
 
 fn largest_gpu_mb() -> Res<u64> {
@@ -127,24 +135,13 @@ fn owner_is_here(settings: &Settings) -> Res<bool> {
     Ok(away < settings.num("owner_gone_after_minutes")? * 60 * 1000)
 }
 
-/// Watches only on machines whose settings say `"yields_to_owner": true`.
-fn watch_for_owner(settings: &Settings, name: &str) -> Res<Arc<AtomicBool>> {
-    let yields = settings
-        .overrides(name)
-        .is_some_and(|m| m.get("yields_to_owner") == Some(&true.into()));
-    let owner = Arc::new(AtomicBool::new(yields && owner_is_here(settings)?));
-    if yields {
-        let (settings, owner) = (settings.clone(), owner.clone());
-        std::thread::spawn(move || {
-            loop {
-                sleep(OWNER_POLL);
-                if let Ok(here) = owner_is_here(&settings) {
-                    owner.store(here, Ordering::Relaxed);
-                }
-            }
-        });
+/// Asks only on machines whose settings say `"yields_to_owner": true`.
+fn first_look(settings: &Settings, name: &str) -> Res<Option<(bool, Instant)>> {
+    let own = settings.overrides(name);
+    if own.and_then(|m| m.get("yields_to_owner")) != Some(&true.into()) {
+        return Ok(None);
     }
-    Ok(owner)
+    Ok(Some((owner_is_here(settings)?, Instant::now())))
 }
 
 /// Tells the main loop to send a heartbeat as soon as the coordinator has something new for it.
@@ -197,6 +194,26 @@ impl Worker {
         self.config[key]
             .as_u64()
             .ok_or(format!("coordinator sent no {key}").into())
+    }
+
+    fn owner_is_here(&mut self) -> bool {
+        let Some((here, asked)) = &mut self.owner else {
+            return false;
+        };
+        if asked.elapsed() >= OWNER_POLL {
+            *here = owner_is_here(&self.settings).unwrap_or(*here);
+            *asked = Instant::now();
+        }
+        *here
+    }
+
+    /// Any refusal is taken for no answer, so the request is sent again.
+    fn ask(&self, request: &Value) -> Result<Value, Trouble> {
+        match wire::call(&self.settings, request) {
+            Ok(reply) if reply["join"] == true => Err(Trouble::Rejoin),
+            Ok(reply) => Ok(reply),
+            Err(_) => Err(Trouble::NoAnswer),
+        }
     }
 
     fn wait_to_retry(&self) {
@@ -385,7 +402,7 @@ impl Worker {
     }
 
     /// Sends the next piece of an attempt's output. False when there is no more for now.
-    fn send_output(&mut self, attempt: Attempt) -> Res<bool> {
+    fn send_output(&mut self, attempt: Attempt) -> Result<bool, Trouble> {
         let at = self.sent.get(&attempt).copied().unwrap_or(0);
         let mut bytes = Vec::new();
         if let Ok(mut file) = File::open(self.log(attempt)) {
@@ -404,9 +421,8 @@ impl Worker {
         let text = wire::bytes_to_text(&bytes);
         let request = json!({"do": "output", "worker": self.name, "job": attempt.0,
             "attempt": attempt.1, "at": at, "text": text});
-        let reply = wire::call(&self.settings, &request)?;
-        self.refused = reply["later"] == true;
-        if self.refused || reply["join"] == true {
+        self.refused = self.ask(&request)?["later"] == true;
+        if self.refused {
             return Ok(false);
         }
         self.sent.insert(attempt, at + bytes.len() as u64);
@@ -414,7 +430,7 @@ impl Worker {
     }
 
     /// False when it stopped early because a heartbeat is due.
-    fn send_rest_of_output(&mut self, attempt: Attempt) -> Res<bool> {
+    fn send_rest_of_output(&mut self, attempt: Attempt) -> Result<bool, Trouble> {
         while self.send_output(attempt)? {
             still_alive()?;
             if self.heartbeat_due()? {
@@ -504,7 +520,7 @@ impl Worker {
         let mut told = false;
         loop {
             still_alive()?;
-            let owner = self.owner.load(Ordering::Relaxed);
+            let owner = self.owner_is_here();
             request["mode"] = if owner { "ownerBusy" } else { "up" }.into();
             match wire::call(&self.settings, &request) {
                 Ok(reply) if reply["joins"].is_u64() => {
@@ -521,11 +537,7 @@ impl Worker {
                     println!("worker {} joined{note}", self.name);
                     return Ok(());
                 }
-                Err(e) if !told => {
-                    println!("waiting to join: {e}");
-                    told = true;
-                }
-                Err(_) => {}
+                Err(e) => wire::say_once(&mut told, &format!("waiting to join: {e}")),
             }
             self.wait_to_retry();
         }
@@ -547,29 +559,26 @@ impl Worker {
         Ok(())
     }
 
-    fn send_new_output(&mut self) -> Contact {
+    fn talk(&mut self) -> Result<(), Trouble> {
         for attempt in self.running.keys().copied().collect::<Vec<_>>() {
-            if !self.refused && self.send_output(attempt).is_err() {
-                return Contact::Lost;
+            if !self.refused {
+                self.send_output(attempt)?;
             }
         }
-        Contact::Fine
+        self.send_reports()?;
+        self.heartbeat()
     }
 
-    fn send_reports(&mut self) -> Contact {
+    fn send_reports(&mut self) -> Result<(), Trouble> {
         while let Some((attempt, report)) = self.reports.front().cloned()
             && !self.refused
         {
-            match self.send_rest_of_output(attempt) {
-                Ok(true) if !self.refused => {}
-                Ok(_) => {
-                    self.reports.rotate_left(1);
-                    return Contact::Fine;
-                }
-                Err(_) => return Contact::Lost,
+            if !self.send_rest_of_output(attempt)? || self.refused {
+                self.reports.rotate_left(1);
+                return Ok(());
             }
             match wire::call(&self.settings, &report) {
-                Ok(reply) if reply["join"] == true => return Contact::Rejoin,
+                Ok(reply) if reply["join"] == true => return Err(Trouble::Rejoin),
                 Err(e) if e.is::<Refused>() => {
                     println!(
                         "job {} attempt {}: report refused: {e}",
@@ -577,17 +586,16 @@ impl Worker {
                     );
                     self.reports.rotate_left(1);
                     self.refused = true;
-                    return Contact::Fine;
                 }
                 Ok(_) => {
                     self.forget_output(attempt);
                     self.reports.pop_front();
                     self.last_beat = None;
                 }
-                Err(_) => return Contact::Lost,
+                Err(_) => return Err(Trouble::NoAnswer),
             }
         }
-        Contact::Fine
+        Ok(())
     }
 
     /// Processor use is only measured over a long enough time to mean something.
@@ -605,9 +613,9 @@ impl Worker {
         Ok(())
     }
 
-    fn heartbeat(&mut self) -> Res<Contact> {
+    fn heartbeat(&mut self) -> Result<(), Trouble> {
         if !self.heartbeat_due()? {
-            return Ok(Contact::Fine);
+            return Ok(());
         }
         if let Err(e) = self.measure_load() {
             println!("load not measured: {e}");
@@ -620,15 +628,9 @@ impl Worker {
         let running: Vec<&Attempt> = self.running.keys().chain(self.ready.keys()).collect();
         let request =
             json!({"do": "renew", "worker": self.name, "running": running, "load": self.load});
-        let Ok(reply) = wire::call(&self.settings, &request) else {
-            return Ok(Contact::Lost);
-        };
-        if reply["join"] == true {
-            return Ok(Contact::Rejoin);
-        }
+        let reply = self.ask(&request)?;
         self.lease = sent;
-        self.follow(&reply)?;
-        Ok(Contact::Fine)
+        Ok(self.follow(&reply)?)
     }
 
     /// Stops what the reply leaves out, then starts what an answered heartbeat has already listed.
@@ -681,20 +683,14 @@ impl Worker {
             still_alive()?;
             self.stop_if_lease_ran_out()?;
             self.collect_finished()?;
-            if self.owner.load(Ordering::Relaxed) != self.joined_with_owner {
+            if self.owner_is_here() != self.joined_with_owner {
                 self.join()?;
             }
-            let contact = match self.send_new_output() {
-                Contact::Fine => match self.send_reports() {
-                    Contact::Fine => self.heartbeat()?,
-                    other => other,
-                },
-                other => other,
-            };
-            match contact {
-                Contact::Fine => {}
-                Contact::Lost => self.wait_to_retry(),
-                Contact::Rejoin => self.join()?,
+            match self.talk() {
+                Ok(()) => {}
+                Err(Trouble::NoAnswer) => self.wait_to_retry(),
+                Err(Trouble::Rejoin) => self.join()?,
+                Err(Trouble::Broken(e)) => return Err(e),
             }
         }
     }
@@ -719,7 +715,7 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
     let dir = settings.path("data")?.join(name);
     std::fs::create_dir_all(&dir)?;
     tell_systemd("READY=1")?;
-    let owner = watch_for_owner(settings, name)?;
+    let owner = first_look(settings, name)?;
     Worker {
         name: name.into(),
         settings: settings.clone(),

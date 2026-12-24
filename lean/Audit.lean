@@ -69,42 +69,74 @@ def c (cores gpu : Nat) : Res (Fin 3) := fun i => if i = 0 then cores else if i 
 def machine (n cores gpu : Nat) : Event (Fin 3) := .join ⟨n, c cores gpu, .up⟩
 def work (j cores : Nat) : Event (Fin 3) := .submit ⟨j, c cores 0, fun _ => 0, 0⟩
 def after (es : List (Event (Fin 3))) : State (Fin 3) := es.foldl (step 100) State.empty
-def ask (j : Nat) (who := 0) (since := 0) (overdue := false) (only : Option Nat := none)
-    (runs : List (Nat × List Nat) := []) (failed erred : List Nat := []) : Ask :=
-  ⟨j, who, since, overdue, only, failed, 100, erred, runs⟩
-def facts (asks : List Ask) (placed : List Nat := []) (seen : List (Seen (Fin 3)) := [])
-    (now := 1000) (going : List Going := []) (trouble : List (Nat × Nat × Nat) := []) : Facts (Fin 3) :=
-  ⟨asks, placed, seen, going, 0, 1, 10, 21, now, 10, trouble, 3, 500⟩
+def ask (j : Nat) (who := 0) (since := 0) (submitted := 1000) (only : Option Nat := none)
+    (runs : List (Nat × List Nat) := []) (failed : List Nat := []) (lost := false)
+    (erred : List Nat := []) : Ask :=
+  ⟨j, who, since, submitted, only, failed.map (⟨·, 100, lost⟩), erred, runs⟩
+/-- Placed jobs whose submitters alone matter. -/
+def of (who : List Nat) : List Going := who.map (⟨99, ·, 0, []⟩)
+def idle (n : Nat) : Seen := ⟨n, 0, 0, none, none⟩
+def facts (asks : List Ask) (seen := [idle 1, idle 2]) (now := 1000) (going : List Going := [])
+    (trouble : List (Nat × Nat × Nat) := []) : Facts (Fin 3) :=
+  { asks, going, seen, trouble, cores := 0, gpu := 1, ram := 2, now, step := 10, margin := 21
+    silence := 60, leastDisk := 5, patience := 100, pause := 10, tooMany := 100, mostLost := 5
+    rest := 500 }
 def placed (f : Facts (Fin 3)) (es : List (Event (Fin 3))) :=
   (fill 100 f (after es)).1.alloc.reverse.map fun a => (a.spec.id, a.parts.map (·.node))
 def two := [machine 1 4 0, machine 2 4 0]
 
+-- A job books what it was given, else what it used before, up to what one machine has, else the least. It
+-- may not take memory from one machine and cores from another.
+def books (gave : Fin 3 → Option Nat) (learned : Res (Fin 3)) (only : Option Nat := none) :=
+  List.ofFn (book 1 0 ⟨gave, c 1 2, learned, c 1 0, only⟩ [⟨1, c 16 16, .up⟩, ⟨2, c 4 64, .up⟩, ⟨3, c 2 8, .up⟩])
+#guard books (fun _ => none) (c 0 0) = [1, 2, 0]
+#guard books (fun _ => none) (c 3 30) = [3, 30, 0]
+#guard books (fun _ => none) (c 16 12) = [16, 12, 0]
+#guard books (fun _ => none) (c 16 18) = [4, 18, 0]
+#guard books (fun _ => none) (c 16 18) (only := some 3) = [2, 8, 0]
+#guard books (fun i => if i = 0 then some 9 else none) (c 1 99) = [9, 16, 0]
+#guard books (fun i => if i = 1 then some 1 else none) (c 3 30) = [3, 1, 0]
+
 -- One submitter with many jobs does not block another, and a tie goes to who has waited longest.
 #guard (inTurn (facts [ask 1, ask 2, ask 3 1, ask 4 1])).map (·.2.job) = [1, 3, 2, 4]
-#guard (inTurn (facts [ask 1, ask 2, ask 3 1] [0])).map (·.2.job) = [3, 1, 2]
+#guard (inTurn (facts [ask 1, ask 2, ask 3 1] (going := of [0]))).map (·.2.job) = [3, 1, 2]
 #guard (inTurn (facts [ask 1 0 9, ask 2 1 5])).map (·.2.job) = [2, 1]
 -- A smaller job uses what an older one cannot, until the older one is overdue.
 #guard placed (facts [ask 2, ask 3]) [machine 1 4 0, work 1 1, .place 1 [(1, c 1 0)], work 2 4, work 3 1]
     = [(1, [1]), (3, [1])]
-#guard placed (facts [ask 2 (overdue := true), ask 3])
+#guard placed (facts [ask 2 (submitted := 300), ask 3])
     [machine 1 4 0, work 1 1, .place 1 [(1, c 1 0)], work 2 4, work 3 1] = [(1, [1])]
 -- Only one machine is kept clear.
-#guard placed (facts [ask 2 (overdue := true), ask 3])
+#guard placed (facts [ask 2 (submitted := 300), ask 3])
     ([machine 1 4 0, work 1 1, .place 1 [(1, c 1 0)], machine 2 2 0, work 2 4, work 3 1])
     = [(1, [1]), (3, [2])]
 -- Jobs arriving together spread out. The least busy comes first, and close loads count as equal.
 #guard placed (facts [ask 1, ask 2]) (two ++ [work 1 1, work 2 1]) = [(1, [2]), (2, [1])]
-#guard placed (facts [ask 1] [] [⟨2, 50, c 9 9⟩, ⟨1, 9, c 9 9⟩]) (two ++ [work 1 1]) = [(1, [1])]
+#guard placed (facts [ask 1] [⟨2, 0, 50, none, none⟩, ⟨1, 0, 9, none, none⟩]) (two ++ [work 1 1]) = [(1, [1])]
 -- A machine with too little room right now is passed over.
-#guard placed (facts [ask 1] [] [⟨2, 0, c 0 0⟩, ⟨1, 90, c 9 9⟩]) (two ++ [work 1 1]) = [(1, [1])]
+#guard placed (facts [ask 1] [⟨2, 0, 0, some 0, none⟩, ⟨1, 0, 90, some 1, some 5⟩])
+    ([.join ⟨1, fun _ => 4, .up⟩, .join ⟨2, fun _ => 4, .up⟩, .submit ⟨1, fun _ => 1, fun _ => 0, 0⟩])
+    = [(1, [1])]
+#guard placed (facts [ask 1] [⟨2, 0, 0, some 9, some 4⟩, ⟨1, 0, 90, some 9, some 5⟩]) (two ++ [work 1 1])
+    = [(1, [1])]
+-- So is one that has gone quiet, or has not been heard from at all.
+#guard placed (facts [ask 1] [⟨2, 61, 0, none, none⟩, ⟨1, 60, 90, none, none⟩]) (two ++ [work 1 1])
+    = [(1, [1])]
+#guard placed (facts [ask 1] []) (two ++ [work 1 1]) = []
 -- A GPU machine comes last for a job that needs none, but is used.
 #guard placed (facts [ask 1, ask 2]) [machine 1 4 0, machine 2 4 8, work 1 4, work 2 4]
     = [(1, [1]), (2, [2])]
 -- A named machine is the only one used.
 #guard placed (facts [ask 1 (only := some 1), ask 2 (only := some 1)]) (two ++ [work 1 4, work 2 4])
     = [(1, [1])]
-#guard tooBig (facts [ask 1 (only := some 1), ask 2]) (after [machine 1 1 0, machine 2 4 0, work 1 2, work 2 2])
-    = [1]
+/-- Why each job still waits after filling. -/
+def told (f : Facts (Fin 3)) (es : List (Event (Fin 3))) :=
+  let (s, w) := fill 100 f (after es)
+  reasons f s w
+#guard told (facts [ask 1 (only := some 1), ask 2, ask 4 (failed := [1])] (now := 109))
+    [machine 1 1 0, machine 2 4 0, work 1 2, work 2 5, work 4 2] = [(1, .tooBig), (2, .tooBig), (4, .pausing)]
+#guard told (facts [ask 2 (submitted := 300), ask 3])
+    [machine 2 4 0, work 1 4, .place 1 [(2, c 4 0)], work 2 2, work 3 2] = [(2, .next 2), (3, .room)]
 -- Past runs decide when they differ enough.
 def past (a b : List Nat) := facts [ask 1 (runs := [(2, a), (1, b)])]
 #guard placed (past [10] [4]) (two ++ [work 1 1]) = [(1, [1])]
@@ -114,13 +146,13 @@ def past (a b : List Nat) := facts [ask 1 (runs := [(2, a), (1, b)])]
 -- command was tried and never finished comes after one where it did.
 def only2 := [(2, [10])]
 #guard placed (facts [ask 1 (runs := only2)]) (two ++ [work 1 1]) = [(1, [1])]
-#guard placed (facts [ask 1 (runs := only2)] [] [⟨1, 50, c 9 9⟩]) (two ++ [work 1 1]) = [(1, [2])]
+#guard placed (facts [ask 1 (runs := only2)] [⟨1, 0, 50, none, none⟩, idle 2]) (two ++ [work 1 1]) = [(1, [2])]
 #guard placed (past [] [4]) (two ++ [work 1 1]) = [(1, [1])]
 #guard placed (past [] []) (two ++ [work 1 1]) = [(1, [2])]
 
 -- Job 9 fills machine 1, which is twice as fast. Job 1 waits for it only if it should end in time.
 def behind (ran : Nat) (usual : List Nat) (asks := [ask 1 (runs := [(1, [1000]), (2, [2000])])]) :=
-  (fill 100 (facts asks (going := [⟨9, 1000 - ran, usual⟩]))
+  (fill 100 (facts asks (going := [⟨9, 0, 1000 - ran, usual⟩]))
     (after (two ++ [work 9 4, .place 9 [(1, c 4 0)], work 1 1, work 2 1]))).2.map fun w => (w.job, w.node)
 #guard behind 0 [600] = [(1, 1)]
 #guard behind 0 [700] = []
@@ -132,13 +164,13 @@ def behind (ran : Nat) (usual : List Nat) (asks := [ask 1 (runs := [(1, [1000]),
 #guard behind 0 [] = []
 -- A job about to end on another machine gives back no room on this one.
 #guard (fill 100 (facts [ask 1 (runs := [(1, [1000]), (2, [2000])])]
-    (going := [⟨9, 1000, [5000]⟩, ⟨8, 1000, [10]⟩]))
+    (going := [⟨9, 0, 1000, [5000]⟩, ⟨8, 0, 1000, [10]⟩]))
     (after (two ++ [work 9 4, .place 9 [(1, c 4 0)], work 8 1, .place 8 [(2, c 1 0)], work 1 1]))).2.isEmpty
 -- Those waiting already count, and so does being overdue or never having run on the free machine.
 def fast (j : Nat) := ask j (runs := [(1, [100]), (2, [300])])
 #guard behind 0 [100] [fast 1, fast 2] = [(1, 1)]
 #guard behind 0 [10] [fast 1, fast 2] = [(2, 1), (1, 1)]
-#guard behind 0 [10] [ask 1 (overdue := true) (runs := [(1, [100]), (2, [900])])] = []
+#guard behind 0 [10] [ask 1 (submitted := 300) (runs := [(1, [100]), (2, [900])])] = []
 #guard behind 0 [10] [ask 1 (runs := [(1, [100])])] = []
 #guard behind 0 [10] [ask 1 (runs := [(1, []), (2, [900])])] = []
 #guard behind 0 [10] [ask 1 (only := some 2) (runs := [(1, [100]), (2, [900])])] = []
@@ -148,7 +180,7 @@ def fast (j : Nat) := ask j (runs := [(1, [100]), (2, [300])])
 def failedOn (l : List Nat) (now := 1000) := facts [ask 1 (failed := l)] (now := now)
 #guard placed (failedOn [2]) (two ++ [work 1 1]) = [(1, [1])]
 #guard placed (failedOn [2]) ([machine 1 4 0, work 9 4, .place 9 [(1, c 4 0)], machine 2 4 0, work 1 1]) = [(9, [1])]
-#guard placed (facts [ask 1 (failed := [2])] [] [⟨1, 0, c 0 0⟩]) (two ++ [work 1 1]) = [(1, [2])]
+#guard placed (facts [ask 1 (failed := [2])] [⟨1, 0, 0, none, some 0⟩, idle 2]) (two ++ [work 1 1]) = [(1, [2])]
 #guard placed (failedOn [2, 1]) (two ++ [work 1 1]) = [(1, [2])]
 #guard placed (failedOn [2]) [machine 2 4 0, work 1 1] = [(1, [2])]
 -- Code that exited with an error on one machine is run on another next, at once.
@@ -159,12 +191,24 @@ def failedOn (l : List Nat) (now := 1000) := facts [ask 1 (failed := l)] (now :=
 #guard placed (failedOn [2] 110) (two ++ [work 1 1]) = [(1, [1])]
 #guard placed (failedOn [2, 2] 119) (two ++ [work 1 1]) = []
 #guard placed (failedOn (.replicate 50 2) 740) (two ++ [work 1 1]) = [(1, [1])]
+-- A job is closed after 3 failures, or once 5 machines were lost with it, and then holds nothing.
+def strict (asks : List Ask) := { facts asks with tooMany := 3 }
+def closed (n : Nat) (lost := false) :=
+  (fill 100 (strict [ask 1 (failed := .replicate n 1) (lost := lost)]) (after [machine 1 4 0, work 1 1])).1.done
+#guard closed 2 = [] ∧ closed 3 = [1]
+#guard closed 4 (lost := true) = [] ∧ closed 5 (lost := true) = [1]
+#guard placed (strict [ask 1 (submitted := 300) (failed := [1, 1, 1]), ask 2]) [machine 1 4 0, work 1 1, work 2 1]
+    = [(2, [1])]
+-- No machine is promised that has gone quiet.
+#guard promise (facts [ask 1 (submitted := 300)] [idle 1, ⟨2, 61, 0, none, none⟩]) (after (two ++ [work 1 1]))
+    = some (1, 1)
 -- An overdue job that is waiting to try again keeps no machine from others, and is not promised a
 -- machine it would avoid.
-#guard promise (facts [ask 1 (overdue := true) (failed := [2])] (now := 109)) (after (two ++ [work 1 1])) = none
-#guard promise (facts [ask 1 (overdue := true) (failed := [2])]) (after (two ++ [work 1 1])) = some (1, 1)
+#guard promise (facts [ask 1 (submitted := 0) (failed := [2])] (now := 109)) (after (two ++ [work 1 1])) = none
+#guard promise (facts [ask 1 (submitted := 300) (failed := [2])]) (after (two ++ [work 1 1])) = some (1, 1)
 -- A machine where three jobs in a row could not run is avoided until 500 after the last.
-def bad (jobs now : Nat) := facts [ask 1] (now := now) (trouble := [(2, jobs, 1000)])
+def bad (jobs now : Nat) :=
+  { facts [ask 1] (now := now) (trouble := [(2, jobs, 1000)]) with tooMany := 3 }
 #guard placed (bad 3 1499) (two ++ [work 1 1]) = [(1, [1])]
 #guard placed (bad 3 1500) (two ++ [work 1 1]) = [(1, [2])]
 #guard placed (bad 2 1499) (two ++ [work 1 1]) = [(1, [2])]

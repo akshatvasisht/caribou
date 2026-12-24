@@ -40,10 +40,7 @@ fn insist(settings: &Settings, request: &Value) -> Res<Value> {
     loop {
         match call(settings, request) {
             Err(e) if e.is::<std::io::Error>() => {
-                if !told {
-                    eprintln!("pool: no answer yet, still trying: {e}");
-                    told = true;
-                }
+                wire::say_once(&mut told, &format!("no answer yet, still trying: {e}"));
                 std::thread::sleep(settings.pause());
             }
             done => return done,

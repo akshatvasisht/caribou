@@ -43,7 +43,6 @@ instance {k : Nat} : DecidableRel (Res.le (ι := Fin k)) :=
 
 inductive Mode
   | up          -- accepts new work
-  | suspect     -- keeps its leases until they expire, takes no new work
   | ownerBusy   -- holds no work, takes none
   deriving DecidableEq, Repr
 
@@ -123,9 +122,6 @@ def onNode (n : Nat) (a : Alloc ι) : Bool := a.parts.any (fun p => p.node == n)
 def expired (now : Nat) (a : Alloc ι) : Bool := a.parts.any (fun p => decide (p.deadline ≤ now))
 def isAttempt (jid att : Nat) (a : Alloc ι) : Bool := a.spec.id == jid && a.spec.attempts == att
 
-def setMode (nodes : List (Node ι)) (nid : Nat) (f : Mode → Mode) : List (Node ι) :=
-  nodes.map fun nd => if nd.id = nid then { nd with mode := f nd.mode } else nd
-
 def doSubmit (s : State ι) (sp : Spec ι) : State ι :=
   if sp.id ∈ s.ids then s
   else { s with queue := s.queue ++ [{ sp with attempts := 0 }] }
@@ -140,16 +136,6 @@ def doJoin (s : State ι) (nd : Node ι) : State ι :=
   let s₁ := doLeave s nd.id
   { s₁ with nodes := nd :: s₁.nodes }
 
-def doOwnerActive (s : State ι) (nid : Nat) : State ι :=
-  let s₁ := evict s (onNode nid)
-  { s₁ with nodes := setMode s₁.nodes nid (fun _ => Mode.ownerBusy) }
-
-def doOwnerIdle (s : State ι) (nid : Nat) : State ι :=
-  { s with nodes := setMode s.nodes nid (fun m => if m = Mode.ownerBusy then Mode.up else m) }
-
-def doSuspect (s : State ι) (nid : Nat) : State ι :=
-  { s with nodes := setMode s.nodes nid (fun m => if m = Mode.up then Mode.suspect else m) }
-
 def renewAlloc (nid : Nat) (running : List (Nat × Nat)) (d : Nat) (a : Alloc ι) : Alloc ι :=
   if (a.spec.id, a.spec.attempts) ∈ running then
     { a with parts := a.parts.map fun p => if p.node = nid then { p with deadline := d } else p }
@@ -157,9 +143,7 @@ def renewAlloc (nid : Nat) (running : List (Nat × Nat)) (d : Nat) (a : Alloc ι
 
 /-- Heartbeat. It names the attempts it is running as `(job, attempt)`, and only those are renewed. -/
 def doRenew (L : Nat) (s : State ι) (nid : Nat) (running : List (Nat × Nat)) : State ι :=
-  { s with
-    alloc := s.alloc.map (renewAlloc nid running (s.clock + L))
-    nodes := setMode s.nodes nid (fun m => if m = Mode.suspect then Mode.up else m) }
+  { s with alloc := s.alloc.map (renewAlloc nid running (s.clock + L)) }
 
 /-- The admission check for a proposed allocation. -/
 def Admissible (s : State ι) (a : Alloc ι) : Prop :=
@@ -209,9 +193,6 @@ inductive Event (ι : Type)
   | cancel (jid : Nat)
   | join (nd : Node ι)
   | leave (nid : Nat)
-  | ownerActive (nid : Nat)
-  | ownerIdle (nid : Nat)
-  | suspect (nid : Nat)
   | renew (nid : Nat) (running : List (Nat × Nat))
   | place (jid : Nat) (split : List (Nat × Res ι))
   | complete (jid att : Nat)
@@ -223,9 +204,6 @@ def step [DecidableRel (@Res.le ι)] (L : Nat) (s : State ι) : Event ι → Sta
   | .cancel j => doCancel s j
   | .join nd => doJoin s nd
   | .leave n => doLeave s n
-  | .ownerActive n => doOwnerActive s n
-  | .ownerIdle n => doOwnerIdle s n
-  | .suspect n => doSuspect s n
   | .renew n r => doRenew L s n r
   | .place j sp => doPlace L s j sp
   | .complete j a => doComplete s j a
@@ -352,14 +330,6 @@ theorem renew_part {nid : Nat} {r : List (Nat × Nat)} {d : Nat} {a : Alloc ι} 
     by_cases h : p'.node = nid <;> simp [h]
   · exact ⟨p, hp, rfl, rfl, Or.inl rfl⟩
 
-theorem setMode_ids (nodes : List (Node ι)) (nid : Nat) (f : Mode → Mode) :
-    (setMode nodes nid f).map (·.id) = nodes.map (·.id) := by
-  unfold setMode
-  rw [List.map_map]
-  apply List.map_congr_left
-  intro nd _
-  by_cases h : nd.id = nid <;> simp [h]
-
 theorem evict_ids (s : State ι) (pred : Alloc ι → Bool) : (evict s pred).ids.Perm s.ids := by
   have hp := (List.filter_append_perm pred s.alloc).map (fun a : Alloc ι => a.spec.id)
   rw [List.perm_iff_count] at hp ⊢
@@ -391,29 +361,6 @@ theorem Inv.shrink {s s' : State ι} (h : Inv s) (hn : s'.nodes = s.nodes)
 
 theorem evict_inv {s : State ι} (h : Inv s) (pred : Alloc ι → Bool) : Inv (evict s pred) :=
   h.shrink rfl List.filter_sublist rfl ((evict_ids s pred).nodup_iff.mpr h.ids)
-
-theorem setMode_inv {s : State ι} (h : Inv s) (nid : Nat) (f : Mode → Mode)
-    (hf : (∀ m, m ≠ Mode.ownerBusy → f m ≠ Mode.ownerBusy) ∨ Free s nid) :
-    Inv { s with nodes := setMode s.nodes nid f } where
-  cap nd hnd := by
-    obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hnd
-    have := h.cap m hm
-    by_cases e : m.id = nid
-    · subst e; simpa using this
-    · simpa [e] using this
-  ids := h.ids
-  ref a ha p hp := by
-    obtain ⟨nd, hnd, hid, hmode⟩ := h.ref a ha p hp
-    refine ⟨_, List.mem_map.mpr ⟨nd, hnd, rfl⟩, ?_, ?_⟩
-    · split <;> exact hid
-    · by_cases e : nd.id = nid
-      · rcases hf with hf | hf
-        · simp [e]; exact hf _ hmode
-        · exact absurd (hid ▸ e) (hf a ha p hp)
-      · simp [e, hmode]
-  lease := h.lease
-  nodes := by show ((setMode s.nodes nid f).map _).Nodup; rw [setMode_ids]; exact h.nodes
-  granted := h.granted
 
 theorem doLeave_inv {s : State ι} (h : Inv s) (nid : Nat) : Inv (doLeave s nid) := by
   have h1 := evict_inv h (onNode nid)
@@ -467,8 +414,7 @@ theorem doSubmit_inv {s : State ι} (h : Inv s) (sp : Spec ι) : Inv (doSubmit s
     exact hperm.nodup_iff.mpr (List.nodup_cons.mpr ⟨hnot, h.ids⟩)
 
 theorem doRenew_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (nid : Nat)
-    (r : List (Nat × Nat)) : Inv (doRenew L s nid r) := by
-  have h1 : Inv { s with alloc := s.alloc.map (renewAlloc nid r (s.clock + L)) } := {
+    (r : List (Nat × Nat)) : Inv (doRenew L s nid r) := {
     cap := fun nd hnd => by
       show Res.le (load (s.alloc.map _) nd.id) nd.cap
       rw [load_renew]; exact h.cap nd hnd
@@ -504,7 +450,6 @@ theorem doRenew_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (nid : Nat
       · intro p hp
         obtain ⟨p', hp', _, hd, _⟩ := renew_part hp
         rw [renewAlloc_spec, ← hd]; exact g3 p' hp' }
-  exact setMode_inv h1 nid _ (Or.inl (by intro m hm; by_cases e : m = Mode.suspect <;> simp [e, hm]))
 
 theorem doTick_inv {s : State ι} (h : Inv s) (now : Nat) : Inv (doTick s now) := by
   unfold doTick
@@ -647,10 +592,6 @@ theorem step_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (e : Event ι
   | cancel j => exact doCancel_inv h j
   | join nd => exact doJoin_inv h nd
   | leave n => exact doLeave_inv h n
-  | ownerActive n => exact setMode_inv (evict_inv h _) n _ (Or.inr (evict_free s n))
-  | ownerIdle n => exact setMode_inv h n _ (Or.inl (by intro m hm; simp [hm]))
-  | suspect n =>
-    exact setMode_inv h n _ (Or.inl (by intro m hm; by_cases e : m = Mode.up <;> simp [e, hm]))
   | renew n r => exact doRenew_inv h L hL n r
   | place j sp => exact doPlace_inv h L hL j sp
   | complete j a => exact doComplete_inv h j a
@@ -678,9 +619,6 @@ theorem step_ids {s : State ι} (h : Inv s) (L : Nat) (e : Event ι)
   | cancel j => exact doCancel_ids h j
   | join nd => exact evict_ids s _
   | leave n => exact evict_ids s _
-  | ownerActive n => exact evict_ids s _
-  | ownerIdle n => exact List.Perm.refl _
-  | suspect n => exact List.Perm.refl _
   | renew n r =>
     have e : (s.alloc.map (renewAlloc n r (s.clock + L))).map (·.spec.id)
         = s.alloc.map (·.spec.id) := by
@@ -758,7 +696,7 @@ theorem done_forever (L : Nat) (s : State ι) (e : Event ι) : ∀ j ∈ s.done,
     · split <;> exact hj
   | complete k a => simp only [step, doComplete]; split <;> simp [hj]
   | tick t => simp only [step, doTick]; split <;> exact hj
-  | join _ | leave _ | ownerActive _ | ownerIdle _ | suspect _ | renew _ _ | fail _ _ => exact hj
+  | join _ | leave _ | renew _ _ | fail _ _ => exact hj
 
 /-- Cancelling closes the job wherever it was. -/
 theorem cancel_closes {s : State ι} {j : Nat} (hj : j ∈ s.ids) : j ∈ (doCancel s j).done := by

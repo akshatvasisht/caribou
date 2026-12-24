@@ -30,6 +30,13 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// For a wait that repeats: says why the first time only.
+pub fn say_once(told: &mut bool, what: &str) {
+    if !std::mem::replace(told, true) {
+        eprintln!("pool: {what}");
+    }
+}
+
 const MAX_MESSAGE: u64 = 1 << 20;
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest the coordinator keeps a request for news open.
@@ -60,9 +67,11 @@ impl Settings {
     pub fn file(&self) -> &Path {
         &self.file
     }
+    pub fn default_job(&self) -> &Value {
+        &self.json["default_job"]
+    }
     pub fn num(&self, key: &str) -> Res<u64> {
-        let value = key.split('.').fold(&self.json, |v, k| &v[k]);
-        value
+        self.json[key]
             .as_u64()
             .ok_or(format!("settings: {key} must be a whole number").into())
     }

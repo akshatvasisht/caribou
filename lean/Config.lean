@@ -11,10 +11,11 @@ namespace Config
 
 /-- Resource kinds, in the order every resource vector uses. `local` is 1 or more on owned machines
 and 0 on rented ones. -/
-def kinds : List String := ["cores", "ram_mb", "vram_mb", "bandwidth_mbps", "disk_mb", "local"]
+def kinds : List String := ["cores", "ram_mb", "vram_mb", "bandwidth_mbps", "local"]
 
 abbrev Kind := Fin kinds.length
 def cores : Kind := ⟨kinds.idxOf "cores", by decide⟩
+def ram : Kind := ⟨kinds.idxOf "ram_mb", by decide⟩
 def vram : Kind := ⟨kinds.idxOf "vram_mb", by decide⟩
 
 -- All times in milliseconds.

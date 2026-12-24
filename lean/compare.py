@@ -1,4 +1,4 @@
-"""Gives the same seeded jobs to round-robin, to the kernel told nothing about running jobs, so that it
+"""Gives the same seeded jobs to round-robin, to the kernel told no past runs of running jobs, so that it
 never waits for a busy machine, and to the kernel. Prints the mean and 95th percentile of seconds from
 submitted to finished. Fails if the kernel's mean is worse than round-robin's by more than 5%, or than
 its own without waiting by more than 3%. Run after changing how a machine is chosen: python3 compare.py"""
@@ -32,24 +32,27 @@ class Kernel:
         self.process = subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.state = None
         for n, cores in cores_of.items():
-            self.tell(0, {"type": "join", "node": {"id": n, "cap": [cores, JOBS, 0, 0, 0, JOBS], "mode": "up"}})
+            self.tell(0, {"type": "join", "node": {"id": n, "cap": [cores, JOBS, 0, 0, JOBS], "mode": "up"}})
     def tell(self, now, event):
         line = json.dumps({"now": int(now * 1000), "state": self.state, "event": event})
         self.process.stdin.write(line + "\n")
         self.process.stdin.flush()
         self.state = json.loads(self.process.stdout.readline())["state"]
     def place(self, now, waiting, running, runs):
-        asks = [{"job": j["id"], "who": j["who"], "since": 0, "only": None, "failed": [], "lastFailed": 0,
-                 "erred": [], "overdue": now - j["at"] > SETTINGS["hold_after_minutes"] * 60,
+        asks = [{"job": j["id"], "who": j["who"], "since": 0, "only": None, "failures": [], "erred": [],
+                 "submitted": int(j["at"] * 1000),
                  "runs": [[m, sorted(int(s * 1000) for s in runs[j["command"], m])]
                           for m in self.cores_of if (j["command"], m) in runs]} for j in waiting]
-        going = [{"job": n, "placed": int(began * 1000),
-                  "runs": sorted(int(s * 1000) for s in runs.get((j["command"], m), []))}
-                 for n, (j, m, began) in running.items()] if self.waits else []
+        going = [{"job": n, "who": j["who"], "placed": int(began * 1000),
+                  "runs": sorted(int(s * 1000) for s in runs.get((j["command"], m), [])) if self.waits else []}
+                 for n, (j, m, began) in running.items()]
         self.tell(now, {"type": "fill", "facts": {
-            "asks": asks, "placed": [j["who"] for j, _, _ in running.values()], "seen": [], "going": going,
+            "asks": asks, "going": going, "trouble": [],
+            "seen": [{"node": n, "quiet": 0, "busy": 0, "ram": None, "disk": None} for n in self.cores_of],
             "step": SETTINGS["load_step_percent"], "margin": SETTINGS["time_margin_percent"],
-            "now": int(now * 1000), "pause": 0, "trouble": [], "tooMany": 1, "rest": 0}})
+            "patience": SETTINGS["hold_after_minutes"] * 60000,
+            "now": int(now * 1000), "silence": 0, "leastDisk": 0, "pause": 0, "tooMany": 1, "mostLost": 1,
+            "rest": 0}})
         return {a["spec"]["id"]: a["parts"][0]["node"] for a in self.state["alloc"]}
 
 class NeverWaits(Kernel):
@@ -88,8 +91,9 @@ def simulate(policy, jobs, slower):
             job = coming.pop()
             now = job["at"]
             waiting.append(job)
-            policy.tell(now, {"type": "submit", "job": {
-                "id": job["id"], "demand": [job["cores"], 1, 0, 0, 0, 0], "each": [0, 0, 0, 0, 0, 1]}})
+            policy.tell(now, {"type": "submit", "job": job["id"], "wish": {
+                "given": [job["cores"], 1], "least": [0] * 5, "learned": [0] * 5,
+                "each": [0, 0, 0, 0, 1], "only": None}})
         chosen = policy.place(now, waiting, running, runs)
         for job in [j for j in waiting if j["id"] in chosen]:
             waiting.remove(job)
