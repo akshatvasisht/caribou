@@ -95,8 +95,9 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
     `ram_reserve_mb` free for the system.
 11. **Worker gone:** jobs stop when their worker dies or hangs, without waiting for the lease. systemd runs the
     worker, kills it if its main loop goes quiet for `restart_after_silent_seconds`, and restarts it. That limit plus
-    `Config.stopTime` must fit in the gap between the two leases. If someone stopped the worker, systemd sends the
-    `join` of rule 6 for it once its jobs are gone, so that they can start elsewhere at once.
+    `Config.stopTime` must fit in the gap between the two leases. What finished before that is reported by the next
+    worker. If someone stopped it, systemd sends those reports instead, and once its jobs are gone the `join` of rule
+    6, so that they can start elsewhere at once.
 12. **Output:** write each attempt's text to its own file and send new bytes with their position, so a repeat writes
     the same bytes to the same place. The rest goes before the attempt is reported. The coordinator keeps the only
     lasting copy.

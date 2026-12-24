@@ -66,6 +66,7 @@ impl Running {
 
 enum Trouble {
     NoAnswer,
+    Refused,
     Rejoin,
     Broken(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -130,6 +131,31 @@ fn worker_unit(name: &str) -> String {
 }
 
 impl Worker {
+    fn new(settings: Settings, name: &str) -> Res<Worker> {
+        Ok(Worker {
+            name: name.into(),
+            dir: settings.data.join(name),
+            scale: settings.time_scale.get(),
+            settings,
+            config: Config::default(),
+            lease: Stamp::now()?,
+            last_beat: None,
+            ready: HashSet::new(),
+            running: HashMap::new(),
+            news: Arc::new(AtomicBool::new(false)),
+            owner: None,
+            joined_with_owner: false,
+            load: None,
+            measured: None,
+            ended: HashSet::new(),
+            sent: HashMap::new(),
+            piece: OUTPUT_BYTES,
+            reports: VecDeque::new(),
+            refused: false,
+            unanswered: false,
+        })
+    }
+
     fn unit(&self, (job, attempt): Attempt) -> String {
         format!("caribou-{}-{job}-{attempt}.scope", self.name)
     }
@@ -150,14 +176,17 @@ impl Worker {
         *here
     }
 
-    /// Any refusal is taken for no answer, so the request is sent again.
     fn ask<T, A: Ask<Reply = InPool<T>>>(&mut self, request: &A) -> Result<T, Trouble> {
         let said = wire::call(&self.settings, request).map_err(|e| {
             wire::say_once(
                 &mut self.unanswered,
                 &format!("no answer, still trying: {e}"),
             );
-            Trouble::NoAnswer
+            if e.is::<Refused>() {
+                Trouble::Refused
+            } else {
+                Trouble::NoAnswer
+            }
         })?;
         self.unanswered = false;
         said.ok_or(Trouble::Rejoin)
@@ -435,12 +464,15 @@ impl Worker {
         });
     }
 
+    fn outcome(&self, attempt: Attempt) -> Option<Outcome> {
+        let left = std::fs::read_to_string(self.file(attempt, "report"));
+        serde_json::from_str(&left.ok()?).ok()
+    }
+
     fn collect_finished(&mut self) -> Res<()> {
         for attempt in self.stop(|_, job| job.has_ended())? {
-            let left = std::fs::read_to_string(self.file(attempt, "report"));
-            let left = left.ok().and_then(|text| serde_json::from_str(&text).ok());
             let killed = || Outcome::failed("killed", Measured::default());
-            self.report(attempt, left.unwrap_or_else(killed));
+            self.report(attempt, self.outcome(attempt).unwrap_or_else(killed));
         }
         Ok(())
     }
@@ -456,20 +488,48 @@ impl Worker {
         Ok(())
     }
 
-    /// Joining takes back everything on this machine, and with it what finished but was not reported.
-    fn send_last_reports(&mut self) -> Res<()> {
-        while !self.reports.is_empty() && self.lease.elapsed(self.scale)? < self.config.worker_lease
-        {
-            still_alive()?;
-            self.refused = false;
-            match self.send_reports() {
-                Ok(()) if !self.refused => {}
-                Ok(()) | Err(Trouble::NoAnswer) => self.wait_to_retry(),
-                Err(Trouble::Rejoin) => return Ok(()),
-                Err(Trouble::Broken(e)) => return Err(e),
+    /// What an earlier worker had no time to report.
+    fn find_reports(&mut self) -> Res<()> {
+        for file in folder::entries(&self.dir.join("attempts"))? {
+            let name = file
+                .file_stem()
+                .and_then(|name| name.to_str()?.split_once('-'));
+            if file.extension().is_some_and(|kind| kind == "report")
+                && let Some((job, attempt)) = name
+                && let attempt = (job.parse()?, attempt.parse()?)
+                && let Some(outcome) = self.outcome(attempt)
+            {
+                self.report(attempt, outcome);
             }
         }
         Ok(())
+    }
+
+    fn send_all_reports(&mut self) -> Result<(), Trouble> {
+        self.refused = false;
+        while !self.reports.is_empty() && !self.refused {
+            still_alive()?;
+            self.send_reports()?;
+        }
+        Ok(())
+    }
+
+    /// Joining takes back everything on this machine, and with it what finished but was not reported.
+    fn send_last_reports(&mut self) -> Res<()> {
+        loop {
+            let refused = match self.send_all_reports() {
+                Err(Trouble::NoAnswer) => false,
+                Err(Trouble::Refused) => true,
+                Ok(()) if self.refused => true,
+                Ok(()) | Err(Trouble::Rejoin) => return Ok(()),
+                Err(Trouble::Broken(e)) => return Err(e),
+            };
+            if refused && self.lease.elapsed(self.scale)? >= self.config.worker_lease {
+                return Ok(());
+            }
+            still_alive()?;
+            self.wait_to_retry();
+        }
     }
 
     /// Forgets every earlier attempt: they are taken back, and a new database reuses their numbers.
@@ -673,7 +733,7 @@ impl Worker {
             }
             match self.talk() {
                 Ok(()) => {}
-                Err(Trouble::NoAnswer) => self.wait_to_retry(),
+                Err(Trouble::NoAnswer | Trouble::Refused) => self.wait_to_retry(),
                 Err(Trouble::Rejoin) => self.join()?,
                 Err(Trouble::Broken(e)) => return Err(e),
             }
@@ -681,13 +741,18 @@ impl Worker {
     }
 }
 
-/// systemd runs this when the worker has ended. If someone stopped it, its jobs can start elsewhere at once
-/// and need not wait for the lease to end.
+/// systemd runs this when the worker has ended. If someone stopped it, what finished is reported, and its
+/// other jobs can start elsewhere at once and need not wait for the lease to end.
 pub fn goodbye(settings: &Settings, name: &str) -> Res<()> {
     if std::env::var("SERVICE_RESULT").as_deref() != Ok("success") {
         return Ok(());
     }
+    let mut worker = Worker::new(settings.clone(), name)?;
+    worker.find_reports()?;
     Worker::stop_units(&[format!("caribou-{name}-*.scope")], Vec::new())?;
+    if let Err(Trouble::Broken(e)) = worker.send_all_reports() {
+        println!("reports not sent: {e}");
+    }
     let mut request = Join {
         worker: name.into(),
         joins: 0,
@@ -734,29 +799,11 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
     let dir = settings.data.join(name);
     folder::make_private(&dir)?;
     std::fs::create_dir_all(dir.join("copies"))?;
+    std::fs::create_dir_all(dir.join("attempts"))?;
     let settings = keep_settings(settings, &dir)?;
     let owner = first_look(&settings, name)?;
-    Worker {
-        name: name.into(),
-        dir,
-        scale: settings.time_scale.get(),
-        settings,
-        config: Config::default(),
-        lease: Stamp::now()?,
-        last_beat: None,
-        ready: HashSet::new(),
-        running: HashMap::new(),
-        news: Arc::new(AtomicBool::new(false)),
-        owner,
-        joined_with_owner: false,
-        load: None,
-        measured: None,
-        ended: HashSet::new(),
-        sent: HashMap::new(),
-        piece: OUTPUT_BYTES,
-        reports: VecDeque::new(),
-        refused: false,
-        unanswered: false,
-    }
-    .work()
+    let mut worker = Worker::new(settings, name)?;
+    worker.owner = owner;
+    worker.find_reports()?;
+    worker.work()
 }

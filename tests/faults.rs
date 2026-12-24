@@ -209,9 +209,11 @@ impl Pool {
         assert_eq!(result(command.env("CARIBOU_SETTINGS", settings)).0, 0);
         self.wait("worker", |p| p.is(worker, "up"));
     }
+    fn worker_unit(&self, worker: usize) -> String {
+        format!("caribouworker-{}.service", self.name(worker))
+    }
     fn stop_worker(&self, worker: usize) {
-        let unit = format!("caribouworker-{}.service", self.name(worker));
-        systemctl(&["stop", &unit]);
+        systemctl(&["stop", &self.worker_unit(worker)]);
     }
     fn is(&self, worker: usize, mode: &str) -> bool {
         let (name, mode) = (self.name(worker), format!(" {mode} "));
@@ -240,8 +242,8 @@ impl Pool {
         link
     }
     fn signal_worker(&self, worker: usize, signal: &str) {
-        let unit = format!("caribouworker-{}.service", self.name(worker));
-        systemctl(&["kill", &format!("--signal={signal}"), &unit]);
+        let signal = format!("--signal={signal}");
+        systemctl(&["kill", &signal, &self.worker_unit(worker)]);
     }
     /// Puts a script in place of one of the system's tools, for everything this pool runs.
     fn fake(&self, tool: &str, script: &str) -> PathBuf {
@@ -594,7 +596,9 @@ fn a_machine_deletes_unused_copies_when_its_disk_is_nearly_full() {
     let copies = || std::fs::read_dir(pool.kept(0, "copies")).unwrap().count();
     assert_eq!(copies(), 1);
     write(&full, "");
-    pool.wait("deleted", |_| copies() == 0);
+    pool.wait("deleted", |p| {
+        copies() == 0 && p.run(&["status"]).1.contains(" 0 MB of disk free")
+    });
     let job = pool.submit(&["--", "true"]);
     pool.wait_for(job, "is nearly full");
     std::fs::remove_file(full).unwrap();
@@ -1860,7 +1864,7 @@ fn the_kernel_is_told_who_sent_a_job_and_whether_it_is_overdue() {
     let submit = |thread: &str| pool.submit_from(thread, &pool.dir, &["--", "true"]);
     let running = submit("a");
     let old = submit("b");
-    sleep(2100);
+    sleep(3000);
     pool.beat(0, json!([[running, 0]]));
     let new = submit("a");
     pool.cancel(running);
@@ -2129,6 +2133,38 @@ fn jobs_end_with_their_worker() {
     script.pool.signal_worker(0, "STOP");
     script.pool.stop_worker(0);
     assert!(!script.running(), "a job outlived its worker");
+}
+
+#[test]
+fn what_finished_is_reported_even_if_its_worker_is_gone() {
+    for stopped in [true, false] {
+        let script = Script::start();
+        script.give(&["echo said; exit 3"]);
+        script.answer("ended", |_| {
+            if stopped {
+                systemctl(&["stop", "--no-block", &script.pool.worker_unit(0)]);
+            } else {
+                script.pool.signal_worker(0, "KILL");
+            }
+            Value::Null
+        });
+        let output = script.answer("output", |_| json!({"later": false}));
+        let report = script.answer("ended", |_| json!({"accepted": true}));
+        assert!(output["text"] == "said\n" && report["exit"] == 3);
+        script.answer("join", |_| Value::Null);
+    }
+}
+
+#[test]
+fn a_report_that_is_always_refused_keeps_no_machine_away() {
+    let script = Script::start();
+    script.give(&["echo said"]);
+    script.answer("output", |_| {
+        script.pool.signal_worker(0, "KILL");
+        Value::Null
+    });
+    script.answer("output", |_| json!({"error": "broken on purpose"}));
+    script.answer("join", |_| Value::Null);
 }
 
 #[test]

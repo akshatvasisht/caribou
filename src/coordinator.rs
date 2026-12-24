@@ -162,7 +162,10 @@ impl Coordinator {
         std::fs::create_dir_all(&output)?;
         let store = data.join("code.git");
         code::open_store(&store)?;
-        let state = saved.map_or(Ok(State::default()), |s| serde_json::from_str(&s))?;
+        let state = saved.map_or(Ok(State::default()), |s| serde_json::from_str(&s));
+        let state = state.map_err(|e| {
+            format!("the saved state in {} is from another version of caribou, so move that folder away: {e}", data.display())
+        })?;
         let shelf = Shelf {
             folder: output.clone(),
             reserve_mb: settings.disk_reserve_mb,
