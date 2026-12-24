@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="logo.svg" alt="Caribou logo" width="220">
+</p>
+
 <h1 align="center">Caribou</h1>
 
 <p align="center">Runs commands on whichever of your machines suits them best.</p>
