@@ -1,7 +1,5 @@
 use crate::tool::{QUICK, ask, output};
 use crate::wire::{MB, MINUTE_MS, Res, Settings, now_ms};
-use std::fs::Metadata;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -66,40 +64,16 @@ pub fn gpu_answers() -> bool {
 
 /// The size of everything in a path, and when any of it last changed.
 pub fn measure(path: &Path) -> (u64, SystemTime) {
-    let mut found = (0, UNIX_EPOCH);
-    visit(path, &mut |file| {
-        found.0 += if file.is_dir() { 0 } else { file.len() };
-        found.1 = found.1.max(file.modified().unwrap_or(UNIX_EPOCH));
-    });
-    found
-}
-
-/// When this file last changed. Unlike its other times, a command cannot set this one.
-pub fn changed(file: &Metadata) -> (i64, i64) {
-    (file.ctime(), file.ctime_nsec())
-}
-
-/// How many files a path holds, and how many of them have not changed since.
-pub fn count_older(path: &Path, since: (i64, i64)) -> (u64, u64) {
-    let mut count = (0, 0);
-    visit(path, &mut |file| {
-        if !file.is_dir() {
-            count.0 += 1;
-            count.1 += u64::from(changed(file) < since);
-        }
-    });
-    count
-}
-
-fn visit(path: &Path, look: &mut impl FnMut(&Metadata)) {
     let Ok(found) = path.symlink_metadata() else {
-        return;
+        return (0, UNIX_EPOCH);
     };
-    look(&found);
-    if found.is_dir() {
-        let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
-        entries.for_each(|e| visit(&e.path(), look));
+    let changed = found.modified().unwrap_or(UNIX_EPOCH);
+    if !found.is_dir() {
+        return (found.len(), changed);
     }
+    let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
+    let parts = entries.map(|e| measure(&e.path()));
+    parts.fold((0, changed), |a, b| (a.0 + b.0, a.1.max(b.1)))
 }
 
 /// Remote logins do not count: the coding agents use those.

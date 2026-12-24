@@ -1,8 +1,8 @@
 use crate::code;
 use crate::folder;
-use crate::machine::{changed, count_older, disk_free_mb, gpu_answers, machine_time, measure};
+use crate::machine::{disk_free_mb, gpu_answers, machine_time, measure};
 use crate::progress::Progress;
-use crate::protocol::{Measured, Order, Report, Source};
+use crate::protocol::{Measured, Order, Report};
 use crate::wire::{MB, NOT_THE_COMMAND, Res, Settings};
 use serde::{Deserialize, Serialize};
 use std::os::unix::process::ExitStatusExt;
@@ -103,15 +103,15 @@ impl Runner {
     }
 
     fn fetch(&self) -> Res<()> {
-        let Some(Source { commit, .. }) = &self.errand.order.source else {
+        let Some(source) = &self.errand.order.source else {
             self.empty()?;
             return Ok(std::fs::create_dir_all(&self.code)?);
         };
-        if let Err(e) = code::check_out(&self.settings, &self.code, commit) {
+        if let Err(e) = code::check_out(&self.settings, &self.code, source) {
             eprintln!("caribou: starting this copy afresh: {e}");
             let _ = std::fs::remove_file(self.errand.copy.join("ready"));
             self.empty()?;
-            code::check_out(&self.settings, &self.code, commit)?;
+            code::check_out(&self.settings, &self.code, source)?;
         }
         Ok(())
     }
@@ -171,7 +171,7 @@ impl Runner {
         Ok(None)
     }
 
-    fn save_results(&self, begun: (i64, i64)) -> Res<Option<String>> {
+    fn save_results(&self) -> Res<Option<String>> {
         let Some(source) = &self.errand.order.source else {
             return Ok(None);
         };
@@ -193,12 +193,6 @@ impl Runner {
                 eprintln!("caribou: --out {path}: an empty folder, which is not brought back");
             }
             total += measure(&full).0;
-            let (all, old) = count_older(&full, begun);
-            if old > 0 {
-                eprintln!(
-                    "caribou: --out {path}: {old} of {all} files were there before the command ran"
-                );
-            }
         }
         let why = if total / MB < self.settings.largest_result_mb {
             match code::send_results(&self.settings, &self.code, &paths) {
@@ -277,9 +271,6 @@ impl Runner {
         if let Some(progress) = progress {
             std::thread::spawn(move || progress.keep_saving());
         }
-        let mark = self.errand.copy.join("started");
-        std::fs::write(&mark, "now")?;
-        let started = changed(&mark.metadata()?);
         let (begun, cpu) = (Instant::now(), scope.number("cpu.stat", "usage_usec"));
         let (busy, total) = machine_time();
         let status = self.command(&words, &folder)?;
@@ -300,7 +291,7 @@ impl Runner {
         {
             return Ok(blame);
         }
-        let result = self.save_results(started).unwrap_or_else(|e| {
+        let result = self.save_results().unwrap_or_else(|e| {
             eprintln!("caribou: the results are lost: {e}");
             None
         });

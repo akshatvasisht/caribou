@@ -1143,14 +1143,18 @@ fn unused_copies_and_sent_code_are_deleted() {
 }
 
 #[test]
-fn results_say_what_was_there_before_the_command() {
+fn results_hold_nothing_from_an_earlier_job() {
     let pool = Pool::start();
     let folder = pool.project();
-    let (code, shown, _) = pool.run_script(&folder, "made", "mkdir made; echo > made/a");
-    assert_eq!((code, shown.as_str()), (0, ""));
-    let script = "echo > made/b; touch -d 2001-01-01 made/b";
-    let shown = pool.run_script(&folder, "made", script).1;
-    assert!(shown.contains("1 of 2 files were there before"), "{shown}");
+    let first = "mkdir made; echo > made/a; echo > cache";
+    assert_eq!(pool.run_script(&folder, "made", first).0, 0);
+    std::fs::remove_dir_all(folder.join("made")).unwrap();
+    let second = "test -e cache && mkdir made && echo > made/b";
+    let (code, shown, said) = pool.run_script(&folder, "made", second);
+    assert_eq!(code, 0, "{shown}{said}");
+    assert!(!folder.join("made/a").exists() && folder.join("made/b").exists());
+    let edits = "cat part/file; echo changed > part/file";
+    assert_eq!(pool.run_script(&folder, "part/file", edits).1, "new\n");
 }
 
 #[test]

@@ -297,7 +297,10 @@ pub fn snapshot(
 }
 
 /// Ignored files stay: they are the packages and build caches.
-pub fn check_out(settings: &Settings, folder: &Path, commit: &str) -> Res<()> {
+/// Files that Git ignores stay, as they hold packages and build caches. Those where the results go do not, or
+/// an earlier job's results would come back with this one's.
+pub fn check_out(settings: &Settings, folder: &Path, source: &Source) -> Res<()> {
+    let commit = &source.commit;
     std::fs::create_dir_all(folder)?;
     let git = at(folder);
     git.run(&["init", "--quiet"])?;
@@ -307,6 +310,11 @@ pub fn check_out(settings: &Settings, folder: &Path, commit: &str) -> Res<()> {
     let args = ["checkout", "--quiet", "--force", "--detach", commit];
     git.run(&[&off[..], &args].concat())?;
     git.run(&["clean", "-ffd", "--quiet"])?;
+    if !source.out.is_empty() {
+        let clean = ["--literal-pathspecs", "clean", "-ffdx", "--quiet", "--"];
+        let out = source.out.iter().map(String::as_str);
+        git.run(&clean.into_iter().chain(out).collect::<Vec<_>>())?;
+    }
     Ok(())
 }
 

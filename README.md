@@ -91,8 +91,8 @@ Every machine needs Linux with systemd, and Git. To build, you also need [Rust](
 
 - **Files Git ignores are not sent.** If the project has a `t3.json` with a setup script, it runs once in each new
   copy.
-- **`--out` brings back the whole path,** and says how many of its files were there before the command ran. Have the
-  command empty it first if that matters.
+- **`--out` brings back only what this job made.** Its path is emptied first, except for files that are part of the
+  code. Name the file, not the folder, if that folder is also a build cache: `--out target/release/app`.
 - **Exit code 125** means the command did not run to its own end, for the reason shown. Any other code is the
   command's own.
 
