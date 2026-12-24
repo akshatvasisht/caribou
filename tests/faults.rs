@@ -527,10 +527,12 @@ fn a_job_that_prints_while_its_worker_dies_is_tried_again() {
 fn a_job_over_its_memory_is_stopped_without_hurting_others() {
     let pool = Pool::with(json!({"cores": 2}));
     let neighbour = pool.submit(&["--", "sleep", "3"]);
-    let script = "print('said'); x = bytearray(300 * 1024 * 1024)";
-    let greedy = pool.submit(&["--", "python3", "-c", script]);
+    let script = "python3 -c 'print(\"said\"); x = bytearray(300 * 1024 * 1024)'; exit 5";
+    let greedy = pool.submit_script(script);
     let status = pool.wait_for(greedy, "out of memory");
-    assert!(status.contains("said\ncaribou: stopped for using more memory than it booked (64 MB)"));
+    assert!(status.contains("said\n") && status.contains("than it booked (64 MB): run it again"));
+    let (code, _, said) = result(&mut pool.command(&["attach", &greedy.to_string()]));
+    assert!(code == 125 && said.ends_with(" s\n"), "{said}");
     let learned = status.contains("fails: 0") && status.contains("peak_mb: 64");
     assert!(learned, "{status}");
     assert!(pool.wait_for(neighbour, "completed").contains("fails: 0"));

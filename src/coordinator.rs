@@ -10,8 +10,8 @@ use crate::progress::Shelf;
 use crate::protocol::{
     Accepted, Amounts, Assigned, Attempt, Cancel, Cancelled, Config, Delivered, Done, Ended,
     Follow, Followed, Forget, Git, Heard, InPool, Job, Join, Joined, Machine, Measured, Mode, News,
-    Order, Outcome, Output, Renew, Request, Save, Saved, Shown, Status, Stored, Submit, Submitted,
-    Usage, fill_in,
+    Order, Outcome, Output, Renew, Report, Request, Save, Saved, Shown, Status, Stored, Submit,
+    Submitted, Usage, fill_in,
 };
 use crate::service::{self, still_alive, tell_systemd};
 use crate::tool;
@@ -66,9 +66,11 @@ const LOST: (&str, Option<&str>) = ("its machine was lost", Some("lost"));
 fn how_it_ended(event: &Event) -> (&str, Option<&str>) {
     match event {
         Event::End(Ended { outcome, .. }) => match outcome {
-            Outcome::Complete(report) if report.out_of_memory => ("out of memory", Some("job")),
-            Outcome::Complete(report) if report.exit == Some(0) => ("completed", Some("job")),
-            Outcome::Complete(_) => ("failed", Some("job")),
+            Outcome::Complete(Report { exit, .. }) => match exit {
+                None => ("out of memory", Some("job")),
+                Some(0) => ("completed", Some("job")),
+                Some(_) => ("failed", Some("job")),
+            },
             Outcome::Fail { why, lost, .. } => (why, Some(if *lost { "lost" } else { "unknown" })),
         },
         Event::Fill { .. } => ("gave up", None),

@@ -78,12 +78,6 @@ impl Outcome {
             measured: Measured::default(),
         }
     }
-    fn of(report: Report) -> Outcome {
-        if report.exit.is_none() && !report.out_of_memory {
-            return Outcome::failed("killed", report.measured);
-        }
-        Outcome::Complete(report)
-    }
 }
 
 /// As a shell counts it. Nothing if the command was killed.
@@ -270,11 +264,8 @@ impl Runner {
             if !killed && let Some(blame) = self.blame_machine(&scope, Measured::default()) {
                 return Ok(blame);
             }
-            return Ok(Outcome::of(Report {
-                exit: Some(NOT_THE_COMMAND.into()),
-                out_of_memory: self.note_memory(killed),
-                ..Report::default()
-            }));
+            let exit = Some(NOT_THE_COMMAND.into());
+            return Ok(self.outcome(exit, killed, None, Measured::default()));
         }
         let order = &self.errand.order;
         let inside = order.source.as_ref().map_or("", |s| &s.folder);
@@ -314,20 +305,30 @@ impl Runner {
             eprintln!("caribou: the results are lost: {e}");
             None
         });
-        Ok(Outcome::of(Report {
-            exit: exit_code(status),
-            out_of_memory: self.note_memory(killed),
-            result,
-            measured,
-        }))
+        Ok(self.outcome(exit_code(status), killed, result, measured))
     }
 
-    fn note_memory(&self, killed: bool) -> bool {
-        if killed {
+    fn outcome(
+        &self,
+        exit: Option<i64>,
+        over_memory: bool,
+        result: Option<String>,
+        measured: Measured,
+    ) -> Outcome {
+        if over_memory {
             let booked = self.errand.order.booked.ram_mb;
-            eprintln!("caribou: stopped for using more memory than it booked ({booked} MB)");
+            eprintln!(
+                "caribou: stopped for using more memory than it booked ({booked} MB): run it again \
+                 with a higher --ram-mb"
+            );
+        } else if exit.is_none() {
+            return Outcome::failed("killed", measured);
         }
-        killed
+        Outcome::Complete(Report {
+            exit: exit.filter(|_| !over_memory),
+            result,
+            measured,
+        })
     }
 }
 

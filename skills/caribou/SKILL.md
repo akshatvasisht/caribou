@@ -18,8 +18,7 @@ output. Run quick commands, and ones that change this machine or need its runnin
 - **Errors and output come back together,** both on standard output. To read only the end, add `2>&1 | tail -c 4000`:
   the last line has the exit code. `caribou status JOB` shows the end again.
 - **Nothing comes back unless named:** `--out PATH` for each file or folder it makes.
-- **Exit code 125 is not the command's.** The code may be fine: read the reason Caribou printed. If it was memory,
-  run again with a higher `--ram-mb`.
+- **Exit code 125 is not the command's.** The code may be fine: read the reason Caribou printed.
 - **Stopping `caribou run` does not stop the job.** Use `caribou attach JOB` to follow it again, not a second `run`,
   or `caribou cancel JOB` to stop it.
 - **Work that divides into independent parts,** such as a slow test suite, runs on several machines at once:

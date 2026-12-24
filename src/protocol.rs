@@ -261,11 +261,10 @@ pub struct Stored {
     pub later: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Report {
+    /// Nothing if it was stopped for using more memory than it booked.
     pub exit: Option<i64>,
-    pub out_of_memory: bool,
     pub result: Option<String>,
     #[serde(flatten)]
     pub measured: Measured,
