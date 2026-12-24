@@ -3,6 +3,8 @@
 mod access;
 mod code;
 mod coordinator;
+mod database;
+mod machine;
 mod progress;
 mod runner;
 mod service;

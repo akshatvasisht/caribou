@@ -1,5 +1,5 @@
-use crate::code::measure;
-use crate::wire::{self, Res, Settings, disk_free_mb};
+use crate::machine::{disk_free_mb, measure};
+use crate::wire::{self, Res, Settings};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{BufReader, Error, ErrorKind, Read, Write};

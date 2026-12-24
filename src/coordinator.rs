@@ -1,9 +1,11 @@
 use crate::access::Access;
 use crate::code;
+use crate::database;
+use crate::machine;
 use crate::progress::Shelf;
 use crate::service::{self, still_alive, tell_systemd};
 use crate::wire::{self, DAY_MS, Fatal, Res, Settings};
-use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -18,33 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-const SCHEMA: &str = "
-  CREATE TABLE IF NOT EXISTS state (one INTEGER PRIMARY KEY CHECK (one = 1), json TEXT NOT NULL,
-    last_event INTEGER NOT NULL);
-  CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, now INTEGER NOT NULL, event TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS nodes (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
-    joins INTEGER NOT NULL DEFAULT 0);
-  CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, request TEXT UNIQUE NOT NULL,
-    submitter TEXT NOT NULL, project TEXT NOT NULL, command TEXT NOT NULL, source TEXT, tree TEXT,
-    submitted INTEGER NOT NULL, placed INTEGER, outcome TEXT, closed INTEGER,
-    machine INTEGER, result TEXT, delivered INTEGER NOT NULL DEFAULT 0);
-  CREATE TABLE IF NOT EXISTS attempts (job INTEGER NOT NULL, attempt INTEGER NOT NULL,
-    machine INTEGER NOT NULL, ended INTEGER NOT NULL, how TEXT NOT NULL,
-    fault TEXT, exit INTEGER, run_ms INTEGER,
-    cpu_ms INTEGER, peak_mb INTEGER, busy_percent INTEGER, PRIMARY KEY (job, attempt)) WITHOUT ROWID;
-  CREATE INDEX IF NOT EXISTS attempts_there ON attempts (machine, ended);
-  CREATE INDEX IF NOT EXISTS attempts_how ON attempts (machine, how, ended);
-  CREATE INDEX IF NOT EXISTS jobs_open ON jobs (id) WHERE closed IS NULL;
-  CREATE INDEX IF NOT EXISTS jobs_owed ON jobs (result) WHERE result IS NOT NULL AND delivered = 0;
-  CREATE INDEX IF NOT EXISTS jobs_closed ON jobs (closed);
-  CREATE INDEX IF NOT EXISTS jobs_alike ON jobs (project, command);
-  CREATE INDEX IF NOT EXISTS jobs_same ON jobs (tree, command) WHERE tree IS NOT NULL;
-  CREATE INDEX IF NOT EXISTS jobs_turns ON jobs (submitter, closed);";
-
 /// Two of these fit in the time a worker waits for an answer.
 const KERNEL_TIMEOUT: Duration = Duration::from_secs(2);
-const BROKEN: &str = "broken-database-";
-const BACKUP: &str = "pool-backup.db";
 const TAIL_BYTES: u64 = 2000;
 const NEWS_BYTES: u64 = 128 * 1024;
 
@@ -131,115 +108,12 @@ fn same(a: &Value, b: &Value) -> bool {
         .all(|k| a[k] == b[k])
 }
 
-/// A number that changes with the schema, so that a database from another version is noticed.
-fn schema_number() -> i32 {
-    let mix = |sum: i32, byte| sum.wrapping_mul(31).wrapping_add(i32::from(byte));
-    SCHEMA.bytes().fold(1, mix)
-}
-
-fn use_database(path: &Path) -> Res<Connection> {
-    let db = Connection::open(path)?;
-    let made_by: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let tables: i64 = db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
-    if tables > 0 && made_by != schema_number() {
-        let path = path.display();
-        return Err(format!("{path} is from another version of pool: move it away").into());
-    }
-    db.pragma_update(None, "user_version", schema_number())?;
-    db.pragma_update(None, "journal_mode", "WAL")?;
-    db.pragma_update(None, "synchronous", "FULL")?;
-    db.execute_batch(SCHEMA)?;
-    let found: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
-    if found != "ok" {
-        let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
-        return Err(rusqlite::Error::SqliteFailure(code, Some(found)).into());
-    }
-    Ok(db)
-}
-
-/// The files SQLite keeps for one database, the main one last.
-fn files_of(name: &str) -> [String; 3] {
-    ["-wal", "-shm", ""].map(|end| format!("{name}{end}"))
-}
-
-/// Opens a database, or sets it aside if it is broken.
-fn open_or_set_aside(data: &Path, name: &str) -> Res<Option<Connection>> {
-    let e = match use_database(&data.join(name)) {
-        Ok(db) => return Ok(Some(db)),
-        Err(e) => e,
-    };
-    let broken = [ErrorCode::DatabaseCorrupt, ErrorCode::NotADatabase];
-    let code = e.downcast_ref::<rusqlite::Error>();
-    let code = code.and_then(rusqlite::Error::sqlite_error_code);
-    if !code.is_some_and(|c| broken.contains(&c)) {
-        return Err(e);
-    }
-    let aside = data.join(format!("{BROKEN}{}", wire::now_ms(1)));
-    println!("{name} is broken: {e}");
-    std::fs::create_dir_all(&aside)?;
-    for name in files_of(name) {
-        let old = data.join(&name);
-        if old.exists() {
-            std::fs::rename(old, aside.join(name))?;
-        }
-    }
-    Ok(None)
-}
-
-/// Puts the backup in place of a database that is gone, keeping only its history. What ran or waited may
-/// have finished since, so it is closed and not run again. With no saved state every worker has to join
-/// again, and joining stops its jobs.
-fn restore(data: &Path, now: u64) -> Res<()> {
-    if !data.join(BACKUP).exists() {
-        return Ok(());
-    }
-    let Some(db) = open_or_set_aside(data, BACKUP)? else {
-        return Ok(());
-    };
-    drop(db);
-    let copy = "pool-restored.db";
-    for name in files_of(copy).iter().chain(&files_of("pool.db")) {
-        let _ = std::fs::remove_file(data.join(name));
-    }
-    std::fs::copy(data.join(BACKUP), data.join(copy))?;
-    let db = use_database(&data.join(copy))?;
-    db.execute(
-        "UPDATE jobs SET closed = ?1, outcome = 'lost with the database' WHERE closed IS NULL",
-        [now as i64],
-    )?;
-    db.execute_batch("DELETE FROM state; DELETE FROM events; PRAGMA journal_mode = DELETE")?;
-    db.close().map_err(|(_, e)| e)?;
-    std::fs::rename(data.join(copy), data.join("pool.db"))?;
-    println!("history restored from {BACKUP}");
-    Ok(())
-}
-
-fn open_database(data: &Path, now: u64) -> Res<Connection> {
-    if data.join("pool.db").exists()
-        && let Some(db) = open_or_set_aside(data, "pool.db")?
-    {
-        return Ok(db);
-    }
-    restore(data, now)?;
-    use_database(&data.join("pool.db"))
-}
-
-/// Saves a whole copy of the database, which replaces the last one only once it is on the disk.
-fn back_up(data: &Path) -> Res<()> {
-    let part = data.join("pool-backup.part");
-    let _ = std::fs::remove_file(&part);
-    let db = Connection::open(data.join("pool.db"))?;
-    db.execute("VACUUM INTO ?1", [part.to_str().ok_or("data folder name")?])?;
-    File::open(&part)?.sync_all()?;
-    Ok(std::fs::rename(part, data.join(BACKUP))?)
-}
-
 impl Coordinator {
     fn open(settings: &Settings) -> Res<Coordinator> {
         let data = settings.path("data")?;
         std::fs::create_dir_all(&data)?;
         let scale = settings.num("time_scale")?.max(1);
-        let db = open_database(&data, wire::now_ms(scale))?;
+        let db = database::open(&data, wire::now_ms(scale))?;
         let saved: Option<String> = db
             .query_row("SELECT json FROM state", [], |r| r.get(0))
             .optional()?;
@@ -423,7 +297,7 @@ impl Coordinator {
     }
 
     fn look_at_disk(&mut self) -> Res<()> {
-        let measured = wire::disk_free_mb(&self.data).inspect_err(|e| {
+        let measured = machine::disk_free_mb(&self.data).inspect_err(|e| {
             println!("disk not measured: {e}");
         });
         let free = measured.unwrap_or(u64::MAX);
@@ -447,7 +321,7 @@ impl Coordinator {
         for entry in std::fs::read_dir(&self.data)? {
             let path = entry?.path();
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name.starts_with(BROKEN) {
+            if name.starts_with(database::BROKEN) {
                 notes.push(format!(
                     "the database broke, so the pool went back to its last backup, or to an empty one; \
                      delete {} to hide this",
@@ -1149,7 +1023,7 @@ pub fn run(settings: &Settings) -> Res<()> {
             if !coordinator.full.load(Ordering::Relaxed) {
                 let data = coordinator.data.clone();
                 std::thread::spawn(move || {
-                    if let Err(e) = back_up(&data) {
+                    if let Err(e) = database::back_up(&data) {
                         println!("the database was not backed up: {e}");
                     }
                 });

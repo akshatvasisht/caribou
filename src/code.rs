@@ -5,7 +5,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// Enough that a link losing half of everything does not cost a finished job its results.
 const TRIES: usize = 12;
@@ -123,20 +123,6 @@ fn at(folder: &Path) -> Git<'_> {
         index: None,
         borrowed: "",
     }
-}
-
-/// Bytes in a file or folder, and when any of it last changed.
-pub fn measure(path: &Path) -> (u64, SystemTime) {
-    let Ok(found) = path.symlink_metadata() else {
-        return (0, UNIX_EPOCH);
-    };
-    let changed = found.modified().unwrap_or(UNIX_EPOCH);
-    if !found.is_dir() {
-        return (found.len(), changed);
-    }
-    let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
-    let parts = entries.map(|e| measure(&e.path()));
-    parts.fold((0, changed), |a, b| (a.0 + b.0, a.1.max(b.1)))
 }
 
 /// The main Git folder, which every worktree of a project shares.

@@ -1,5 +1,6 @@
+use crate::machine::{disk_free_mb, largest_gpu_mb, machine_time, memory_mb, owner_is_here};
 use crate::service::{self, still_alive, systemctl, tell_systemd};
-use crate::wire::{self, Refused, Res, Settings, Stamp, disk_free_mb};
+use crate::wire::{self, Refused, Res, Settings, Stamp};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -55,41 +56,6 @@ impl<E: Into<Box<dyn std::error::Error + Send + Sync>>> From<E> for Trouble {
     }
 }
 
-fn largest_gpu_mb() -> Res<u64> {
-    let mut sizes = Vec::new();
-    match Command::new("nvidia-smi")
-        .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8(out.stdout)?;
-            sizes.extend(text.lines().filter_map(|l| l.trim().parse::<u64>().ok()));
-        }
-        Ok(_) => println!("nvidia-smi failed, so NVIDIA cards are not used"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    if let Ok(cards) = std::fs::read_dir("/sys/class/drm") {
-        for card in cards.flatten() {
-            if let Ok(bytes) =
-                std::fs::read_to_string(card.path().join("device/mem_info_vram_total"))
-            {
-                sizes.push(bytes.trim().parse::<u64>()? >> 20);
-            }
-        }
-    }
-    Ok(sizes.into_iter().max().unwrap_or(0))
-}
-
-fn memory_mb(what: &str) -> Res<u64> {
-    let memory = std::fs::read_to_string("/proc/meminfo")?;
-    let kb: Option<u64> = memory
-        .lines()
-        .find_map(|l| l.strip_prefix(what))
-        .and_then(|l| l.trim().trim_end_matches(" kB").parse().ok());
-    Ok(kb.ok_or(format!("cannot read {what}"))? / 1024)
-}
-
 /// A size given in the settings is not measured: asking a busy GPU can take seconds.
 fn capacity(settings: &Settings, name: &str) -> Res<Value> {
     let cores = std::thread::available_parallelism()?.get();
@@ -113,26 +79,6 @@ fn older_than(path: &Path, days: u64, scale: u64) -> bool {
 fn entries(folder: &Path) -> Res<Vec<PathBuf>> {
     let list = std::fs::read_dir(folder)?;
     list.map(|e| Ok(e?.path())).collect()
-}
-
-/// Whether someone is at this machine's own keyboard and screen, or left only a short time ago.
-/// Remote logins do not count: the coding agents use those.
-fn owner_is_here(settings: &Settings) -> Res<bool> {
-    let seen = Command::new("loginctl")
-        .args(["show-seat", "seat0"])
-        .args(["--property=IdleHint", "--property=IdleSinceHint"])
-        .output()?;
-    let text = String::from_utf8(seen.stdout)?;
-    if !seen.status.success() {
-        return Ok(false);
-    }
-    if text.contains("IdleHint=no") {
-        return Ok(true);
-    }
-    let left = text.lines().find_map(|l| l.strip_prefix("IdleSinceHint="));
-    let left_ms = left.and_then(|t| t.parse::<u64>().ok()).unwrap_or(0) / 1000;
-    let away = wire::now_ms(1).saturating_sub(left_ms) * settings.num("time_scale")?.max(1);
-    Ok(away < settings.num("owner_gone_after_minutes")? * 60 * 1000)
 }
 
 /// Asks only on machines whose settings say `"yields_to_owner": true`.
@@ -576,7 +522,7 @@ impl Worker {
 
     /// Processor use is only measured over a long enough time to mean something.
     fn measure_load(&mut self) -> Res<()> {
-        let (busy, total) = wire::machine_time();
+        let (busy, total) = machine_time();
         if let Some((when, (busy_before, total_before))) = self.measured {
             if when.elapsed(self.scale)? < self.setting("heartbeat")? / 2 {
                 return Ok(());

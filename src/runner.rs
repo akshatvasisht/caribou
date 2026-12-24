@@ -1,6 +1,7 @@
-use crate::code::{self, measure};
+use crate::code;
+use crate::machine::{disk_free_mb, gpu_answers, machine_time, measure};
 use crate::progress::Progress;
-use crate::wire::{Res, Settings, disk_free_mb, machine_time};
+use crate::wire::{Res, Settings};
 use serde_json::{Value, json};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -10,8 +11,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 const SAMPLE: Duration = Duration::from_millis(100);
-/// A broken driver can leave its own tools waiting for ever.
-const GPU_ANSWERS_IN: Duration = Duration::from_secs(20);
 
 /// The numbers the kernel keeps for this job's scope.
 struct Scope(PathBuf);
@@ -35,28 +34,6 @@ impl Scope {
     fn memory(&self) -> u64 {
         self.number("memory.stat", "anon") + self.number("memory.stat", "shmem")
     }
-}
-
-/// False only when NVIDIA's own tool is there and cannot reach the cards.
-fn gpu_answers() -> bool {
-    let quiet = Command::new("nvidia-smi")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-    let Ok(mut asked) = quiet else {
-        return true;
-    };
-    let begun = Instant::now();
-    while begun.elapsed() < GPU_ANSWERS_IN {
-        match asked.try_wait() {
-            Ok(None) => std::thread::sleep(SAMPLE),
-            Ok(Some(status)) => return status.success(),
-            Err(_) => return true,
-        }
-    }
-    let _ = asked.kill();
-    false
 }
 
 struct Runner {

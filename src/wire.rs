@@ -2,7 +2,6 @@ use serde_json::Value;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -126,30 +125,6 @@ impl Stamp {
             .max(now.wall.saturating_sub(self.wall))
             * scale)
     }
-}
-
-/// Busy and total processor time of the whole machine.
-pub fn machine_time() -> (u64, u64) {
-    let text = std::fs::read_to_string("/proc/stat").unwrap_or_default();
-    let line = text.lines().next().unwrap_or("");
-    let ticks: Vec<u64> = line
-        .split_whitespace()
-        .skip(1)
-        .take(8)
-        .filter_map(|n| n.parse().ok())
-        .collect();
-    let total = ticks.iter().sum();
-    let idle: u64 = ticks.iter().skip(3).take(2).sum();
-    (total - idle, total)
-}
-
-pub fn disk_free_mb(folder: &Path) -> Res<u64> {
-    let out = Command::new("df")
-        .args(["--output=avail", "--block-size=1M"])
-        .arg(folder)
-        .output()?;
-    let text = String::from_utf8(out.stdout)?;
-    Ok(text.lines().last().unwrap_or("").trim().parse()?)
 }
 
 /// One character per byte, so output that is not valid text survives JSON unchanged.
