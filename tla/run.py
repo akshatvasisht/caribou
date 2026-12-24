@@ -49,7 +49,6 @@ MUST_HOLD = [
 ]
 MUST_FAIL = [
     ("heartbeat renews what it did not list", dict(spec="FairRenewAll", check=LIVE, symm=False)),
-    ("owner reported before jobs stop", dict(spec="SpecEarlyOwner", check="INVARIANT NoDoubleRun")),
     ("tokens lost on restart, split jobs", dict(spec="SpecLostTokens", check="INVARIANT OnlyWherePlaced", parts=2)),
     ("new work started before old work stops", dict(spec="SpecStartFirst", check="INVARIANT NoOverload", jobs=2)),
     ("an ended attempt started again", dict(spec="SpecStartAgain", check="INVARIANT StartOnce")),

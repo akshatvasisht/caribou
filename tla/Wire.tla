@@ -4,8 +4,8 @@
 (* request may be lost, handled late, or handled again long after the      *)
 (* worker gave up on it. Any reply may be lost. A reply only ever answers  *)
 (* the request the worker is waiting on, since each has its own connection.*)
-(* There is no separate owner message. When the owner returns or leaves,   *)
-(* the worker drops what it was waiting for and joins again, saying which. *)
+(* When the owner returns or leaves, the worker drops what it was waiting  *)
+(* for and joins again, saying which.                                      *)
 (* Rules holds the design rules in force. Removing one must break safety.  *)
 (***************************************************************************)
 EXTENDS Pool
@@ -90,9 +90,7 @@ WOwnerReturns(n) ==
   /\ mach[n] = "up" /\ mach' = [mach EXCEPT ![n] = "owner"] /\ boot' = [boot EXCEPT ![n] = TRUE]
   /\ IF "stopped first" \in Rules THEN StopAll(n) ELSE UNCHANGED <<run, wl>>
   /\ UNCHANGED <<open, phase, loc, tok, dl, reps>> /\ Forget(n)
-WOwnerLeaves(n) ==
-  /\ mach[n] = "owner" /\ mach' = [mach EXCEPT ![n] = "up"] /\ boot' = [boot EXCEPT ![n] = TRUE]
-  /\ UNCHANGED <<open, phase, loc, tok, dl, run, wl, reps>> /\ Forget(n)
+WOwnerLeaves(n) == OwnerLeaves(n) /\ Forget(n)
 WTick ==           \* a worker stops waiting once the lease it would earn has run out
   /\ Tick /\ UNCHANGED <<net, ready, joins>>
   /\ LET over(n) == "from send" \in Rules /\ ask[n].left <= 1 IN

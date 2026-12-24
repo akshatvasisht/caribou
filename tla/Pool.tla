@@ -19,7 +19,7 @@ Tok  == 0..MaxTok
 
 VARIABLES
   mach,    \* [Nodes -> {"up","owner","down"}]   the machine itself
-  boot,    \* [Nodes -> BOOLEAN]   worker has started but not joined yet
+  boot,    \* [Nodes -> BOOLEAN]   worker has not joined since it started or its owner came or went
   open,    \* [Nodes -> BOOLEAN]   coordinator believes it may place work here
   phase,   \* [Jobs -> {"queued","running","closed"}]
   loc,     \* [Jobs -> SUBSET Nodes]   machines holding a part
@@ -103,28 +103,19 @@ Heartbeat(n) ==
           /\ dl'  = [j \in Jobs |-> [dl[j]  EXCEPT ![n] = IF j \in has THEN CoordLease ELSE @]]
   /\ UNCHANGED <<mach, boot, open, phase, loc, tok, reps>>
 
-Join(n) ==         \* first contact after the worker starts, with nothing running
+Join(n) ==         \* first contact after the worker starts, or its owner returns or leaves
   /\ mach[n] # "down" /\ boot[n]
   /\ TakeBack(On(n))
   /\ boot' = [boot EXCEPT ![n] = FALSE] /\ open' = [open EXCEPT ![n] = (mach[n] = "up")]
   /\ UNCHANGED <<mach, run, wl, reps>>
 
-ReportOwner(n) ==  \* sent only after the machine has stopped its jobs
-  /\ mach[n] = "owner" /\ ~boot[n]
-  /\ TakeBack(On(n))
-  /\ open' = [open EXCEPT ![n] = FALSE]
-  /\ UNCHANGED <<mach, boot, run, wl, reps>>
-
-ReportIdle(n) ==
-  /\ mach[n] = "up" /\ ~boot[n] /\ ~open[n]
-  /\ open' = [open EXCEPT ![n] = TRUE]
-  /\ UNCHANGED <<mach, boot, phase, loc, tok, dl, run, wl, reps>>
-
 (* ---- machines ---- *)
 OwnerReturns(n) == /\ mach[n] = "up" /\ mach' = [mach EXCEPT ![n] = "owner"] /\ StopAll(n)
-                   /\ UNCHANGED <<boot, open, phase, loc, tok, dl, reps>>
+                   /\ boot' = [boot EXCEPT ![n] = TRUE]
+                   /\ UNCHANGED <<open, phase, loc, tok, dl, reps>>
 OwnerLeaves(n)  == /\ mach[n] = "owner" /\ mach' = [mach EXCEPT ![n] = "up"]
-                   /\ UNCHANGED <<boot, open, phase, loc, tok, dl, run, wl, reps>>
+                   /\ boot' = [boot EXCEPT ![n] = TRUE]
+                   /\ UNCHANGED <<open, phase, loc, tok, dl, run, wl, reps>>
 Crash(n)        == /\ mach[n] # "down" /\ mach' = [mach EXCEPT ![n] = "down"] /\ StopAll(n)
                    /\ UNCHANGED <<boot, open, phase, loc, tok, dl, reps>>
 Boot(n)         == /\ mach[n] = "down" /\ mach' = [mach EXCEPT ![n] = "up"]
@@ -152,7 +143,7 @@ Step ==
   \/ \E j \in Jobs, S \in SUBSET Nodes : Place(j, S)
   \/ \E j \in Jobs : Expire(j) \/ Cancel(j)
   \/ \E r \in reps : Deliver(r)
-  \/ \E n \in Nodes : \/ Heartbeat(n) \/ Join(n) \/ ReportOwner(n) \/ ReportIdle(n)
+  \/ \E n \in Nodes : \/ Heartbeat(n) \/ Join(n)
                       \/ OwnerReturns(n) \/ OwnerLeaves(n) \/ Crash(n) \/ Boot(n)
   \/ \E j \in Jobs, n \in Nodes : ProcessDies(j, n) \/ Finish(j, n)
   \/ Tick
