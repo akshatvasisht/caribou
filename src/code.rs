@@ -38,10 +38,14 @@ pub struct Git<'a> {
 }
 
 impl Git<'_> {
+    /// In a hook, Git's own variables name the folder and index of the commit being made.
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new("git");
         command.arg("-C").arg(self.folder);
         command.args(args);
+        for named in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            command.env_remove(named);
+        }
         for who in ["AUTHOR", "COMMITTER"] {
             command.env(format!("GIT_{who}_NAME"), "caribou");
             command.env(format!("GIT_{who}_EMAIL"), "caribou");
@@ -283,10 +287,6 @@ fn write_tree(
     let off: Vec<&str> = off.iter().map(String::as_str).collect();
     let filtered: Vec<&str> = filtered.iter().map(String::as_str).collect();
     git.run(&[&off[..], &["add", "--all"]].concat())?;
-    if !ignored.is_empty() {
-        let args = ["--literal-pathspecs", "add", "--force", "--"];
-        git.run(&[&off[..], &args[..], ignored].concat())?;
-    }
     let changed_by_filters = if filtered.is_empty() {
         Vec::new()
     } else {
@@ -299,6 +299,21 @@ fn write_tree(
         git.run(&[&off[..], &args[..], &[&from, "--pathspec-file-nul"]].concat())?;
     }
     let mut objects = Vec::new();
+    fill_submodules(&git, &mut objects)?;
+    if !ignored.is_empty() {
+        let args = ["--literal-pathspecs", "add", "--force", "--"];
+        git.run(&[&off[..], &args[..], ignored].concat())?;
+        fill_submodules(&git, &mut objects)?;
+    }
+    let git = Git {
+        borrowed: &objects.join(":"),
+        ..git
+    };
+    Ok((git.run(&["write-tree"])?, objects))
+}
+
+/// A machine may not reach the server that a submodule comes from.
+fn fill_submodules(git: &Git, objects: &mut Vec<String>) -> Res<()> {
     let listed = git.bytes(&["ls-files", "-z", "--stage"])?;
     for entry in String::from_utf8_lossy(&listed).split('\0') {
         let Some((_, path)) = entry
@@ -307,23 +322,20 @@ fn write_tree(
         else {
             continue;
         };
-        if !top.join(path).join(".git").exists() {
+        let folder = git.folder.join(path);
+        if !folder.join(".git").exists() {
             continue;
         }
-        let (tree, more) = whole(&top.join(path), &[])?;
+        let (tree, more) = whole(&folder, &[])?;
         objects.push(more);
         let git = Git {
             borrowed: &objects.join(":"),
-            ..git
+            ..*git
         };
         git.run(&["update-index", "--force-remove", "--", path])?;
         git.run(&["read-tree", &format!("--prefix={path}/"), &tree])?;
     }
-    let git = Git {
-        borrowed: &objects.join(":"),
-        ..git
-    };
-    Ok((git.run(&["write-tree"])?, objects))
+    Ok(())
 }
 
 /// Sends the code. Also gives the paths that a machine must have to run this.

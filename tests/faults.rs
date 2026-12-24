@@ -1141,7 +1141,34 @@ fn submodules_and_large_files_arrive_whole() {
         assert_eq!(printed, "old\nnew\nchanged\nadded\n", "{said}");
         assert_eq!(read(folder.join("lib/made")), "made\n");
     }
+    git(&folder, &["clone", "--quiet", &from, "own"]);
+    write(folder.join(".gitignore"), "own\n");
+    write(folder.join("lib/cache"), "sent\n");
+    let args = ["--in", "lib/cache", "--in", "own", "--"];
+    let args = [&args[..], &["cat", "lib/cache", "own/part/file"]].concat();
+    let (_, printed, said) = pool.run_in(&folder, &args);
+    assert_eq!(printed, "sent\nold\n", "{said}");
     assert_eq!(git(&folder, &["diff", "--cached"]), "", "the index changed");
+}
+
+#[test]
+fn a_command_run_from_a_git_hook_gets_the_same_code() {
+    let pool = Pool::start();
+    let folder = pool.project();
+    let tree = pool.dir.join("tree");
+    git(&folder, &["worktree", "add", "--quiet", "../tree"]);
+    let script = format!(
+        "cd part; exec {} run -- sh -c 'cat file; ls ..'",
+        env!("CARGO_BIN_EXE_caribou")
+    );
+    let hook = pool.fake("pre-commit", &script);
+    std::fs::rename(hook, folder.join(".git/hooks/pre-commit")).unwrap();
+    let mut commit = Command::new("git");
+    commit.args(["-c", "user.name=a", "-c", "user.email=a", "commit"]);
+    commit.args(["--quiet", "--allow-empty", "-m", "second"]);
+    commit.env("CARIBOU_SETTINGS", pool.dir.join("settings.json"));
+    let (code, _, said) = result(commit.current_dir(&tree));
+    assert!(code == 0 && said.contains("old\ngone\npart\n"), "{said}");
 }
 
 #[test]
