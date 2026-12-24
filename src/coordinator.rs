@@ -925,8 +925,10 @@ impl Coordinator {
                how, run_ms, peak_mb, jobs.machine, paths, placed, part
              FROM jobs LEFT JOIN attempts ON job = id AND attempt =
                (SELECT max(attempt) FROM attempts WHERE job = id)
-             WHERE ?1 = id OR (?1 IS NULL AND (closed IS NULL OR id IN
-               (SELECT id FROM jobs WHERE closed IS NOT NULL ORDER BY closed DESC LIMIT ?2)))
+             WHERE id IN (SELECT id FROM jobs WHERE id = ?1
+               UNION ALL SELECT id FROM jobs WHERE ?1 IS NULL AND closed IS NULL
+               UNION ALL SELECT * FROM
+                 (SELECT id FROM jobs WHERE ?1 IS NULL AND closed IS NOT NULL ORDER BY closed DESC LIMIT ?2))
              ORDER BY id",
         )?;
         let mut rows = query.query([only, Some(CLOSED_JOBS_SHOWN)])?;

@@ -782,6 +782,23 @@ fn finished_jobs_do_not_slow_requests() {
     let after = quickest(&pool);
     let allowed = before * 3 + Duration::from_millis(20);
     assert!(after < allowed, "{before:?} then {after:?}");
+
+    let (db, source) = (pool.db(), include_str!("../src/coordinator.rs"));
+    let kinds = ["SELECT ", "UPDATE ", "DELETE "];
+    let queries = source
+        .split('"')
+        .filter(|text| kinds.iter().any(|k| text.starts_with(k)));
+    for query in queries {
+        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {query}")).unwrap();
+        let mut steps = plan.raw_query();
+        while let Some(step) = steps.next().unwrap() {
+            let step: String = step.get("detail").unwrap();
+            let all = ["SCAN jobs", "SCAN attempts"]
+                .iter()
+                .any(|s| step.starts_with(s));
+            assert!(!all, "{step}, in {query}");
+        }
+    }
 }
 
 #[test]
