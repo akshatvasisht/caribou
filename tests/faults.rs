@@ -1271,6 +1271,7 @@ fn a_mistake_in_the_arguments_is_named_and_sends_nothing() {
         (&["run", "--cpus", "4", "--", "true"], "'--cpus'"),
         (&["run", "--"], "<COMMAND>"),
         (&["attach", "1", "2"], "'2'"),
+        (&["cancel", "999"], "no such job"),
     ] {
         let (code, shown, said) = result(&mut pool.command(args));
         assert!(

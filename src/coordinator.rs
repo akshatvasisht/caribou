@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 const TAIL_BYTES: u64 = 2000;
 const CLOSED_JOBS_SHOWN: i64 = 20;
+const NO_SUCH_JOB: &str = "no such job";
 
 struct Held {
     request: Request,
@@ -564,6 +565,9 @@ impl Coordinator {
             Request::Submit(submit) => Answer::reply::<Submit>(self.submit(&submit)?),
             Request::Cancel(Cancel { job }) => {
                 let cancelled = self.event(&Event::Cancel { job }, None)?;
+                if !cancelled && self.jobs(Some(job))?.is_empty() {
+                    return Err(NO_SUCH_JOB.into());
+                }
                 Answer::reply::<Cancel>(Cancelled { cancelled })
             }
             Request::Join(join) => Answer::reply::<Join>(self.join(&join)?),
@@ -791,7 +795,7 @@ impl Coordinator {
     }
 
     fn followed(&self, seen: &Follow) -> Res<Option<Followed>> {
-        let job = self.jobs(Some(seen.job))?.pop().ok_or("no such job")?;
+        let job = self.jobs(Some(seen.job))?.pop().ok_or(NO_SUCH_JOB)?;
         if seen.key.as_ref().is_some_and(|key| *key != job.key) {
             return Err("this job is gone: the coordinator lost its database".into());
         }

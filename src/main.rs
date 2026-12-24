@@ -268,9 +268,9 @@ fn cancel(settings: &Settings, job: i64) -> Res<()> {
     println!(
         "job {job}: {}",
         if done {
-            "cancelled; its machine is told to stop it"
+            "cancelled; a machine that runs it is told to stop"
         } else {
-            "nothing to cancel"
+            "had already ended"
         }
     );
     Ok(())
