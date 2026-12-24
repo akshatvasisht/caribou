@@ -10,21 +10,39 @@ use std::time::Duration;
 const TRIES: usize = 12;
 const STALLED: Duration = Duration::from_secs(600);
 
+/// Large files travel with the code, so that no machine has to reach the server they are kept on.
+const WITHOUT_LFS: [&str; 8] = [
+    "-c",
+    "filter.lfs.process=",
+    "-c",
+    "filter.lfs.clean=",
+    "-c",
+    "filter.lfs.smudge=",
+    "-c",
+    "filter.lfs.required=false",
+];
+
 pub struct Git<'a> {
     pub folder: &'a Path,
     pub index: Option<&'a Path>,
+    /// More folders to find objects in, separated by colons.
+    pub borrowed: &'a str,
 }
 
 impl Git<'_> {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new("git");
-        command.arg("-C").arg(self.folder).args(args);
+        command.arg("-C").arg(self.folder);
+        command.args(WITHOUT_LFS).args(args);
         for who in ["AUTHOR", "COMMITTER"] {
             command.env(format!("GIT_{who}_NAME"), "pool");
             command.env(format!("GIT_{who}_EMAIL"), "pool");
         }
         if let Some(index) = self.index {
             command.env("GIT_INDEX_FILE", index);
+        }
+        if !self.borrowed.is_empty() {
+            command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", self.borrowed);
         }
         command
     }
@@ -69,7 +87,14 @@ impl Git<'_> {
     fn send(&self, settings: &Settings, commit: &str, kind: &str) -> Res<()> {
         let refspec = format!("{commit}:refs/{kind}/{commit}");
         let store = store();
-        let args = ["push", "--quiet", "--no-verify", &store, &refspec];
+        let args = [
+            "push",
+            "--quiet",
+            "--no-verify",
+            "--recurse-submodules=no",
+            &store,
+            &refspec,
+        ];
         self.transfer(settings, &args)
     }
     fn fetch(&self, settings: &Settings, commit: &str, kind: &str) -> Res<()> {
@@ -78,6 +103,7 @@ impl Git<'_> {
             "fetch",
             "--quiet",
             "--no-tags",
+            "--recurse-submodules=no",
             "--no-write-fetch-head",
             &store,
             &name,
@@ -94,6 +120,7 @@ fn at(folder: &Path) -> Git<'_> {
     Git {
         folder,
         index: None,
+        borrowed: "",
     }
 }
 
@@ -122,6 +149,66 @@ fn inside(folder: &str, path: &str) -> Res<String> {
     Ok(parts.join("/"))
 }
 
+/// Saves everything in a project as one tree, with what is in its submodules and the contents of large
+/// files. Returns the folders that hold its objects too.
+fn whole(top: &Path) -> Res<(String, String)> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-path"];
+    let place = |name| at(top).run(&[&args[..], &[name]].concat());
+    let index = PathBuf::from(place("index")?);
+    let copy = index.with_file_name(format!("pool-index-{}", std::process::id()));
+    if index.exists() {
+        std::fs::copy(&index, &copy)?;
+    }
+    let list = copy.with_extension("large");
+    let tree = write_tree(top, &copy, &list);
+    let _ = std::fs::remove_file(&copy);
+    let _ = std::fs::remove_file(&list);
+    let (tree, mut objects) = tree?;
+    objects.push(place("objects")?);
+    Ok((tree, objects.join(":")))
+}
+
+fn write_tree(top: &Path, index: &Path, list: &Path) -> Res<(String, Vec<String>)> {
+    let git = Git {
+        folder: top,
+        index: Some(index),
+        borrowed: "",
+    };
+    git.run(&["add", "--all"])?;
+    let large = git.run(&["ls-files", "-z", "--", ":(attr:filter=lfs)"])?;
+    if !large.is_empty() {
+        std::fs::write(list, large)?;
+        let from = format!("--pathspec-from-file={}", list.display());
+        let args = ["--literal-pathspecs", "add", "--renormalize"];
+        git.run(&[&args[..], &[&from, "--pathspec-file-nul"]].concat())?;
+    }
+    let mut objects = Vec::new();
+    for entry in git.run(&["ls-files", "-z", "--stage"])?.split('\0') {
+        let Some((_, path)) = entry
+            .split_once('\t')
+            .filter(|_| entry.starts_with("160000 "))
+        else {
+            continue;
+        };
+        if !top.join(path).join(".git").exists() {
+            continue;
+        }
+        let (tree, more) = whole(&top.join(path))?;
+        objects.push(more);
+        let git = Git {
+            borrowed: &objects.join(":"),
+            ..git
+        };
+        git.run(&["update-index", "--force-remove", "--", path])?;
+        git.run(&["read-tree", &format!("--prefix={path}/"), &tree])?;
+    }
+    let git = Git {
+        borrowed: &objects.join(":"),
+        ..git
+    };
+    Ok((git.run(&["write-tree"])?, objects))
+}
+
 /// Sends the project as it is now, with uncommitted changes. Null when it is not in Git.
 pub fn snapshot(settings: &Settings, folder: &Path, out: &[String]) -> Res<Value> {
     let Ok(top) = at(folder).run(&["rev-parse", "--show-toplevel"]) else {
@@ -133,21 +220,11 @@ pub fn snapshot(settings: &Settings, folder: &Path, out: &[String]) -> Res<Value
     let prefix = at(folder).run(&["rev-parse", "--show-prefix"])?;
     let out: Vec<String> = out.iter().map(|p| inside(&prefix, p)).collect::<Res<_>>()?;
     let top_path = Path::new(&top);
-    let args = ["rev-parse", "--path-format=absolute", "--git-path", "index"];
-    let index = PathBuf::from(at(top_path).run(&args)?);
-    let copy = index.with_file_name(format!("pool-index-{}", std::process::id()));
-    if index.exists() {
-        std::fs::copy(&index, &copy)?;
-    }
+    let (tree, objects) = whole(top_path)?;
     let git = Git {
-        folder: top_path,
-        index: Some(&copy),
+        borrowed: &objects,
+        ..at(top_path)
     };
-    let tree = git
-        .run(&["add", "--all"])
-        .and_then(|_| git.run(&["write-tree"]));
-    let _ = std::fs::remove_file(&copy);
-    let tree = tree?;
     let mut args = vec!["commit-tree", &tree, "-m", "pool"];
     let head = git.run(&["rev-parse", "--quiet", "--verify", "HEAD"]);
     if let Ok(head) = &head {
@@ -182,6 +259,7 @@ pub fn send_results(settings: &Settings, folder: &Path, paths: &[&str]) -> Res<S
     let git = Git {
         folder,
         index: Some(&index),
+        borrowed: "",
     };
     exact(&git, &[&["add", "--force", "--"], paths].concat())?;
     let tree = git.run(&["write-tree"])?;
@@ -201,6 +279,7 @@ pub fn bring_back(settings: &Settings, top: &Path, commit: &str) -> Res<()> {
     let git = Git {
         folder: top,
         index: Some(&index),
+        borrowed: "",
     };
     git.fetch(settings, commit, "results")?;
     let done = git

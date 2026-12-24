@@ -762,6 +762,47 @@ fn run_sends_the_code_as_it_is_and_brings_results_back() {
 }
 
 #[test]
+fn submodules_and_large_files_arrive_whole() {
+    let pool = Pool::start();
+    let library = pool.project();
+    let folder = pool.dir.join("app");
+    std::fs::create_dir(&folder).unwrap();
+    git(&folder, &["init", "--quiet"]);
+    let from = library.display().to_string();
+    let allow = ["-c", "protocol.file.allow=always", "submodule", "--quiet"];
+    git(&folder, &[&allow[..], &["add", &from, "lib"]].concat());
+    let lfs = "*.bin filter=lfs diff=lfs merge=lfs -text\n";
+    std::fs::write(folder.join(".gitattributes"), lfs).unwrap();
+    std::fs::write(folder.join("old.bin"), "old\n").unwrap();
+    let old = std::fs::File::options()
+        .append(true)
+        .open(folder.join("old.bin"));
+    let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    old.unwrap().set_modified(hour_ago).unwrap();
+    git(&folder, &["lfs", "install", "--local"]);
+    git(&folder, &["add", "--all"]);
+    git(&folder, &["commit", "--quiet", "-m", "first"]);
+    std::fs::write(folder.join("new.bin"), "new\n").unwrap();
+    std::fs::write(folder.join("lib/part/file"), "changed\n").unwrap();
+    std::fs::write(folder.join("lib/added"), "added\n").unwrap();
+    let script =
+        "cat old.bin new.bin lib/part/file lib/added; test ! -e lib/cache && echo made > lib/made";
+    let args = ["--out", "lib/made", "--", "sh", "-c", script];
+    for _ in 0..2 {
+        std::fs::write(folder.join("lib/cache"), "").unwrap();
+        let (_, printed, said) = pool.run_in(&folder, &args);
+        assert_eq!(printed, "old\nnew\nchanged\nadded\n", "{said}");
+        let made = std::fs::read_to_string(folder.join("lib/made"));
+        assert_eq!(made.unwrap(), "made\n");
+    }
+    let staged = Command::new("git")
+        .args(["-C", &folder.display().to_string(), "diff", "--cached"])
+        .output()
+        .unwrap();
+    assert!(staged.stdout.is_empty(), "the real index changed");
+}
+
+#[test]
 fn a_failed_setup_is_reported_and_tried_again() {
     let pool = Pool::start();
     let folder = pool.project();
