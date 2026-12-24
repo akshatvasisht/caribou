@@ -423,9 +423,12 @@ fn exact(git: &Git, args: &[&str]) -> Res<String> {
     git.run(&[&how[..], args].concat())
 }
 
+/// Git leaves its lock behind when it is killed.
 pub fn send_results(settings: &Settings, folder: &Path, paths: &[&str]) -> Res<String> {
     let index = folder.join(".git/caribou-index");
-    let _ = std::fs::remove_file(&index);
+    for left in [index.clone(), index.with_extension("lock")] {
+        let _ = std::fs::remove_file(left);
+    }
     let git = Git {
         folder,
         index: Some(&index),

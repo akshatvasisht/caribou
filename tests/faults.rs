@@ -978,7 +978,10 @@ fn a_copy_that_cannot_be_cleaned_does_not_stop_the_next_job() {
     pool.prints(&folder, lock, "");
     let setup = json!({"scripts": [{"command": "true", "runOnWorktreeCreate": true}]});
     write(folder.join("t3.json"), &setup.to_string());
-    assert_eq!(pool.run_in(&folder, &["--", "test", "!", "-e", "cache"]).0, 0);
+    assert_eq!(
+        pool.run_in(&folder, &["--", "test", "!", "-e", "cache"]).0,
+        0
+    );
     pool.prints(&folder, "touch cache", "");
     let args = ["--resume", "cache/save", "--", "echo", "fine"];
     assert_eq!(pool.run_in(&folder, &args).0, 0);
@@ -1440,6 +1443,7 @@ fn results_hold_nothing_from_an_earlier_job() {
     let first = "mkdir made; echo > made/a; echo > cache";
     assert_eq!(pool.run_script(&folder, "made", first).0, 0);
     std::fs::remove_dir_all(folder.join("made")).unwrap();
+    write(pool.kept(0, "copies/0/code/.git/caribou-index.lock"), "");
     let second = "test -e cache && mkdir made && echo > made/b";
     let (code, shown, said) = pool.run_script(&folder, "made", second);
     assert_eq!(code, 0, "{shown}{said}");
