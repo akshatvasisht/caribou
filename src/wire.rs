@@ -274,7 +274,7 @@ pub fn call<A: Ask>(settings: &Settings, ask: &A) -> Res<A::Reply> {
     read_reply(&mut BufReader::new(&stream))
 }
 
-/// Asks until there is an answer, so the request must be safe to repeat.
+/// The request must be safe to repeat, since an answer that was lost is asked for again.
 pub fn insist<T>(settings: &Settings, ask: impl Fn() -> Res<T>) -> Res<T> {
     let mut told = false;
     loop {

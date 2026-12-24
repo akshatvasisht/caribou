@@ -20,7 +20,7 @@ const GOOD: u8 = 1;
 const BAD: u8 = 2;
 const SLOW: u8 = 3;
 
-/// Passes one message on. A bad link loses requests, loses replies, repeats and delays. A slow one does not get
+/// A bad link loses requests, loses replies, repeats and delays. A slow one does not get
 /// long requests through in time.
 fn carry(mut near: TcpStream, port: u32, mode: u8, number: usize) -> Option<()> {
     let mut request = String::new();
@@ -396,7 +396,6 @@ impl Pool {
         });
         self.status(job)
     }
-    /// Waits for a job that must not have lost an attempt.
     fn wait_for_first_try(&self, job: i64) {
         let shown = self.wait_for(job, "completed");
         assert!(

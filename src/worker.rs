@@ -290,8 +290,7 @@ impl Worker {
         self.dir.join("copies")
     }
 
-    /// Those that no job is using, with the one used longest ago first.
-    fn unused_copies(&self) -> Res<Vec<PathBuf>> {
+    fn unused_copies_oldest_first(&self) -> Res<Vec<PathBuf>> {
         let mut copies = folder::entries(&self.copies())?;
         copies.retain(|copy| !self.running.values().any(|job| job.copy == *copy));
         let used = |copy: &PathBuf| {
@@ -307,7 +306,7 @@ impl Worker {
     fn free_copy(&self, project: &str) -> Res<PathBuf> {
         let root = self.copies();
         let mut last = None;
-        for copy in self.unused_copies()? {
+        for copy in self.unused_copies_oldest_first()? {
             let label = copy.join("project");
             if older_than(&label, self.settings.keep_unused_copies_days, self.scale) {
                 self.throw_away(Some(&copy))?;
@@ -681,7 +680,7 @@ impl Worker {
                 disk_free_mb: free,
             });
             if free < self.settings.disk_reserve_mb
-                && let Some(copy) = self.unused_copies()?.first()
+                && let Some(copy) = self.unused_copies_oldest_first()?.first()
             {
                 println!("only {free} MB of disk is free, so an unused copy is deleted");
                 self.throw_away(Some(copy))?;

@@ -10,8 +10,8 @@ use crate::progress::Shelf;
 use crate::protocol::{
     Accepted, Amounts, Assigned, Attempt, Cancel, Cancelled, Config, Delivered, Done, Ended,
     Follow, Followed, Forget, Git, Heard, InPool, Job, Join, Joined, Machine, Measured, Mode, News,
-    Order, Outcome, Output, Renew, Report, Request, Save, Saved, Shown, Status, Stored, Submit,
-    Submitted, Tried, Usage, fill_in,
+    Order, Outcome, Output, PastAttempt, Renew, Report, Request, Save, Saved, Shown, Status,
+    Stored, Submit, Submitted, Usage, fill_in,
 };
 use crate::service::{self, still_alive, tell_systemd};
 use crate::tool;
@@ -945,7 +945,7 @@ impl Coordinator {
             let id: i64 = row.get(0)?;
             let (command, source): (String, Option<String>) = (row.get(2)?, row.get(6)?);
             let outcome: Option<String> = row.get(3)?;
-            let attempts: Vec<Tried> = serde_json::from_str(&row.get::<_, String>(13)?)?;
+            let attempts: Vec<PastAttempt> = serde_json::from_str(&row.get::<_, String>(13)?)?;
             let mut job = Job {
                 job: id,
                 key: row.get(1)?,

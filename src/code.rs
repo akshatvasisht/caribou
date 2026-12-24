@@ -17,7 +17,7 @@ const TRIES: usize = 12;
 
 const SUBMODULE: &str = "160000 ";
 
-/// `t3.json`, which belongs to T3 Code.
+/// T3 Code decides what `t3.json` looks like.
 #[derive(Deserialize)]
 struct Project {
     #[serde(default)]
@@ -338,7 +338,7 @@ fn fill_submodules(git: &Git, objects: &mut Vec<String>) -> Res<()> {
     Ok(())
 }
 
-/// Sends the code. Also gives the paths that a machine must have to run this.
+/// The paths are not sent, so only a machine that has them can run this.
 pub fn snapshot(
     settings: &Settings,
     folder: &Path,
@@ -510,8 +510,9 @@ pub fn top(folder: &Path) -> Res<PathBuf> {
     Ok(top.into())
 }
 
-/// The files brought back so far, by path, as Git lists them.
-pub type Brought = HashMap<Vec<u8>, Vec<u8>>;
+type FilePath = Vec<u8>;
+type FileContent = Vec<u8>;
+pub type Brought = HashMap<FilePath, FileContent>;
 
 /// Each part of a job has its own results, and the last to come back must not silently replace the others.
 fn check_parts_agree(git: &Git, commit: &str, out: &[&String], before: &mut Brought) -> Res<()> {

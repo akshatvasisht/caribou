@@ -364,9 +364,8 @@ pub struct Machine {
     pub heard_seconds_ago: Option<u64>,
 }
 
-/// An attempt that has ended.
 #[derive(Serialize, Deserialize)]
-pub struct Tried {
+pub struct PastAttempt {
     pub attempt: i64,
     pub machine: String,
     pub how: String,
@@ -375,7 +374,7 @@ pub struct Tried {
     pub peak_mb: Option<i64>,
 }
 
-impl std::fmt::Display for Tried {
+impl std::fmt::Display for PastAttempt {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let took = self.run_ms.map(|ms| ms / SECOND_MS as i64);
         let took = took.map(|seconds| format!(" after {seconds} s"));
@@ -397,7 +396,7 @@ pub struct Job {
     pub source: Option<Source>,
     pub result: Option<String>,
     pub delivered: bool,
-    pub attempts: Vec<Tried>,
+    pub attempts: Vec<PastAttempt>,
     /// The one placed now, else the last that ended.
     pub attempt: Option<i64>,
     pub placed_seconds_ago: Option<i64>,
