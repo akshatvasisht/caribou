@@ -28,15 +28,6 @@ StartFirst(n) ==
   /\ UNCHANGED <<mach, boot, open, phase, loc, tok, reps>>
 SpecStartFirst == Init /\ [][(Step \/ \E n \in Nodes : StartFirst(n)) /\ Track]_vars
 
-\* The worker starts whatever the reply lists, even an attempt that has already ended.
-StartAgain(n) ==
-  /\ mach[n] = "up" /\ ~boot[n]
-  /\ run' = [j \in Jobs |-> [run[j] EXCEPT ![n] = IF j \in On(n) THEN tok[j] ELSE None]]
-  /\ wl'  = [j \in Jobs |-> [wl[j]  EXCEPT ![n] = IF j \in On(n) THEN WorkerLease ELSE 0]]
-  /\ dl'  = [j \in Jobs |-> [dl[j]  EXCEPT ![n] = IF j \in On(n) THEN CoordLease ELSE @]]
-  /\ UNCHANGED <<mach, boot, open, phase, loc, tok, reps>>
-SpecStartAgain == Init /\ [][(Step \/ \E n \in Nodes : StartAgain(n)) /\ Track]_vars
-
 \* The worker's clock stands still while its machine sleeps. The coordinator's does not.
 WorkerAsleep ==
   /\ dl' = [j \in Jobs |-> [n \in Nodes |-> Down(dl[j][n])]]

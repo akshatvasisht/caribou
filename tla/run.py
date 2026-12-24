@@ -32,7 +32,7 @@ CHECK_DEADLOCK FALSE
     states = [l for l in out.splitlines() if "distinct states found" in l]
     return violated, states[-1] if states else ""
 
-RULES = ("numbered", "from send", "listed", "stopped first")
+RULES = ("numbered", "from send", "listed", "ended", "stopped first")
 SAFE, LIVE = "INVARIANT Safety", "PROPERTY NeverStranded"
 MUST_HOLD = [
     ("safety, two jobs, whole machines", dict(jobs=2)),
@@ -52,13 +52,13 @@ MUST_FAIL = [
     ("a machine forgotten with its work", dict(spec="SpecLeaveBusy", check="INVARIANT NoDoubleRun")),
     ("tokens lost on restart, split jobs", dict(spec="SpecLostTokens", check="INVARIANT OnlyWherePlaced", parts=2)),
     ("new work started before old work stops", dict(spec="SpecStartFirst", check="INVARIANT NoOverload", jobs=2)),
-    ("an ended attempt started again", dict(spec="SpecStartAgain", check="INVARIANT StartOnce")),
     ("worker clock stops while the machine sleeps", dict(spec="SpecWorkerAsleep", check="INVARIANT NoDoubleRun")),
     ("coordinator clock set back", dict(spec="FairClockSetBack", check=LIVE, symm=False)),
     ("coordinator does not wait longer than the worker", dict(module="Caribou", check="INVARIANT NoDoubleRun", worker=2, coord=1)),
     ("late join accepted", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="numbered")),
     ("lease timed from the reply", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="from send")),
     ("started before a heartbeat listed it", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="listed")),
+    ("an ended attempt started again", dict(module="Wire", spec="WSpec", check="INVARIANT StartOnce", without="ended")),
     ("late 'owner has left' accepted", dict(module="Wire", spec="WSpec", check="INVARIANT OwnerFirst", without="numbered", faults=("owner",))),
     ("owner's join sent before jobs stop", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="stopped first", faults=("owner",))),
 ]

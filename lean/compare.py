@@ -1,7 +1,6 @@
 """Gives the same seeded jobs to round-robin and to the kernel. First a steady stream: prints the mean and 95th
 percentile of seconds from submitted to finished. Then batches that fill mixed machines, with run times known
-to 10% or 50%: prints the finish time over the least any schedule could need, `Sched.finish_floor`, and the
-mean. Fails if the kernel's mean is worse than round-robin's, or if a batch ends more than 5% later.
+to 10% or 50%: prints the finish time over the least any schedule could need, and the mean. Fails if the kernel's mean is worse than round-robin's, or if a batch ends more than 5% later.
 Run after changing how a machine is chosen: python3 compare.py"""
 import heapq, json, os, random, subprocess, sys
 from multiprocessing import Pool

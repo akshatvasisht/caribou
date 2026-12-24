@@ -42,7 +42,7 @@ theorem handover_safe :
     Lease.MarginOK 1000000 (1000000 - drift) (1000000 + drift) workerLease extraWait stopTime := by
   decide
 
-/-- Live: a healthy machine is not evicted (`Renew.renew_live`). -/
-theorem heartbeat_in_time : Renew.RenewOK workerLease heartbeat heartbeatDelay := by decide
+/-- Live: a healthy machine is not evicted. -/
+theorem heartbeat_in_time : heartbeat + heartbeatDelay < workerLease := by decide
 
 end Config

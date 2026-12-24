@@ -66,7 +66,7 @@ HandleJoin(m) ==
 ReceiveJobs(n) ==
   /\ ans[n].kind = "jobs"
   /\ LET listed == ans[n].jobs
-         may    == {a \in listed : ~HasEnded(a, n)}
+         may    == {a \in listed : "ended" \in Rules => ~HasEnded(a, n)}
          start  == IF "listed" \in Rules THEN may \cap ready[n] ELSE may
          next(j) == IF <<j, run[j][n]>> \in listed THEN run[j][n]
                     ELSE IF \E t \in Tok : <<j, t>> \in start

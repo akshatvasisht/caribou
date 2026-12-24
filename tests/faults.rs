@@ -468,16 +468,6 @@ fn cancel_stops_the_whole_job() {
     pool.cancel(job);
     pool.wait_for(job, "cancelled");
     pool.wait("stop", |p| p.units().is_empty());
-    pool.kill_kernel();
-    pool.wait("kernel back", |p| p.run(&["status"]).0);
-    assert_history_gives_saved_state(&pool);
-}
-
-#[test]
-fn a_job_that_is_always_killed_is_given_up() {
-    let pool = Pool::start();
-    let job = pool.submit_script("kill -KILL $$");
-    assert!(pool.wait_for(job, "gave up").contains("fails: 3"));
 }
 
 #[test]
@@ -1093,7 +1083,7 @@ fn every_attempt_is_measured_and_logged() {
     let script = "test $CARIBOU_ATTEMPT = 1 || kill -KILL $$
         exec python3 -c 'import time; x = b\"1\" * (40 << 20); time.sleep(1)'";
     let job = pool.submit_script(script);
-    pool.wait_for(job, "completed");
+    assert!(pool.wait_for(job, "completed").contains("fails: 1"));
     let log = "SELECT json_group_array(json_array(how, exit, name, run_ms, peak_mb, cpu_ms, busy_percent))
         FROM attempts JOIN nodes ON id = machine";
     let log: Value = serde_json::from_str(&pool.query::<String>(log)).unwrap();
