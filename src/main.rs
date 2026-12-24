@@ -20,6 +20,7 @@ const USAGE: &str = "usage:
   pool submit ...           like run, but only prints the job number
   pool status [JOB]
   pool cancel JOB
+  pool forget MACHINE       takes a machine that is gone out of the pool; its worker can join again
   pool coordinator          starts it in the background, and restarts it if it dies or hangs
   pool worker NAME          the same, on each machine that runs jobs";
 
@@ -252,6 +253,12 @@ fn main() {
                     "nothing to cancel"
                 }
             );
+            Ok(0)
+        }
+        Some("forget") => {
+            let machine = args.get(1).ok_or(USAGE)?;
+            call(&settings, &json!({"do": "forget", "machine": machine}))?;
+            println!("forgotten; it comes back if its worker runs");
             Ok(0)
         }
         Some("coordinator") if args.get(1).is_some_and(|a| a == "here") => {

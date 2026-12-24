@@ -17,6 +17,7 @@ MUTATIONS = [
     ("leases never expire", K, "a.parts.any (fun p => decide (p.deadline ≤ now))", "false"),
     ("only expire when every part is silent", K, "a.parts.any (fun p => decide (p.deadline ≤ now))", "a.parts.all (fun p => decide (p.deadline ≤ now))"),
     ("accept a duplicate job id", K, "if sp.id < s.next then s", "if False then s"),
+    ("forget a machine that has work", K, "if s.alloc.any (onNode n) then s else doLeave s n", "doLeave s n"),
     ("cancel leaves the job running", K, "alloc := s.alloc.filter (fun a => a.spec.id != jid) }", "alloc := s.alloc }"),
     ("completing takes the job off the queue only", K, "{ s with alloc := rest }", "s"),
     ("forget the highest job number", K, "else { s with queue := s.queue ++ [{ sp with attempts := 0 }], next := sp.id + 1 }", "else { s with queue := s.queue ++ [{ sp with attempts := 0 }] }"),

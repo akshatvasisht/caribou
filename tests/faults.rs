@@ -1005,6 +1005,10 @@ fn a_job_can_name_its_machine() {
     let third = pool.submit(&["--on", &name, "--cores", "2", "--", "true"]);
     assert!(state(&third).contains(&format!("too big for {name}")));
     assert!(!pool.run(&["submit", "--on", "nowhere", "--", "true"]).0);
+    assert!(pool.run(&["cancel", &first]).0);
+    assert!(pool.run(&["cancel", &second]).0);
+    assert!(pool.run(&["forget", &name]).0);
+    assert!(state(&third).contains(&format!("waiting for {name}, which is not in the pool")));
 }
 
 /// Stands in for the system's record of who is at the keyboard.
@@ -1481,6 +1485,8 @@ fn a_silent_machine_loses_its_job_when_its_lease_ends() {
     let begun = Instant::now();
     let job = pool.submit(&["--", "true"]);
     assert!(pool.run(&["status", &job]).1.contains("placed on"));
+    let name = pool.name(0);
+    assert!(!pool.run(&["forget", &name]).0, "it has a job");
     pool.wait_for(&job, "waiting");
     let took = begun.elapsed();
     assert!(
@@ -1488,6 +1494,10 @@ fn a_silent_machine_loses_its_job_when_its_lease_ends() {
         "taken back after {took:?}"
     );
     assert!(pool.run(&["status"]).1.contains("suspect"));
+    assert!(pool.run(&["forget", &name]).0);
+    assert!(!pool.run(&["forget", &name]).0, "it is gone");
+    let renew = json!({"do": "renew", "worker": name, "running": []});
+    assert_eq!(pool.send(&renew)["join"], true);
 }
 
 #[test]

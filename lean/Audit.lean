@@ -43,13 +43,16 @@ example : running (run [owned 1 4, owned 2 4, job 7 8 1, .place 7 [(1, r 4 1), (
 -- An empty split is refused.
 example : running (run [owned 1 4, job 7 0 0, .place 7 []]) = [] := by decide
 -- Losing one machine takes the whole job back, with its size intact, so it can be placed again.
-example : running (run [owned 1 4, owned 2 4, job 7 8 1, split7, .leave 2, owned 2 4, split7])
+example : running (run [owned 1 4, owned 2 4, job 7 8 1, split7, owned 2 4, split7])
     = [(7, [1, 2])] := by decide
 -- One silent machine is enough to expire the job, even while the other keeps reporting.
 example : waiting (run [owned 1 4, owned 2 4, job 7 8 1, split7, .tick 60, .renew 1 [(7, 0)],
     .tick 100]) = [(7, 1)] := by decide
 -- A fast reboot requeues at once.
 example : waiting (run [owned 1 4, job 7 4 1, .place 7 [(1, r 4 1)], owned 1 4]) = [(7, 1)] := by decide
+-- A machine with work cannot leave, and one without can.
+example : (run [owned 1 4, owned 2 4, job 7 4 1, .place 7 [(1, r 4 1)], .leave 1, .leave 2]).nodes.map (·.id)
+    = [1] := by decide
 -- A local-only job is refused on a rented machine, alone or as part of a split.
 example : running (run [rented 1 9, job 7 8 1, .place 7 [(1, r 8 0)], .place 7 [(1, r 8 1)]]) = [] := by
   decide

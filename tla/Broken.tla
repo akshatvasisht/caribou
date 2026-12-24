@@ -10,6 +10,11 @@ RenewAll(n) ==
 FairRenewAll == Init /\ [][(Step \/ \E n \in Nodes : RenewAll(n)) /\ Track]_vars
                 /\ WF_vars(Tick /\ Track) /\ \A j \in Jobs : WF_vars(Expire(j) /\ Track)
 
+\* A machine is taken out of the pool with its work, which goes elsewhere while it may still run there.
+LeaveBusy(n) ==
+  /\ TakeBack(On(n)) /\ open' = [open EXCEPT ![n] = FALSE] /\ UNCHANGED <<mach, boot, run, wl, reps>>
+SpecLeaveBusy == Init /\ [][(Step \/ \E n \in Nodes : LeaveBusy(n)) /\ Track]_vars
+
 \* The coordinator restarts without its saved tokens.
 LostTokens == /\ tok' = Zero(Jobs) /\ UNCHANGED <<mach, boot, open, phase, loc, dl, run, wl, reps>>
 SpecLostTokens == Init /\ [][(Step \/ LostTokens) /\ Track]_vars

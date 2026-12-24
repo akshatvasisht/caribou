@@ -537,6 +537,10 @@ impl Coordinator {
         Ok(self.db.query_row(id, [name], |r| r.get(0)).optional()?)
     }
 
+    fn in_pool(&self, node: i64) -> bool {
+        items(&self.state["nodes"]).any(|n| n["id"] == node)
+    }
+
     /// The jobs placed on a machine, each with what it was given there.
     fn on(&self, node: i64) -> impl Iterator<Item = (&Value, &Value)> {
         items(&self.state["alloc"]).filter_map(move |alloc| {
@@ -571,7 +575,7 @@ impl Coordinator {
         let mut worker = 0;
         if matches!(kind, "renew" | "complete" | "fail" | "output") {
             worker = self.node(&request["worker"])?.unwrap_or(0);
-            if !items(&self.state["nodes"]).any(|n| n["id"] == worker) {
+            if !self.in_pool(worker) {
                 return Ok(json!({"join": true}));
             }
             self.heard.insert(worker, Instant::now());
@@ -597,6 +601,22 @@ impl Coordinator {
                 self.event(json!({"type": "join", "node": node}), None)?;
                 self.heard.insert(id, Instant::now());
                 json!({"config": self.config})
+            }
+            "forget" => {
+                let name = request["machine"].clone();
+                let Some(id) = self.node(&name)?.filter(|id| self.in_pool(*id)) else {
+                    return Err(format!("no machine {name} is in the pool").into());
+                };
+                self.event(json!({"type": "leave", "node": id}), None)?;
+                if self.in_pool(id) {
+                    let minutes = self.config["coordinatorLease"].as_u64().unwrap_or(0) / 60_000;
+                    return Err(format!(
+                        "{name} still has jobs, which may be running there. If it is gone, they are taken \
+                         back within {minutes} minutes of its last heartbeat: try again then"
+                    )
+                    .into());
+                }
+                json!({})
             }
             "renew" => {
                 let event = json!({"type": "renew", "node": worker, "running": request["running"]});
@@ -835,7 +855,7 @@ impl Coordinator {
             "SELECT id, request, command, outcome,
                (SELECT count(*) FROM attempts WHERE job = id AND fault = 'unknown'), submitter, project, source, result, delivered,
                (SELECT name FROM nodes WHERE nodes.id = attempts.machine), attempts.attempt, attempts.exit,
-               how, run_ms, peak_mb, (SELECT name FROM nodes WHERE nodes.id = jobs.machine)
+               how, run_ms, peak_mb, (SELECT name FROM nodes WHERE nodes.id = jobs.machine), jobs.machine
              FROM jobs LEFT JOIN attempts ON job = id AND attempt =
                (SELECT max(attempt) FROM attempts WHERE job = id)
              WHERE ?1 = id OR (?1 IS NULL AND (closed IS NULL OR id IN
@@ -865,12 +885,13 @@ impl Coordinator {
                 let mut waiting = items(&self.told["waiting"]);
                 let why = waiting.find(|w| w[0] == id).map_or(&Value::Null, |w| &w[1]);
                 job["state"] = match why[0].as_str() {
-                    Some("tooBig") => {
-                        format!(
-                            "too big for {}",
-                            text(16)?.as_deref().unwrap_or("any machine")
-                        )
-                    }
+                    Some("tooBig") => match text(16)? {
+                        None => "too big for any machine".into(),
+                        Some(name) if number(17)?.is_some_and(|id| self.in_pool(id)) => {
+                            format!("too big for {name}")
+                        }
+                        Some(name) => format!("waiting for {name}, which is not in the pool"),
+                    },
                     Some("pausing") => "waiting to try again".into(),
                     Some("next") => format!("next on {}", self.name(&why[1])?),
                     Some("behind") => {

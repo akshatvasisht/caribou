@@ -89,12 +89,17 @@ Deliver(r) ==
   /\ dl' = [dl EXCEPT ![r.j] = Zero(Nodes)]
   /\ UNCHANGED <<mach, boot, open, tok, run, wl, reps>>
 
+\* The machine is taken out of the pool, which is refused while anything is placed on it.
+Leave(n) ==
+  /\ On(n) = {} /\ open' = [open EXCEPT ![n] = FALSE]
+  /\ UNCHANGED <<mach, boot, phase, loc, tok, dl, run, wl, reps>>
+
 (* ---- worker and coordinator exchange ---- *)
 \* The reply lists what this machine should run. The worker stops everything else first,
 \* then starts what is missing, except an attempt that has already ended here. Leases restart only
 \* for what the worker actually has.
 Heartbeat(n) ==
-  /\ mach[n] = "up" /\ ~boot[n]
+  /\ mach[n] = "up" /\ ~boot[n] /\ open[n]
   /\ \E Crashed \in SUBSET {j \in On(n) : ~Current(j, n)} :   \* not running, and it stays that way
        /\ {j \in On(n) : ended[j][n]} \subseteq Crashed
        /\ LET has == On(n) \ Crashed IN
@@ -102,6 +107,11 @@ Heartbeat(n) ==
           /\ wl'  = [j \in Jobs |-> [wl[j]  EXCEPT ![n] = IF j \in has THEN WorkerLease ELSE 0]]
           /\ dl'  = [j \in Jobs |-> [dl[j]  EXCEPT ![n] = IF j \in has THEN CoordLease ELSE @]]
   /\ UNCHANGED <<mach, boot, open, phase, loc, tok, reps>>
+
+Unknown(n) ==      \* the reply says the machine is not in the pool, so the worker stops all and joins
+  /\ mach[n] = "up" /\ ~boot[n] /\ ~open[n]
+  /\ boot' = [boot EXCEPT ![n] = TRUE] /\ StopAll(n)
+  /\ UNCHANGED <<mach, open, phase, loc, tok, dl, reps>>
 
 Join(n) ==         \* first contact after the worker starts, or its owner returns or leaves
   /\ mach[n] # "down" /\ boot[n]
@@ -143,7 +153,7 @@ Step ==
   \/ \E j \in Jobs, S \in SUBSET Nodes : Place(j, S)
   \/ \E j \in Jobs : Expire(j) \/ Cancel(j)
   \/ \E r \in reps : Deliver(r)
-  \/ \E n \in Nodes : \/ Heartbeat(n) \/ Join(n)
+  \/ \E n \in Nodes : \/ Heartbeat(n) \/ Unknown(n) \/ Join(n) \/ Leave(n)
                       \/ OwnerReturns(n) \/ OwnerLeaves(n) \/ Crash(n) \/ Boot(n)
   \/ \E j \in Jobs, n \in Nodes : ProcessDies(j, n) \/ Finish(j, n)
   \/ Tick

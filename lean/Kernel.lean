@@ -189,6 +189,7 @@ inductive Event (ι : Type)
   | submit (sp : Spec ι)
   | cancel (jid : Nat)
   | join (nd : Node ι)
+  /-- Refused while the machine has work: cut off is not dead, and that work may still be running. -/
   | leave (nid : Nat)
   | renew (nid : Nat) (running : List (Nat × Nat))
   | place (jid : Nat) (split : List (Nat × Res ι))
@@ -200,7 +201,7 @@ def step [DecidableRel (@Res.le ι)] (L : Nat) (s : State ι) : Event ι → Sta
   | .submit sp => doSubmit s sp
   | .cancel j => doCancel s j
   | .join nd => doJoin s nd
-  | .leave n => doLeave s n
+  | .leave n => if s.alloc.any (onNode n) then s else doLeave s n
   | .renew n r => doRenew L s n r
   | .place j sp => doPlace L s j sp
   | .complete j a => doComplete s j a
@@ -582,7 +583,10 @@ theorem step_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (e : Event ι
   | submit sp => exact doSubmit_inv h sp
   | cancel j => exact doCancel_inv h j
   | join nd => exact doJoin_inv h nd
-  | leave n => exact doLeave_inv h n
+  | leave n =>
+    simp only [step]; split
+    · exact h
+    · exact doLeave_inv h n
   | renew n r => exact doRenew_inv h L hL n r
   | place j sp => exact doPlace_inv h L hL j sp
   | complete j a => exact doComplete_inv h j a
@@ -612,7 +616,10 @@ theorem step_keeps (L : Nat) (s : State ι) (e : Event ι) {j : Nat} (hj : j ∈
     · simp only [State.ids, List.map_append, List.mem_append] at hj ⊢; grind
   | cancel k => exact (doCancel_ids s k j).mpr ⟨hj, fun e => hc (e ▸ rfl)⟩
   | join nd => exact (evict_ids s _).symm.subset hj
-  | leave n => exact (evict_ids s _).symm.subset hj
+  | leave n =>
+    simp only [step]; split
+    · exact hj
+    · exact (evict_ids s _).symm.subset hj
   | renew n r => exact (doRenew_ids L s n r).symm ▸ hj
   | place k sp => exact (doPlace_ids L s k sp).symm.subset hj
   | complete k a => exact ((doComplete_ids s k a).2 j hj).resolve_right fun e => hd a (e ▸ rfl)
@@ -638,7 +645,10 @@ theorem step_closed (L : Nat) (s : State ι) (e : Event ι) {j : Nat} (hn : j < 
       · exact hj (.inr h)
   | cancel k => exact ⟨hn, fun h => hj ((doCancel_ids s k j).mp h).1⟩
   | join nd => exact ⟨hn, fun h => hj ((evict_ids s _).subset h)⟩
-  | leave n => exact ⟨hn, fun h => hj ((evict_ids s _).subset h)⟩
+  | leave n =>
+    simp only [step]; split
+    · exact ⟨hn, hj⟩
+    · exact ⟨hn, fun h => hj ((evict_ids s _).subset h)⟩
   | renew n r => exact ⟨hn, fun h => hj (doRenew_ids L s n r ▸ h)⟩
   | place k sp =>
     refine ⟨?_, fun h => hj ((doPlace_ids L s k sp).subset h)⟩
@@ -694,6 +704,16 @@ theorem never_on_node_lacking {s : State ι} (h : Inv s) {nd : Node ι} (hnd : n
   have h4 := h.cap nd hnd i
   rw [heq] at h2 h3
   omega
+
+/-- **Forgetting a machine never takes a job back,** so none can start again while it still runs there. -/
+theorem leave_keeps_work (L : Nat) (s : State ι) (n : Nat) :
+    (step L s (.leave n)).alloc = s.alloc ∧ (step L s (.leave n)).queue = s.queue := by
+  simp only [step]; split
+  · exact ⟨rfl, rfl⟩
+  · rename_i h
+    have h : ∀ a ∈ s.alloc, onNode n a = false := by simpa using h
+    have e : s.alloc.filter (onNode n) = [] := List.filter_eq_nil_iff.mpr fun a ha => by simp [h a ha]
+    exact ⟨List.filter_eq_self.mpr fun a ha => by simp [h a ha], by simp [doLeave, evict, e]⟩
 
 /-! ### Fencing -/
 
