@@ -93,11 +93,10 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
 10. **Limits:** memory is a hard cap at what the job booked, because it cannot be taken back from a running job.
     Processor time is a share, not a cap: a job alone may use the whole machine. GPU memory cannot be capped. Keep
     `ram_reserve_mb` free for the system.
-11. **Worker gone:** jobs stop when their worker dies or hangs, without waiting for the lease. systemd runs the
-    worker, kills it if its main loop goes quiet for `restart_after_silent_seconds`, and restarts it. That limit plus
-    `Config.stopTime` must fit in the gap between the two leases. What finished before that is reported by the next
-    worker. If someone stopped it, systemd sends those reports instead, and once its jobs are gone the `join` of rule
-    6, so that they can start elsewhere at once.
+11. **Worker gone:** jobs stop at once when their worker dies or hangs. systemd runs the worker, kills it if its main
+    loop goes quiet for `restart_after_silent_seconds`, and restarts it. That limit plus `Config.stopTime` must fit
+    in the gap between the two leases. The next worker reports what had finished. If someone stopped it, systemd
+    sends those reports and, once the jobs are gone, the `join` of rule 6, so they start elsewhere.
 12. **Output:** write each attempt's text to its own file and send new bytes with their position, so a repeat writes
     the same bytes to the same place. The rest goes before the attempt is reported. The coordinator keeps the only
     lasting copy.
@@ -135,7 +134,8 @@ machine, a machine before the pool. Say what failed in `caribou status`.
 - **Try elsewhere first.** A job avoids a machine where it failed, and every job avoids one where several different
   jobs in a row could not run, until it has rested. Avoiding is a preference: if no other machine could take the
   job, it runs there anyway, so this can never strand a job.
-- **Wait before trying again,** twice as long each time up to a limit, so a short outage does not use up every attempt.
+- **Wait before trying again,** except after one lost machine. The wait doubles up to a limit, so a short outage does
+  not use up every attempt.
 - **The coordinator** answers heartbeats even when placing jobs fails: running jobs are worth more than waiting
   ones. A kernel that does not answer is killed and asked again. Only a database or clock it cannot trust ends the
   coordinator: going on could hand out a job twice. systemd starts it again, and workers keep their jobs until the

@@ -205,7 +205,7 @@ def spare (slow : Nat) := placed (facts [ask 2 (runs := [(1, [9000]), (2, [2000]
     (two ++ [work 0 4, .place 0 [(1, c 4 0)], work 1 4, .place 1 [(2, c 4 0)], work 2 1]) = [(2, .room)]
 
 -- A job goes elsewhere after a failure.
-def failedOn (l : List Nat) (now := 1000) := facts [ask 1 (failed := l) (lost := true)] (now := now)
+def failedOn (l : List Nat) (now := 1000) (lost := false) := facts [ask 1 (failed := l) (lost := lost)] (now := now)
 #guard placed (failedOn [2]) (two ++ [work 1 1]) = [(1, [1])]
 -- Code that exited with an error on one machine is run on another next, at once.
 #guard placed (facts [ask 1 (erred := [2])] (now := 100)) (two ++ [work 1 1]) = [(1, [1])]
@@ -213,6 +213,9 @@ def failedOn (l : List Nat) (now := 1000) := facts [ask 1 (failed := l) (lost :=
 #guard placed (failedOn [2] 109) (two ++ [work 1 1]) = []
 #guard placed (failedOn [2] 110) (two ++ [work 1 1]) = [(1, [1])]
 #guard placed (failedOn [2, 2] 119) (two ++ [work 1 1]) = []
+-- The first lost machine costs no wait, but the next one does.
+#guard placed (failedOn [2] 100 true) (two ++ [work 1 1]) = [(1, [1])]
+#guard placed (failedOn [2, 2] 109 true) (two ++ [work 1 1]) = []
 #guard pausing (facts [] (now := 209)) { ask 1 with failures := [⟨2, 100, false⟩, ⟨2, 190, false⟩] }
 -- A job given up holds nothing.
 def strict (asks : List Ask) := { facts asks with tooMany := 3 }

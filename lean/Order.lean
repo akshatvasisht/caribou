@@ -215,9 +215,10 @@ def wait (pause : Nat) : Nat → Nat
   | 0 => 0
   | n + 1 => pause * 2 ^ min n 6
 
+/-- One lost machine costs no wait: the job was hardly to blame, and another machine may be free. -/
 def pausing (f : Facts ι) (a : Ask) : Bool :=
   let last := (a.failures.map (·.time)).foldl max 0
-  decide (f.now < last + wait f.pause a.failures.length)
+  decide (f.now < last + wait f.pause (a.failures.length - (a.failures.any (·.lost)).toNat))
 
 /-- It failed too often, or it was on too many machines when they were lost. -/
 def gaveUp (f : Facts ι) (a : Ask) : Bool :=
