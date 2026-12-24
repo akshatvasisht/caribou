@@ -171,6 +171,20 @@ impl Pool {
     fn service(&self) -> String {
         format!("cariboucoordinator-{}.service", self.port)
     }
+    fn use_systemd(&mut self) {
+        self.kill_coordinator();
+        assert!(self.run(&["coordinator"]).0);
+    }
+    fn restarts(&self) -> String {
+        let shown = systemctl(&["show", "--property=NRestarts", "--value", &self.service()]);
+        shown.trim().into()
+    }
+    fn systemd_restarts_it_after(&self, signal: &str, count: u32) {
+        systemctl(&["kill", "--signal", signal, &self.service()]);
+        self.wait(signal, |p| {
+            p.restarts() == count.to_string() && p.run(&["status"]).0
+        });
+    }
     fn kill_kernel(&self) {
         let parent = self.coordinator.as_ref().unwrap().id().to_string();
         result(Command::new("pkill").args(["-KILL", "-P", &parent]));
@@ -1261,17 +1275,6 @@ fn a_kernel_from_another_version_is_refused() {
 }
 
 #[test]
-fn a_worker_that_could_hang_past_its_lease_runs_nothing() {
-    let pool = Pool::coordinator(&[json!({})], 30);
-    pool.set("restart_after_silent_seconds", 3600.into());
-    let (code, _, said) = result(&mut pool.command(&["worker", &pool.name(0)]));
-    assert!(
-        code == 125 && said.contains("restart_after_silent_seconds"),
-        "{said}"
-    );
-}
-
-#[test]
 fn a_mistake_in_the_settings_fails_no_job_of_a_running_worker() {
     let pool = Pool::start();
     write(pool.dir.join("settings.json"), "{");
@@ -1816,38 +1819,34 @@ fn copies_of_a_command_that_still_wait_hide_nothing_about_it() {
 }
 
 #[test]
-fn the_coordinator_comes_back_by_itself_even_with_a_broken_database() {
-    let mut pool = Pool::coordinator(&[json!({})], 10);
-    pool.set("restart_after_silent_seconds", 40.into());
+fn the_coordinator_comes_back_by_itself_and_its_jobs_run_on() {
+    let mut pool = Pool::coordinator(&[json!({})], 5);
     pool.worker(0);
     let go = pool.dir.join("go");
-    let kept = pool.submit(&["--", "true"]);
-    pool.wait_for(kept, "completed");
-    let job = pool.submit_script(&format!(
-        "until test -e {}; do sleep 0.05; done",
-        go.display()
-    ));
+    let script = format!("until test -e {}; do sleep 0.05; done", go.display());
+    let job = pool.submit_script(&script);
     pool.wait_for_start();
-    pool.kill_coordinator();
-    assert!(pool.run(&["coordinator"]).0);
+    pool.use_systemd();
     let (done, said) = pool.run(&["coordinator"]);
     assert!(done && said.starts_with("already running"), "{said}");
     let mut unread = pool.command(&["coordinator"]);
     let mut unread = unread.stdout(Stdio::piped()).spawn().unwrap();
     drop(unread.stdout.take());
     assert_eq!(unread.wait().unwrap().code(), Some(125), "it crashed");
-    let kill = |signal: &str| systemctl(&["kill", signal, &pool.service()]);
-    let restarts = |p: &Pool, count: &str| {
-        let shown = systemctl(&["show", "--property=NRestarts", "--value", &p.service()]);
-        shown.trim() == count && p.run(&["status"]).0
-    };
-    for (count, signal) in [("1", "--signal=KILL"), ("2", "--signal=STOP")] {
-        kill(signal);
-        pool.wait(signal, |p| restarts(p, count));
-    }
+    pool.systemd_restarts_it_after("KILL", 1);
+    pool.systemd_restarts_it_after("STOP", 2);
     write(&go, "");
     pool.wait_for_first_try(job);
+}
 
+#[test]
+fn a_broken_database_is_replaced_by_its_backup_or_an_empty_one() {
+    let mut pool = Pool::start();
+    let kept = pool.submit(&["--", "true"]);
+    pool.wait_for(kept, "completed");
+    let job = pool.submit(&["--", "sleep", "600"]);
+    pool.wait_for_start();
+    pool.use_systemd();
     let data = pool.dir.join("data");
     pool.wait("a backup", |_| {
         let saved = rusqlite::Connection::open(data.join("caribou-backup.db")).unwrap();
@@ -1855,8 +1854,7 @@ fn the_coordinator_comes_back_by_itself_even_with_a_broken_database() {
     });
     write(data.join("caribou.db"), "not a database");
     let _ = std::fs::remove_file(data.join("caribou.db-wal"));
-    kill("--signal=KILL");
-    pool.wait("a new database", |p| restarts(p, "3"));
+    pool.systemd_restarts_it_after("KILL", 1);
     assert!(pool.run(&["status"]).1.contains("the database broke"));
     pool.wait("worker", |p| p.is(0, "up"));
     pool.wait_for(kept, "completed");
@@ -1865,7 +1863,7 @@ fn the_coordinator_comes_back_by_itself_even_with_a_broken_database() {
     assert_eq!(next, 3);
     pool.wait_for(next, "completed");
     sleep(3000);
-    assert!(restarts(&pool, "3"), "a healthy coordinator was restarted");
+    assert_eq!(pool.restarts(), "1", "a healthy coordinator was restarted");
 
     systemctl(&["stop", &pool.service()]);
     pool.db().pragma_update(None, "user_version", 7).unwrap();
@@ -2350,7 +2348,7 @@ impl Script {
             jobs: json!({"jobs": []}).into(),
         };
         let config = json!({"workerLease": LEASE.as_millis() as u64, "coordinatorLease": 1000000,
-            "stopTime": 1000, "heartbeat": 300});
+            "stopTime": 1000, "hangLimit": 50000, "heartbeat": 300});
         script.answer("join", |_| json!({"config": config}));
         assert!(starting.wait().unwrap().success());
         script

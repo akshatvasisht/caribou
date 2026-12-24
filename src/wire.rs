@@ -76,7 +76,6 @@ pub struct Settings {
     pub first_retry_after_seconds: u64,
     pub avoid_bad_machine_minutes: u64,
     pub largest_clock_error_seconds: u64,
-    pub restart_after_silent_seconds: NonZeroU64,
     pub avoid_after_missed_heartbeats: NonZeroU64,
     pub keep_machine_clear_after_minutes: u64,
     pub ram_reserve_mb: u64,

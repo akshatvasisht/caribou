@@ -113,7 +113,7 @@ def source : String :=
 def handle (j : Json) : Except String Json := do
   if let .ok _ := j.getObjVal? "config" then
     return .mkObj [("source", source), ("workerLease", toJson longestLease), ("coordinatorLease", toJson (longestLease + extraWait)),
-      ("stopTime", toJson stopTime), ("heartbeat", toJson heartbeat)]
+      ("stopTime", toJson stopTime), ("hangLimit", toJson hangLimit), ("heartbeat", toJson heartbeat)]
   let before : State Kind ← get j "state"
   let (now, told) ← apply (← get j "now") before (← j.getObjVal? "event")
   let closed := before.ids.filter (!now.ids.contains ·)

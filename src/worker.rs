@@ -9,9 +9,7 @@ use crate::protocol::{
 };
 use crate::runner::{Errand, Scope};
 use crate::service::{self, running_units, still_alive, systemctl, tell_systemd};
-use crate::wire::{
-    self, MB, OUTPUT_BYTES, Refused, Res, SECOND_MS, SETTINGS_VARIABLE, Settings, Stamp,
-};
+use crate::wire::{self, MB, OUTPUT_BYTES, Refused, Res, SETTINGS_VARIABLE, Settings, Stamp};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -504,17 +502,6 @@ impl Worker {
         Ok(())
     }
 
-    /// A hung worker's jobs must be gone before the coordinator hands them on.
-    fn check_hang_limit(&self) -> Res<()> {
-        let spare = self.config.coordinator_lease - self.config.worker_lease;
-        let silent = self.settings.restart_after_silent_seconds.get() * SECOND_MS;
-        let needed = silent + self.config.stop_time;
-        if needed > spare {
-            return Err("restart_after_silent_seconds is too long to be safe".into());
-        }
-        Ok(())
-    }
-
     /// What an earlier worker had no time to report.
     fn find_reports(&mut self) -> Res<()> {
         for file in folder::entries(&self.dir.join("attempts"))? {
@@ -597,13 +584,12 @@ impl Worker {
                 }
                 Ok(Joined::Yes { config }) => {
                     self.config = config;
-                    self.check_hang_limit()?;
                     self.lease = Stamp::now()?;
                     self.last_beat = None;
                     self.joined_with_owner = owner;
                     let note = if owner { ", its owner is here" } else { "" };
                     println!("worker {} joined{note}", self.name);
-                    return tell_systemd("READY=1\nSTATUS=and joined");
+                    return service::ready("and joined", self.config.hang_limit / self.scale);
                 }
                 Err(e) => {
                     let why = format!("waiting to join: {e}");

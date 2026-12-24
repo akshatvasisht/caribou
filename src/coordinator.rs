@@ -13,7 +13,7 @@ use crate::protocol::{
     Order, Outcome, Output, PastAttempt, Renew, Report, Request, Save, Saved, Shown, Status,
     Stored, Submit, Submitted, Usage, fill_in,
 };
-use crate::service::{self, still_alive, tell_systemd};
+use crate::service::{self, still_alive};
 use crate::tool;
 use crate::wire::{
     self, Answer, DAY_MS, Fatal, MB, MINUTE_MS, OUTPUT_BYTES, Res, SECOND_MS, Settings, TIMEOUT,
@@ -1131,7 +1131,7 @@ pub fn run(settings: &Settings) -> Res<()> {
     let mut cleaned: Option<Instant> = None;
     let mut held: Vec<Held> = Vec::new();
     println!("coordinator ready on {address}");
-    tell_systemd("READY=1")?;
+    service::ready("", coordinator.config.hang_limit / coordinator.scale)?;
     loop {
         still_alive()?;
         if cleaned.is_none_or(|t| t.elapsed() > Duration::from_millis(DAY_MS)) {

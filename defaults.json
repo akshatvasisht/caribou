@@ -15,7 +15,6 @@
   "avoid_after_missed_heartbeats": 4,
   "keep_machine_clear_after_minutes": 120,
   "equal_load_within_percent": 10,
-  "restart_after_silent_seconds": 80,
   "largest_clock_error_seconds": 60,
   "owner_gone_after_minutes": 10,
   "machines": {}

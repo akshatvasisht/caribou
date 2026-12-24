@@ -28,6 +28,8 @@ Less than the extra wait would save little of the time until the job starts else
 def workerLease (age : Nat) : Nat := max extraWait (min age longestLease)
 /-- Longest time from a worker deciding to stop a job until the process is gone. -/
 def stopTime : Nat := 30 * 1000
+/-- systemd kills and restarts a worker or a coordinator that says nothing for this long. -/
+def hangLimit : Nat := 50 * 1000
 /-- Time between heartbeats, and the longest one may take to arrive. -/
 def heartbeat : Nat := 30 * 1000
 def heartbeatDelay : Nat := 30 * 1000
@@ -44,14 +46,18 @@ def coordinatorLease (age : Nat) : Nat := workerLease age + extraWait
 theorem lease_pos (age : Nat) : 0 < coordinatorLease age := by
   simp only [coordinatorLease, extraWait]; omega
 
-/-- Safe: the old copy is dead before the job is handed on (`Lease.lease_safe`). -/
+/-- Safe: the old copy is dead before the job is handed on (`Lease.lease_safe`), even if its worker hangs. -/
 theorem handover_safe (age : Nat) :
     Lease.MarginOK 1000000 (1000000 - drift) (1000000 + drift) (workerLease age)
-      (coordinatorLease age - workerLease age) stopTime := by
-  simp only [Lease.MarginOK, coordinatorLease, workerLease, extraWait, longestLease, drift, stopTime]; omega
+      (coordinatorLease age - workerLease age) (hangLimit + stopTime) := by
+  simp only [Lease.MarginOK, coordinatorLease, workerLease, extraWait, longestLease, drift, hangLimit, stopTime]
+  omega
 
 /-- Live: a healthy machine is not evicted. -/
 theorem heartbeat_in_time (age : Nat) : heartbeat + heartbeatDelay < workerLease age := by
   simp only [workerLease, heartbeat, heartbeatDelay, extraWait]; omega
+
+/-- Live: a coordinator with nothing to do, which wakes at each heartbeat, is not taken for one that hangs. -/
+theorem idle_is_alive : heartbeat < hangLimit := by decide
 
 end Config

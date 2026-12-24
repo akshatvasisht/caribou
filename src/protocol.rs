@@ -181,6 +181,7 @@ pub struct Config {
     pub worker_lease: u64,
     pub coordinator_lease: u64,
     pub stop_time: u64,
+    pub hang_limit: u64,
     pub heartbeat: u64,
 }
 

@@ -117,6 +117,8 @@ MUTATIONS = [
     ("a later lease ends sooner", K, "then max p.deadline (s.clock + L (s.clock - a.since))\n", "then s.clock + L (s.clock - a.since)\n"),
     ("the lease does not go by how long the job has run", K, "(s.clock + L (s.clock - a.since))\n", "(s.clock + L 0)\n"),
     ("no wait before handing a job on", C, "extraWait : Nat := 2 * 60 * 1000", "extraWait : Nat := 0"),
+    ("a hung worker's jobs outlive its lease", C, "hangLimit : Nat := 50 * 1000", "hangLimit : Nat := 60 * 1000"),
+    ("an idle coordinator counts as hung", C, "hangLimit : Nat := 50 * 1000", "hangLimit : Nat := 30 * 1000"),
     ("heartbeat slower than the lease", C, "heartbeat : Nat := 30 * 1000", "heartbeat : Nat := 30 * 60 * 1000"),
     ("a proof left as sorry", K, "theorem empty_inv : Inv (State.empty : State ι) := by\n  constructor <;> simp [State.empty, State.ids]", "theorem empty_inv : Inv (State.empty : State ι) := sorry"),
     ("a new axiom", P, "namespace Lease\n", "namespace Lease\naxiom cheat : False\ntheorem free : 1 = 2 := cheat.elim\n"),

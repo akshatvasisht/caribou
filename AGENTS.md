@@ -95,9 +95,9 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
     Processor time is a share, not a cap: a job alone may use the whole machine. GPU memory cannot be capped. Keep
     `ram_reserve_mb` free for the system.
 11. **Worker gone:** jobs stop at once when their worker dies or hangs. systemd runs the worker, kills it if its main
-    loop goes quiet for `restart_after_silent_seconds`, and restarts it. That limit plus `Config.stopTime` must fit
-    in the gap between the two leases. The next worker reports what had finished. If someone stopped it, systemd
-    sends those reports and, once the jobs are gone, the `join` of rule 6, so they start elsewhere.
+    loop goes quiet for `Config.hangLimit`, and restarts it. The next worker reports what had finished. If someone
+    stopped it, systemd sends those reports and, once the jobs are gone, the `join` of rule 6, so they start
+    elsewhere.
 12. **Output:** write each attempt's text to its own file and send new bytes with their position, so a repeat writes
     the same bytes to the same place. The rest goes before the attempt is reported. The coordinator keeps the only
     lasting copy.

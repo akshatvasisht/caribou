@@ -1,5 +1,5 @@
 use crate::tool;
-use crate::wire::{Res, SECOND_MS, SETTINGS_VARIABLE, Settings, TIMEOUT, say};
+use crate::wire::{Res, SETTINGS_VARIABLE, Settings, TIMEOUT, say};
 use std::os::unix::net::UnixDatagram;
 use std::process::Command;
 
@@ -30,12 +30,17 @@ pub fn tell_systemd(message: &str) -> Res<()> {
     Ok(())
 }
 
+/// From now on systemd kills this program if it goes that long without calling `still_alive`.
+pub fn ready(status: &str, limit_ms: u64) -> Res<()> {
+    let limit = limit_ms * 1000;
+    tell_systemd(&format!("READY=1\nSTATUS={status}\nWATCHDOG_USEC={limit}"))
+}
+
 pub fn still_alive() -> Res<()> {
     tell_systemd("WATCHDOG=1")
 }
 
-/// systemd starts it again when it ends, and kills it first if it does not say often enough that it is
-/// still alive.
+/// systemd starts it again when it ends.
 pub fn start(settings: &Settings, unit: &str, args: &[&str], more: &[&str]) -> Res<()> {
     let where_to = format!("log: journalctl --user -u {unit}\nstop: systemctl --user stop {unit}");
     let state = || systemctl(&["is-active", unit]);
@@ -62,7 +67,6 @@ pub fn start(settings: &Settings, unit: &str, args: &[&str], more: &[&str]) -> R
         "activating" => return not_ready(),
         _ => {}
     }
-    let hang = settings.restart_after_silent_seconds.get() * SECOND_MS / settings.time_scale.get();
     let ready = Command::new("systemd-run")
         .args(["--user", "--quiet", "--collect", "--same-dir"])
         .args(["--service-type=notify", "--property=Restart=always"])
@@ -72,8 +76,6 @@ pub fn start(settings: &Settings, unit: &str, args: &[&str], more: &[&str]) -> R
         ])
         .args(more)
         .arg("--property=WatchdogSignal=SIGKILL")
-        .arg(format!("--property=WatchdogSec={hang}ms"))
-        .arg(format!("--property=TimeoutStartSec={hang}ms"))
         .arg(format!("--unit={unit}"))
         .arg(format!("--setenv=PATH={}", std::env::var("PATH")?))
         .arg(format!(
