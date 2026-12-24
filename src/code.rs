@@ -296,7 +296,6 @@ pub fn snapshot(
     }))
 }
 
-/// Ignored files stay: they are the packages and build caches.
 /// Files that Git ignores stay, as they hold packages and build caches. Those where the results go do not, or
 /// an earlier job's results would come back with this one's.
 pub fn check_out(settings: &Settings, folder: &Path, source: &Source) -> Res<()> {
