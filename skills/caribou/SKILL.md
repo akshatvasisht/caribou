@@ -28,4 +28,4 @@ output. Run quick commands, and ones that change this machine or need its runnin
 - **Long jobs that save their progress:** add `--resume PATH`. The command must continue from that path if it
   exists, and write each save under another name before renaming it.
 
-`caribou help` has the rest.
+`caribou help run` has the rest.

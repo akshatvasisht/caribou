@@ -15,72 +15,96 @@ mod tool;
 mod wire;
 mod worker;
 
+use clap::{Args, Parser};
 use code::Brought;
 use protocol::{
     Amounts, Cancel, Delivered, Follow, Followed, Forget, Job, Machine, Needs, PART, Status,
     Submit, Submitted, fill_in,
 };
-use std::ffi::OsString;
 use std::io::Write;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use wire::{NOT_THE_COMMAND, Res, Settings, call, insist};
 
-const USAGE: &str = "usage:
-  caribou run [--cores N] [--ram-mb N] [--vram-mb N] [--in PATH] [--out PATH] [--resume PATH]
-            [--on MACHINE] [--parts N] -- COMMAND [ARGS...]
-                             runs it, shows its output, exits with its code, brings back each --out
-                             --in: what the command reads that Git does not have. A path in the
-                             project is sent. For one outside it, only machines that have it are used
-                             --resume: what the command saves as it runs and can continue from. If its
-                             machine is lost, the next one gets the last whole save
-                             --parts: runs it N times, each where it fits best. {part} in COMMAND,
-                             --out and --resume becomes 1 to N. The exit code is the worst one
-                             exit code 125: the command did not run to its own end or what it made at
-                             --out is not here, for the reason shown, such as too little memory, a
-                             failed setup or a cancel
-  caribou attach JOB           follows a job again; stopping run or attach does not stop the job
-  caribou submit ...           like run, but only prints the job number
-  caribou status [JOB] [--json]
-  caribou cancel JOB...
-  caribou forget MACHINE       takes a machine that is gone out of the pool; its worker can join again
-  caribou coordinator          starts it in the background, and restarts it if it dies or hangs
-  caribou worker NAME          the same, on each machine that runs jobs";
+const EXIT_CODES: &str = "Example: caribou run --out dist -- npm run build
 
-fn job_id(text: Option<&String>) -> Res<i64> {
-    text.and_then(|t| t.parse().ok())
-        .ok_or("expected a job number".into())
+Exit code 125: the command did not run to its own end or what it made at --out is not here, for the reason shown,
+such as too little memory, a failed setup, a cancel or a mistake in these arguments";
+
+/// Runs commands on whichever of your machines suits them best
+#[derive(Parser)]
+#[command(name = "caribou", after_help = EXIT_CODES)]
+enum Do {
+    /// Runs a command, shows its output, exits with its code
+    #[command(after_help = EXIT_CODES)]
+    Run(Work),
+    /// Like run, but only prints the job's number and does not wait
+    Submit(Work),
+    /// Follows a job again. Stopping run or attach does not stop the job
+    Attach { job: i64 },
+    /// Shows the machines and jobs, or one job and the end of its output
+    Status {
+        job: Option<i64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stops jobs
+    Cancel {
+        #[arg(required = true)]
+        jobs: Vec<i64>,
+    },
+    /// Takes a machine that is gone out of the pool. Its worker can join again
+    Forget { machine: String },
+    /// Starts the coordinator in the background, and restarts it if it dies or hangs
+    Coordinator {
+        #[arg(hide = true, value_parser = ["here"])]
+        here: Option<String>,
+    },
+    /// The same for a worker, on each machine that runs jobs
+    Worker { name: String },
+    #[command(hide = true)]
+    Job { order: PathBuf, report: PathBuf },
+    #[command(hide = true)]
+    Git { service: String },
+    #[command(hide = true)]
+    Goodbye { name: String },
+}
+
+#[derive(Args)]
+struct Work {
+    /// Learned from earlier runs if not given, as is --ram-mb
+    #[arg(long, value_name = "N")]
+    cores: Option<u64>,
+    #[arg(long, value_name = "N")]
+    ram_mb: Option<u64>,
+    /// GPU memory, which is not learned
+    #[arg(long, value_name = "N")]
+    vram_mb: Option<u64>,
+    /// What the command reads that Git does not have. A path in the project is sent. For one outside it, only
+    /// machines that have it are used
+    #[arg(long = "in", value_name = "PATH")]
+    reads: Vec<String>,
+    /// What the command makes, to bring back
+    #[arg(long, value_name = "PATH")]
+    out: Vec<String>,
+    /// What the command saves as it runs and can continue from. If its machine is lost, the next one gets the last
+    /// whole save
+    #[arg(long, value_name = "PATH")]
+    resume: Vec<String>,
+    /// Uses only this machine
+    #[arg(long, value_name = "MACHINE")]
+    on: Option<String>,
+    /// Runs it N times, each where it fits best. {part} in COMMAND, --out and --resume becomes 1 to N. The exit code
+    /// is the worst one
+    #[arg(long, value_name = "N")]
+    parts: Option<NonZeroU32>,
+    #[arg(last = true, required = true)]
+    command: Vec<String>,
 }
 
 /// The number of each job, and the key that proves it is the one that was sent.
-fn submit(settings: &Settings, args: &[String]) -> Res<Vec<(i64, String)>> {
-    let split = args.iter().position(|a| a == "--").ok_or(USAGE)?;
-    let mut needs = Needs::default();
-    let (mut reads, mut out, mut resume) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut machine, mut parts) = (None, None);
-    for pair in args[..split].chunks(2) {
-        match pair {
-            [flag, path] if flag == "--in" => reads.push(path.clone()),
-            [flag, path] if flag == "--out" => out.push(path.clone()),
-            [flag, path] if flag == "--resume" => resume.push(path.clone()),
-            [flag, name] if flag == "--on" => machine = Some(name.clone()),
-            [flag, n] if flag == "--parts" => {
-                let number: Result<NonZeroU32, _> = n.parse();
-                parts = Some(number.map_err(|_| format!("--parts {n}: not a number above 0"))?);
-            }
-            [flag, n] => {
-                let need = match flag.as_str() {
-                    "--cores" => &mut needs.cores,
-                    "--ram-mb" => &mut needs.ram_mb,
-                    "--vram-mb" => &mut needs.vram_mb,
-                    _ => return Err(format!("unknown option {flag}\n{USAGE}").into()),
-                };
-                let number = n.parse().map_err(|_| format!("{flag} {n}: not a number"))?;
-                *need = Some(number);
-            }
-            last => return Err(format!("nothing follows {}\n{USAGE}", last.join(" ")).into()),
-        }
-    }
-    let command = args[split + 1..].to_vec();
+fn submit(settings: &Settings, work: Work) -> Res<Vec<(i64, String)>> {
+    let Work { command, parts, .. } = work;
     if parts.is_some() && !command.iter().any(|word| word.contains(PART)) {
         return Err(
             format!("--parts needs {PART} in the command, or each part does it all").into(),
@@ -89,8 +113,13 @@ fn submit(settings: &Settings, args: &[String]) -> Res<Vec<(i64, String)>> {
     let here = std::env::current_dir()?;
     let project = code::project(&here);
     let key = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
-    let (source, paths) = code::snapshot(settings, &here, &reads, &out, &resume)?;
-    needs.paths = paths;
+    let (source, paths) = code::snapshot(settings, &here, &work.reads, &work.out, &work.resume)?;
+    let needs = Needs {
+        cores: work.cores,
+        ram_mb: work.ram_mb,
+        vram_mb: work.vram_mb,
+        paths,
+    };
     if source.is_none() {
         eprintln!("caribou: this folder is not in Git, so the command starts in an empty one");
     }
@@ -102,7 +131,7 @@ fn submit(settings: &Settings, args: &[String]) -> Res<Vec<(i64, String)>> {
         submitter: std::env::var("T3CODE_THREAD_ID").unwrap_or(project.clone()),
         project,
         source,
-        on: machine,
+        on: work.on,
     };
     let send = |part: Option<u32>| {
         let mut request = request.clone();
@@ -153,8 +182,8 @@ fn bring_back(settings: &Settings, job: &Job, before: &mut Brought) -> Res<()> {
 }
 
 /// An agent's tools may keep only the start of a long output, so the first line says how to see the end.
-fn run(settings: &Settings, args: &[String]) -> Res<i32> {
-    let jobs = submit(settings, args)?;
+fn run(settings: &Settings, work: Work) -> Res<i32> {
+    let jobs = submit(settings, work)?;
     for (job, _) in &jobs {
         eprintln!(
             "caribou: job {job}. Its last lines: caribou status {job}. To follow it again: caribou attach {job}"
@@ -289,19 +318,13 @@ fn show_details(out: &mut impl Write, job: &Job) -> Res<()> {
     Ok(())
 }
 
-fn status(settings: &Settings, args: &[String]) -> Res<()> {
-    let (json, args): (Vec<_>, Vec<_>) = args.iter().partition(|a| *a == "--json");
-    let job = match args[..] {
-        [] => None,
-        [job] => Some(job_id(Some(job))?),
-        _ => return Err(USAGE.into()),
-    };
+fn status(settings: &Settings, job: Option<i64>, json: bool) -> Res<()> {
     let shown = call(settings, &Status { job })?;
     if job.is_some() && shown.jobs.is_empty() {
         return Err("no such job".into());
     }
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-    if !json.is_empty() {
+    if json {
         writeln!(out, "{}", serde_json::to_string(&shown)?)?;
         return Ok(out.flush()?);
     }
@@ -337,61 +360,42 @@ fn status(settings: &Settings, args: &[String]) -> Res<()> {
     Ok(out.flush()?)
 }
 
-fn main() {
-    let args = std::env::args_os().skip(1).map(OsString::into_string);
-    let Ok(args) = args.collect::<Result<Vec<String>, _>>() else {
-        eprintln!("caribou: an argument is not valid text");
-        std::process::exit(NOT_THE_COMMAND);
-    };
-    if matches!(
-        args.first().map(String::as_str),
-        None | Some("help" | "--help")
-    ) {
-        println!("{USAGE}");
-        return;
-    }
-    let result = Settings::load().and_then(|settings| match args.first().map(String::as_str) {
-        Some("run") => run(&settings, &args[1..]),
-        Some("attach") => attach(&settings, job_id(args.get(1))?, None, &mut Brought::new()),
-        Some("submit") => {
-            for (job, _) in submit(&settings, &args[1..])? {
-                println!("job {job}");
+fn obey(what: Do) -> Res<i32> {
+    let settings = &Settings::load()?;
+    match what {
+        Do::Run(work) => return run(settings, work),
+        Do::Submit(work) => {
+            for (job, _) in submit(settings, work)? {
+                println!("{job}");
             }
-            Ok(0)
         }
-        Some("git") => code::connect(&settings, args.get(1).map_or("", String::as_str)).map(|_| 0),
-        Some("job") => match &args[1..] {
-            [order, report] => runner::run(&settings, order.as_ref(), report.as_ref()).map(|_| 0),
-            _ => Err(USAGE.into()),
-        },
-        Some("status") => status(&settings, &args[1..]).map(|_| 0),
-        Some("cancel") => {
-            let jobs = args[1..].iter().map(|job| job_id(Some(job)));
-            let jobs = jobs.collect::<Res<Vec<i64>>>()?;
-            if jobs.is_empty() {
-                return Err(USAGE.into());
-            }
+        Do::Attach { job } => return attach(settings, job, None, &mut Brought::new()),
+        Do::Status { job, json } => status(settings, job, json)?,
+        Do::Cancel { jobs } => {
             for job in jobs {
-                cancel(&settings, job)?;
+                cancel(settings, job)?;
             }
-            Ok(0)
         }
-        Some("forget") => {
-            let machine = args.get(1).ok_or(USAGE)?.clone();
-            call(&settings, &Forget { machine })?;
+        Do::Forget { machine } => {
+            call(settings, &Forget { machine })?;
             println!("forgotten; it comes back if its worker runs");
-            Ok(0)
         }
-        Some("coordinator") if args.get(1).is_some_and(|a| a == "here") => {
-            coordinator::run(&settings).map(|_| 0)
-        }
-        Some("coordinator") => coordinator::start(&settings).map(|_| 0),
-        Some("goodbye") => {
-            worker::goodbye(&settings, args.get(1).map_or("", String::as_str)).map(|_| 0)
-        }
-        Some("worker") => worker::run(&settings, args.get(1).map_or("", String::as_str)).map(|_| 0),
-        _ => Err(USAGE.into()),
-    });
+        Do::Coordinator { here: Some(_) } => coordinator::run(settings)?,
+        Do::Coordinator { here: None } => coordinator::start(settings)?,
+        Do::Worker { name } => worker::run(settings, &name)?,
+        Do::Job { order, report } => runner::run(settings, &order, &report)?,
+        Do::Git { service } => code::connect(settings, &service)?,
+        Do::Goodbye { name } => worker::goodbye(settings, &name)?,
+    }
+    Ok(0)
+}
+
+fn main() {
+    let result = match Do::try_parse() {
+        Ok(what) => obey(what),
+        Err(e) if !e.use_stderr() => e.print().map(|()| 0).map_err(Into::into),
+        Err(e) => Err(e.to_string().trim().into()),
+    };
     std::process::exit(result.unwrap_or_else(|e| {
         eprintln!("caribou: {e}");
         NOT_THE_COMMAND

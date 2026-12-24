@@ -292,7 +292,7 @@ impl Pool {
         }
         let (code, shown, said) = result(command.current_dir(folder));
         assert_eq!(code, 0, "{said}");
-        shown.trim().strip_prefix("job ").unwrap().parse().unwrap()
+        shown.trim().parse().unwrap()
     }
     fn submit(&self, args: &[&str]) -> i64 {
         self.submit_from("", &self.dir, args)
@@ -701,7 +701,7 @@ fn an_unanswered_submit_can_be_repeated_safely() {
     drop((asked, listener));
     pool.restart_coordinator();
     let printed = client.wait_with_output().unwrap().stdout;
-    assert_eq!(printed, b"job 1\n");
+    assert_eq!(printed, b"1\n");
     let again = pool.send(&serde_json::from_str(&first).unwrap());
     assert_eq!(again["job"], 1);
     assert_eq!(pool.count("true"), 1);
@@ -1260,6 +1260,27 @@ fn a_mistake_in_the_settings_fails_no_job_of_a_running_worker() {
         "request": "r", "needs": {}, "source": null});
     pool.send(&submit);
     pool.wait("end", |p| p.count("outcome = 'completed'") == 1);
+}
+
+#[test]
+fn a_mistake_in_the_arguments_is_named_and_sends_nothing() {
+    let pool = Pool::coordinator(&[], 1);
+    for (args, says) in [
+        (&["statsu"][..], "'status'"),
+        (&["run", "cargo", "test"], "-- <COMMAND>"),
+        (&["run", "--cpus", "4", "--", "true"], "'--cpus'"),
+        (&["run", "--"], "<COMMAND>"),
+        (&["attach", "1", "2"], "'2'"),
+    ] {
+        let (code, shown, said) = result(&mut pool.command(args));
+        assert!(
+            code == 125 && shown.is_empty() && said.contains(says),
+            "{said}"
+        );
+    }
+    let (code, shown, _) = result(&mut pool.command(&["run", "--help"]));
+    assert!(code == 0 && shown.contains("--ram-mb"), "{shown}");
+    assert_eq!(pool.count("true"), 0);
 }
 
 #[test]

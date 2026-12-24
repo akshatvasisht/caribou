@@ -93,7 +93,7 @@ Every machine needs Linux with systemd, and Git 2.41 or newer. To build, you als
 | See machines and jobs, or one job | `caribou status`, `caribou status 12` |
 | Stop a job | `caribou cancel 12` |
 
-`caribou help` lists everything.
+`caribou help` lists the commands, and `caribou help run` its options.
 
 - **Files Git ignores are not sent** unless `--in` names them, and then again with every job. What a new copy of the
   project needs, such as packages, goes in a setup script in `t3.json`. It runs once in each copy, and again when the
