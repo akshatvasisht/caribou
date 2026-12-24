@@ -116,7 +116,7 @@ impl Pool {
             "keep_days": 30, "give_up_after": 3, "give_up_after_lost": 10, "retry_after_seconds": 60, "machine_rest_minutes": 10, "clock_error_seconds": 60,
             "hold_after_minutes": 2, "ram_reserve_mb": 0, "disk_reserve_mb": 0, "load_step_percent": 10, "owner_gone_after_minutes": 1,
             "recent_runs": 5, "spare_memory_percent": 30, "machines": machines, "suspect_after_heartbeats": 4, "hang_seconds": 80,
-            "forget_copy_after_days": 30, "largest_result_mb": 1,
+            "forget_copy_after_days": 30, "largest_result_mb": 1, "saving_percent": 50,
             "default_job": {"cores": 1, "ram_mb": 64, "vram_mb": 0}, "time_scale": scale});
         std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
         let mut pool = Pool {
@@ -884,6 +884,11 @@ fn only_the_attempt_that_finished_gives_results() {
     assert_eq!(std::fs::read_to_string(folder.join("made")).unwrap(), "1\n");
 }
 
+/// The job writes its step number, and waits until told to go on.
+const STEPS: &str = "n=$(cat state/step 2>/dev/null || echo 0); echo began at $n; \
+    if [ $n = 0 ]; then mkdir -p state; echo 7 > state/new; mv state/new state/step; sleep 60; fi; \
+    cp state/step made";
+
 #[test]
 fn a_change_made_just_after_git_looked_is_sent() {
     let pool = Pool::start();
@@ -894,6 +899,58 @@ fn a_change_made_just_after_git_looked_is_sent() {
     std::thread::sleep(Duration::from_millis(1100));
     let said = pool.run_in(&folder, &["--", "cat", "part/file"]).1;
     assert_eq!(said, "new");
+}
+
+#[test]
+fn a_lost_job_continues_from_the_progress_it_saved() {
+    let mut pool = Pool::coordinator(&[json!({}), json!({})], 30);
+    pool.worker(0);
+    let folder = pool.project();
+    std::fs::write(folder.join(".gitignore"), "made\nstate\n").unwrap();
+    let submit = |pool: &Pool| {
+        let args = [
+            "submit", "--resume", "state", "--out", "made", "--", "sh", "-c", STEPS,
+        ];
+        let out = pool.command(&args).current_dir(&folder).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        text.trim().strip_prefix("job ").unwrap().to_string()
+    };
+    let job = submit(&pool);
+    let says = |pool: &Pool, job: &str, what: &str| pool.run(&["status", job]).1.contains(what);
+    pool.wait("a save", |p| says(p, &job, "progress saved"));
+
+    pool.restart_with(json!({}));
+    let old = pool.name(0);
+    systemctl(&["stop", &format!("poolworker-{old}.service")]);
+    pool.worker(1);
+    let join = |joins: &Value| {
+        pool.send(&json!({"do": "join", "worker": old, "joins": joins,
+        "mode": "ownerBusy", "capacity": {"cores": 1, "ram_mb": 100, "local": 1}}))
+    };
+    let joins = join(&json!(0))["joins"].clone();
+    join(&joins);
+
+    let mut late = TcpStream::connect(format!("127.0.0.1:{}", pool.port)).unwrap();
+    let request = json!({"do": "save", "worker": old, "job": job.parse::<u64>().unwrap(),
+        "attempt": 0, "bytes": 4});
+    late.write_all(format!("{request}\nlate").as_bytes())
+        .unwrap();
+    let mut answer = String::new();
+    std::io::Read::read_to_string(&mut late, &mut answer).unwrap();
+    assert!(answer.contains(r#""saved":false"#), "{answer}");
+
+    let end = pool.wait_for(&job, "completed");
+    assert!(end.contains("began at 7"), "{end}");
+    assert!(!end.contains("run_ms"), "{end}");
+    let left = || {
+        std::fs::read_dir(pool.dir.join("data/job-output"))
+            .unwrap()
+            .flatten()
+    };
+    assert!(left().all(|f| f.path().extension().unwrap() == "log"));
+
+    let next = submit(&pool);
+    pool.wait("a fresh start", |p| says(p, &next, "began at 0"));
 }
 
 #[test]

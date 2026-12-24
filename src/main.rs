@@ -3,6 +3,7 @@
 mod access;
 mod code;
 mod coordinator;
+mod progress;
 mod runner;
 mod service;
 mod wire;
@@ -14,8 +15,11 @@ use std::path::Path;
 use wire::{Res, Settings, call};
 
 const USAGE: &str = "usage:
-  pool run [--cores N] [--ram-mb N] [--vram-mb N] [--out PATH] [--on MACHINE] -- COMMAND [ARGS...]
+  pool run [--cores N] [--ram-mb N] [--vram-mb N] [--out PATH] [--resume PATH] [--on MACHINE]
+           -- COMMAND [ARGS...]
                             runs it, shows its output, exits with its code, brings back each --out
+                            --resume: what the command saves as it runs and can continue from. If its
+                            machine is lost, the next one gets the last whole save
   pool attach JOB           follows a job again; stopping run or attach does not stop the job
   pool submit ...           like run, but only prints the job number
   pool status [JOB] [--json]
@@ -53,11 +57,12 @@ fn insist(settings: &Settings, request: &Value) -> Res<Value> {
 fn submit(settings: &Settings, args: &[String]) -> Res<(Value, Value)> {
     let split = args.iter().position(|a| a == "--").ok_or(USAGE)?;
     let mut needs = json!({});
-    let mut out = Vec::new();
+    let (mut out, mut resume) = (Vec::new(), Vec::new());
     let mut machine = Value::Null;
     for pair in args[..split].chunks(2) {
         match pair {
             [flag, path] if flag == "--out" => out.push(path.clone()),
+            [flag, path] if flag == "--resume" => resume.push(path.clone()),
             [flag, name] if flag == "--on" => machine = name.as_str().into(),
             [flag, n] => match NEEDS.iter().find(|(f, _)| f == flag) {
                 Some((_, kind)) => needs[kind] = n.parse::<u64>()?.into(),
@@ -69,7 +74,7 @@ fn submit(settings: &Settings, args: &[String]) -> Res<(Value, Value)> {
     let here = std::env::current_dir()?;
     let project = code::project(&here);
     let key = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
-    let source = code::snapshot(settings, &here, &out)?;
+    let source = code::snapshot(settings, &here, &out, &resume)?;
     if source.is_null() {
         eprintln!("pool: this folder is not in Git, so the command starts in an empty one");
     }

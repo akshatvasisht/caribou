@@ -1,4 +1,5 @@
-use crate::code;
+use crate::code::{self, measure};
+use crate::progress::Progress;
 use crate::wire::{Res, Settings, disk_free_mb, machine_time};
 use serde_json::{Value, json};
 use std::os::unix::process::ExitStatusExt;
@@ -6,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 const SAMPLE: Duration = Duration::from_millis(100);
 /// A broken driver can leave its own tools waiting for ever.
@@ -34,20 +35,6 @@ impl Scope {
     fn memory(&self) -> u64 {
         self.number("memory.stat", "anon") + self.number("memory.stat", "shmem")
     }
-}
-
-/// Bytes in a file or folder, and when any of it last changed.
-fn measure(path: &Path) -> (u64, SystemTime) {
-    let Ok(found) = path.symlink_metadata() else {
-        return (0, UNIX_EPOCH);
-    };
-    let changed = found.modified().unwrap_or(UNIX_EPOCH);
-    if !found.is_dir() {
-        return (found.len(), changed);
-    }
-    let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
-    let parts = entries.map(|e| measure(&e.path()));
-    parts.fold((0, changed), |a, b| (a.0 + b.0, a.1.max(b.1)))
 }
 
 /// False only when NVIDIA's own tool is there and cannot reach the cards.
@@ -98,6 +85,19 @@ impl Runner {
             code::check_out(&self.settings, &self.code, commit)?;
         }
         Ok(())
+    }
+
+    fn progress(&self) -> Option<Progress> {
+        let named = self.job["source"]["resume"].as_array()?.iter();
+        let paths: Vec<String> = named.filter_map(|p| Some(p.as_str()?.into())).collect();
+        (!paths.is_empty()).then(|| Progress {
+            settings: self.settings.clone(),
+            code: self.code.clone(),
+            paths,
+            packed: self.copy.join("progress.tar"),
+            from: json!({"worker": self.job["machine"], "job": self.job["job"],
+                "attempt": self.job["attempt"]}),
+        })
     }
 
     fn command(&self, words: &[&str], folder: &Path) -> Res<ExitStatus> {
@@ -209,6 +209,8 @@ impl Runner {
                 std::thread::sleep(SAMPLE);
             }
         });
+        let progress = self.progress();
+        progress.as_ref().map_or(Ok(()), Progress::clear)?;
         self.fetch()?;
         if let Some(status) = self.set_up()? {
             let killed = scope.number("memory.events", "oom_kill") > 0;
@@ -227,6 +229,13 @@ impl Runner {
             .filter_map(Value::as_str)
             .collect();
 
+        let resumed = progress.as_ref().map_or(Ok(false), Progress::restore)?;
+        if resumed {
+            eprintln!("pool: continuing from the progress saved by an earlier attempt");
+        }
+        if let Some(progress) = progress {
+            std::thread::spawn(move || progress.keep_saving());
+        }
         let started = SystemTime::now();
         let (begun, cpu) = (Instant::now(), scope.number("cpu.stat", "usage_usec"));
         let (busy, total) = machine_time();
@@ -245,7 +254,7 @@ impl Runner {
         let result = self.save_results(started)?;
         Ok(
             json!({"exit": status.code(), "out_of_memory": self.note_memory(killed),
-            "result": result, "run_ms": run_ms, "cpu_ms": cpu_ms,
+            "result": result, "run_ms": (!resumed).then_some(run_ms), "cpu_ms": cpu_ms,
             "peak_mb": peak.load(Ordering::Relaxed).div_ceil(1 << 20),
             "busy_percent": (busy_after - busy) * 100 / (total_after - total).max(1)}),
         )

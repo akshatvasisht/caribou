@@ -5,7 +5,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Enough that a link losing half of everything does not cost a finished job its results.
 const TRIES: usize = 12;
@@ -125,6 +125,20 @@ fn at(folder: &Path) -> Git<'_> {
     }
 }
 
+/// Bytes in a file or folder, and when any of it last changed.
+pub fn measure(path: &Path) -> (u64, SystemTime) {
+    let Ok(found) = path.symlink_metadata() else {
+        return (0, UNIX_EPOCH);
+    };
+    let changed = found.modified().unwrap_or(UNIX_EPOCH);
+    if !found.is_dir() {
+        return (found.len(), changed);
+    }
+    let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
+    let parts = entries.map(|e| measure(&e.path()));
+    parts.fold((0, changed), |a, b| (a.0 + b.0, a.1.max(b.1)))
+}
+
 /// The main Git folder, which every worktree of a project shares.
 pub fn project(folder: &Path) -> String {
     let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
@@ -133,19 +147,19 @@ pub fn project(folder: &Path) -> String {
     found.trim_end_matches("/.git").into()
 }
 
-fn inside(folder: &str, path: &str) -> Res<String> {
+fn inside(folder: &str, path: &str, flag: &str) -> Res<String> {
     let mut parts = Vec::new();
     let whole = Path::new(folder).join(path);
     for part in whole.components() {
         match part {
-            Component::Normal(name) => parts.push(name.to_str().ok_or("--out: not valid text")?),
+            Component::Normal(name) => parts.push(name.to_str().ok_or("a path is not valid text")?),
             Component::CurDir => {}
             Component::ParentDir if parts.pop().is_some() => {}
-            _ => return Err(format!("--out {path}: it must be inside the project").into()),
+            _ => return Err(format!("{flag} {path}: it must be inside the project").into()),
         }
     }
     if parts.is_empty() {
-        return Err(format!("--out {path}: name something inside the project").into());
+        return Err(format!("{flag} {path}: name something inside the project").into());
     }
     Ok(parts.join("/"))
 }
@@ -213,15 +227,23 @@ fn write_tree(top: &Path, index: &Path, list: &Path) -> Res<(String, Vec<String>
 }
 
 /// Sends the project as it is now, with uncommitted changes. Null when it is not in Git.
-pub fn snapshot(settings: &Settings, folder: &Path, out: &[String]) -> Res<Value> {
+pub fn snapshot(
+    settings: &Settings,
+    folder: &Path,
+    out: &[String],
+    resume: &[String],
+) -> Res<Value> {
     let Ok(top) = at(folder).run(&["rev-parse", "--show-toplevel"]) else {
-        if out.is_empty() {
+        if out.is_empty() && resume.is_empty() {
             return Ok(Value::Null);
         }
-        return Err("--out needs a project that is in Git".into());
+        return Err("--out and --resume need a project that is in Git".into());
     };
     let prefix = at(folder).run(&["rev-parse", "--show-prefix"])?;
-    let out: Vec<String> = out.iter().map(|p| inside(&prefix, p)).collect::<Res<_>>()?;
+    let named = |paths: &[String], flag| -> Res<Vec<String>> {
+        paths.iter().map(|p| inside(&prefix, p, flag)).collect()
+    };
+    let (out, resume) = (named(out, "--out")?, named(resume, "--resume")?);
     let top_path = Path::new(&top);
     let (tree, objects) = whole(top_path)?;
     let git = Git {
@@ -235,7 +257,9 @@ pub fn snapshot(settings: &Settings, folder: &Path, out: &[String]) -> Res<Value
     }
     let commit = git.run(&args)?;
     git.send(settings, &commit, "code")?;
-    Ok(json!({"commit": commit, "tree": tree, "top": top, "folder": prefix, "out": out}))
+    Ok(
+        json!({"commit": commit, "tree": tree, "top": top, "folder": prefix, "out": out, "resume": resume}),
+    )
 }
 
 /// Makes `folder` match a snapshot. Ignored files stay: they are the packages and build caches.

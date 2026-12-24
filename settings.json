@@ -5,6 +5,7 @@
   "keep_days": 30,
   "forget_copy_after_days": 30,
   "largest_result_mb": 200,
+  "saving_percent": 10,
   "give_up_after": 3,
   "give_up_after_lost": 10,
   "retry_after_seconds": 60,

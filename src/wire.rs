@@ -194,7 +194,11 @@ pub fn call(settings: &Settings, message: &Value) -> Res<Value> {
         stream.set_read_timeout(Some(HOLD + TIMEOUT))?;
     }
     write_message(&stream, message)?;
-    let reply = read_message(&mut BufReader::new(&stream))?;
+    read_reply(&mut BufReader::new(&stream))
+}
+
+pub fn read_reply(input: &mut impl BufRead) -> Res<Value> {
+    let reply = read_message(input)?;
     match reply["error"].as_str() {
         Some(e) => Err(Refused(e.into()).into()),
         None => Ok(reply),

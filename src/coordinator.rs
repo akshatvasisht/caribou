@@ -1,5 +1,6 @@
 use crate::access::Access;
 use crate::code;
+use crate::progress::Shelf;
 use crate::service::{self, still_alive, tell_systemd};
 use crate::wire::{self, DAY_MS, Fatal, Res, Settings};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
@@ -105,6 +106,7 @@ struct Coordinator {
     full: Arc<AtomicBool>,
     output: PathBuf,
     store: PathBuf,
+    shelf: Shelf,
     kernel: Kernel,
     settings: Settings,
     config: Value,
@@ -250,6 +252,16 @@ impl Coordinator {
         let store = data.join("code.git");
         code::open_store(&store)?;
         let state = saved.map_or(Ok(Value::Null), |s| serde_json::from_str(&s))?;
+        let shelf = Shelf {
+            folder: output.clone(),
+            reserve_mb: settings.num("disk_reserve_mb")?,
+        };
+        let running = items(&state["alloc"]).map(|a| &a["spec"]["id"]);
+        let open: Vec<&Value> = items(&state["queue"])
+            .map(|q| &q["id"])
+            .chain(running)
+            .collect();
+        shelf.tidy(&open)?;
         let mut kernel = Kernel {
             path: settings.path("kernel")?,
             process: None,
@@ -261,6 +273,7 @@ impl Coordinator {
             full: Arc::new(AtomicBool::new(false)),
             output,
             store,
+            shelf,
             kernel,
             settings: settings.clone(),
             config,
@@ -400,6 +413,7 @@ impl Coordinator {
         }
         tx.commit()?;
         self.state = next;
+        items(&reply["closed"]).for_each(|job| self.shelf.forget(job));
         Ok(changed)
     }
 
@@ -540,13 +554,14 @@ impl Coordinator {
     }
 
     /// How long the last completed runs of the same command in the same project took, sorted, for
-    /// each machine where the command itself ended.
+    /// each machine where the command itself ended. One that continued from saved progress has no time.
     fn runs_like(&self, job: i64) -> Res<HashMap<i64, Vec<u64>>> {
         let most = self.settings.num("recent_runs")?;
         let mut query = self.db.prepare(
             "SELECT machine, how = 'completed', run_ms FROM (SELECT id FROM jobs WHERE (project, command) =
                (SELECT project, command FROM jobs WHERE id = ?1) ORDER BY id DESC LIMIT ?2)
-             JOIN attempts ON job = id WHERE fault = 'job' ORDER BY job DESC",
+             JOIN attempts ON job = id WHERE fault = 'job' AND (how <> 'completed' OR run_ms IS NOT NULL)
+             ORDER BY job DESC",
         )?;
         let limit = most * 2 * items(&self.state["nodes"]).count() as u64;
         let mut runs: HashMap<i64, Vec<u64>> = HashMap::new();
@@ -604,16 +619,18 @@ impl Coordinator {
         })
     }
 
+    fn has_now(&self, node: i64, request: &Value) -> bool {
+        self.on(node)
+            .any(|(spec, _)| spec["id"] == request["job"] && spec["attempts"] == request["attempt"])
+    }
+
     /// Whether the attempt in a request is or was this machine's.
     fn has(&self, node: i64, request: &Value) -> Res<bool> {
         let (job, attempt) = (&request["job"], &request["attempt"]);
-        let now = self
-            .on(node)
-            .any(|(spec, _)| spec["id"] == *job && spec["attempts"] == *attempt);
         let before = "SELECT EXISTS (SELECT 1 FROM attempts
             WHERE job = ?1 AND attempt = ?2 AND machine = ?3)";
         let ended = params![job.as_i64(), attempt.as_i64(), node];
-        Ok(now || self.db.query_row(before, ended, |r| r.get(0))?)
+        Ok(self.has_now(node, request) || self.db.query_row(before, ended, |r| r.get(0))?)
     }
 
     /// A join delayed by the network must not take back jobs the worker has started since.
@@ -700,6 +717,15 @@ impl Coordinator {
                     }
                 }
                 return Ok(json!({}));
+            }
+            "save" => {
+                let node = self.node(&request["worker"])?.unwrap_or(0);
+                let current = self.has_now(node, request);
+                if current {
+                    let part = request["part"].as_str().ok_or("part missing")?;
+                    self.shelf.keep(&request["job"], part.as_ref())?;
+                }
+                return Ok(json!({"saved": current}));
             }
             "status" => return self.status(request),
             "delivered" => {
@@ -1000,7 +1026,7 @@ impl Coordinator {
 fn serve(
     stream: TcpStream,
     access: &Access,
-    store: &Path,
+    (store, shelf): (&Path, &Shelf),
     full: &AtomicBool,
     queue: Sender<(Value, Sender<Value>)>,
 ) -> Res<()> {
@@ -1010,7 +1036,7 @@ fn serve(
         println!("a caller got no answer: {e}");
     })?;
     let mut input = BufReader::new(stream.try_clone()?);
-    let request = wire::read_message(&mut input)?;
+    let mut request = wire::read_message(&mut input)?;
     if let Some(why) = access.refusal(&caller, &request) {
         return wire::write_message(&stream, &json!({"error": why}));
     }
@@ -1021,9 +1047,22 @@ fn serve(
         }
         return code::serve(store, service, input);
     }
+    if request["do"] == "load" {
+        return shelf.send(&request, &stream);
+    }
+    let mut part = None;
+    if request["do"] == "save" {
+        let received = shelf.receive(&request, &mut input)?;
+        request["part"] = received.to_str().ok_or("data folder name")?.into();
+        part = Some(received);
+    }
     let (sender, reply) = mpsc::channel();
     queue.send((request, sender))?;
-    wire::write_message(&stream, &reply.recv()?)
+    let reply = reply.recv()?;
+    if let Some(part) = part {
+        let _ = std::fs::remove_file(part);
+    }
+    wire::write_message(&stream, &reply)
 }
 
 fn is_fatal(e: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
@@ -1087,12 +1126,13 @@ pub fn run(settings: &Settings) -> Res<()> {
     let mut coordinator = Coordinator::open(settings)?;
     let (sender, requests) = mpsc::channel();
     let (store, full) = (coordinator.store.clone(), coordinator.full.clone());
+    let shelf = coordinator.shelf.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let (queue, store, full) = (sender.clone(), store.clone(), full.clone());
-            let access = access.clone();
+            let (access, shelf) = (access.clone(), shelf.clone());
             std::thread::spawn(move || {
-                let _ = serve(stream, &access, &store, &full, queue);
+                let _ = serve(stream, &access, (&store, &shelf), &full, queue);
             });
         }
     });
