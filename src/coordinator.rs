@@ -11,7 +11,7 @@ use crate::protocol::{
     Accepted, Amounts, Assigned, Attempt, Cancel, Cancelled, Config, Delivered, Done, Ended,
     Follow, Followed, Forget, Git, Heard, InPool, Job, Join, Joined, Machine, Measured, Mode, News,
     Order, Outcome, Output, Renew, Request, Save, Saved, Shown, Status, Stored, Submit, Submitted,
-    Usage,
+    Usage, fill_in,
 };
 use crate::service::{self, still_alive, tell_systemd};
 use crate::tool;
@@ -90,11 +90,16 @@ fn ended_by(event: &Event, ended: &Alloc) -> bool {
     }
 }
 
+fn command_of(saved: &str, part: Option<u32>) -> Res<Vec<String>> {
+    let words: Vec<String> = serde_json::from_str(saved)?;
+    Ok(words.iter().map(|word| fill_in(word, part)).collect())
+}
+
 fn save_job(tx: &Transaction, now: u64, id: i64, job: &Submit, only: Option<i64>) -> Res<()> {
     let source = job.source.as_ref().map(serde_json::to_string).transpose()?;
     tx.execute(
-        "INSERT INTO jobs (id, request, submitter, project, command, source, submitted, machine, tree, paths)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO jobs (id, request, submitter, project, command, source, submitted, machine, tree, paths, part)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             id,
             job.request,
@@ -105,7 +110,8 @@ fn save_job(tx: &Transaction, now: u64, id: i64, job: &Submit, only: Option<i64>
             now as i64,
             only,
             job.source.as_ref().map(|s| &s.tree),
-            serde_json::to_string(&job.needs.paths)?
+            serde_json::to_string(&job.needs.paths)?,
+            job.part
         ],
     )?;
     Ok(())
@@ -411,6 +417,7 @@ impl Coordinator {
         let mut query = self.db.prepare(
             "SELECT attempts.machine FROM jobs AS this JOIN jobs AS other
                ON other.tree = this.tree AND other.command = this.command AND other.project = this.project
+                 AND other.part IS this.part
              JOIN attempts ON job = other.id WHERE this.id = ?1 GROUP BY attempts.machine
              HAVING max(how = 'failed') AND NOT max(how = 'completed')",
         )?;
@@ -426,7 +433,7 @@ impl Coordinator {
                WHERE machine = nodes.id AND how = 'completed')
              AND (fault = 'unknown' OR (how = 'failed' AND EXISTS (SELECT 1 FROM jobs AS this
                JOIN jobs AS other ON other.tree = this.tree AND other.command = this.command
-                 AND other.project = this.project
+                 AND other.project = this.project AND other.part IS this.part
                JOIN attempts AS good ON good.job = other.id
                WHERE this.id = bad.job AND good.how = 'completed')))
              GROUP BY nodes.id",
@@ -733,15 +740,16 @@ impl Coordinator {
         let mut orders = Vec::new();
         for alloc in self.on(Some(node)) {
             let (job, attempt) = alloc.attempt();
-            let (command, project, source): (String, String, Option<String>) = self.db.query_row(
-                "SELECT command, project, source FROM jobs WHERE id = ?1",
-                [job],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
+            let (command, part, project, source): (String, _, String, Option<String>) =
+                self.db.query_row(
+                    "SELECT command, part, project, source FROM jobs WHERE id = ?1",
+                    [job],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
             orders.push(Order {
                 job,
                 attempt,
-                command: serde_json::from_str(&command)?,
+                command: command_of(&command, part)?,
                 project,
                 source: source.map(|s| serde_json::from_str(&s)).transpose()?,
                 booked: alloc.parts[0].demand.clone(),
@@ -916,7 +924,7 @@ impl Coordinator {
             "SELECT id, request, command, outcome,
                (SELECT count(*) FROM attempts WHERE job = id AND fault = 'unknown'), submitter, project, source, result, delivered,
                (SELECT name FROM nodes WHERE nodes.id = attempts.machine), attempts.attempt, attempts.exit,
-               how, run_ms, peak_mb, jobs.machine, paths, placed
+               how, run_ms, peak_mb, jobs.machine, paths, placed, part
              FROM jobs LEFT JOIN attempts ON job = id AND attempt =
                (SELECT max(attempt) FROM attempts WHERE job = id)
              WHERE ?1 = id OR (?1 IS NULL AND (closed IS NULL OR id IN
@@ -932,7 +940,7 @@ impl Coordinator {
             let mut job = Job {
                 job: id,
                 key: row.get(1)?,
-                command: serde_json::from_str(&command)?,
+                command: command_of(&command, row.get(19)?)?,
                 closed: outcome.is_some(),
                 state: outcome.unwrap_or_default(),
                 fails: row.get(4)?,

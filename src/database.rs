@@ -10,7 +10,7 @@ const SCHEMA: &str = "
   CREATE TABLE IF NOT EXISTS nodes (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
     joins INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, request TEXT UNIQUE NOT NULL,
-    submitter TEXT NOT NULL, project TEXT NOT NULL, command TEXT NOT NULL, source TEXT, tree TEXT,
+    submitter TEXT NOT NULL, project TEXT NOT NULL, command TEXT NOT NULL, part INTEGER, source TEXT, tree TEXT,
     submitted INTEGER NOT NULL, placed INTEGER, outcome TEXT, closed INTEGER,
     machine INTEGER, paths TEXT NOT NULL DEFAULT '[]', result TEXT, delivered INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS attempts (job INTEGER NOT NULL, attempt INTEGER NOT NULL,

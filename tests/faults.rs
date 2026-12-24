@@ -880,6 +880,34 @@ fn run_sends_the_code_as_it_is_and_brings_results_back() {
 }
 
 #[test]
+fn a_command_in_parts_runs_once_for_each() {
+    let pool = Pool::with(json!({"cores": 2}));
+    let folder = pool.project();
+    let parts = |out: &str, script: &str| {
+        let args = ["--parts", "3", "--out", out, "--", "sh", "-c", script];
+        pool.run_in(&folder, &args)
+    };
+    let script = "mkdir -p made; echo part {part}; echo {part} > made/{part}
+        echo same > made/same; exit $(({part} % 3 * 2))";
+    let (code, shown, said) = parts("made", script);
+    assert_eq!((code, &*shown), (4, "part 1\npart 2\npart 3\n"), "{said}");
+    for part in ["1", "2", "3"] {
+        assert_eq!(read(folder.join("made").join(part)).trim(), part);
+    }
+    assert_eq!(parts("cache-{part}", "echo {part} > cache-{part}").0, 0);
+    assert_eq!(read(folder.join("cache-3")), "3\n");
+
+    let (code, _, said) = parts("made", "mkdir -p made; echo {part} > made/name");
+    assert!(
+        code == 125 && said.contains("different made/name"),
+        "{said}"
+    );
+    assert_eq!(read(folder.join("made/name")), "1\n");
+    let (code, _, said) = parts("made", "true");
+    assert!(code == 125 && said.contains("needs {part}"), "{said}");
+}
+
+#[test]
 fn ordinary_projects_of_every_shape_arrive() {
     use std::os::unix::ffi::OsStrExt;
     let pool = Pool::start();
@@ -1945,11 +1973,11 @@ fn code_that_went_wrong_on_one_machine_is_tried_on_another() {
     pool.pretend(0, 4);
     pool.pretend(1, 4);
     pool.is_loaded(1, 90, 8000, 90000);
-    let run = |tree: &str, exit: u32| {
+    let run_part = |tree: &str, exit: u32, part: Option<u32>| {
         let source =
             json!({"tree": tree, "commit": "", "top": "", "folder": "", "out": [], "resume": []});
         let submit = json!({"do": "submit", "command": ["test"], "submitter": "a", "project": "p",
-            "request": format!("{tree}{exit}"), "needs": {}, "source": source});
+            "request": format!("{tree}{exit}"), "part": part, "needs": {}, "source": source});
         let job = pool.send(&submit)["job"].as_i64().unwrap();
         assert_eq!(pool.send(&submit)["job"], job, "sent twice, run twice");
         let worker = pool.placed(job).unwrap();
@@ -1957,6 +1985,10 @@ fn code_that_went_wrong_on_one_machine_is_tried_on_another() {
         pool.tell("ended", worker, report);
         worker
     };
+    let run = |tree: &str, exit: u32| run_part(tree, exit, None);
+    assert_eq!(run_part("parts", 1, Some(1)), 0);
+    let next = run_part("parts", 0, Some(2));
+    assert_eq!(next, 0, "one part's error was held against the machine");
     for tree in ["a", "b", "c"] {
         assert_eq!(run(tree, 1), 0);
         assert!(!pool.run(&["status"]).1.contains("avoided"));

@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+pub const PART: &str = "{part}";
+
 /// A job's number, then the attempt's.
 pub type Attempt = (i64, i64);
 
@@ -103,11 +105,20 @@ pub struct Source {
     pub resume: Vec<String>,
 }
 
+/// Parts are saved with the same command, so that they learn from each other's runs.
+pub fn fill_in(text: &str, part: Option<u32>) -> String {
+    match part {
+        Some(part) => text.replace(PART, &part.to_string()),
+        None => text.into(),
+    }
+}
+
 /// The key makes a repeated request the same job, so it cannot run twice.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Submit {
     pub request: String,
     pub command: Vec<String>,
+    pub part: Option<u32>,
     pub needs: Needs,
     pub submitter: String,
     pub project: String,

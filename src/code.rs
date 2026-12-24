@@ -1,9 +1,9 @@
 use crate::folder;
 use crate::machine::measure;
-use crate::protocol::{self, Request, Source, Status};
+use crate::protocol::{self, PART, Request, Source, Status};
 use crate::wire::{self, MB, Refused, Res, SETTINGS_VARIABLE, STALLED, Settings};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{File, Metadata};
 use std::io::{BufReader, Read, Write};
@@ -495,11 +495,36 @@ pub fn top(folder: &Path) -> Res<PathBuf> {
     Ok(top.into())
 }
 
+/// The files brought back so far, by path, as Git lists them.
+pub type Brought = HashMap<Vec<u8>, Vec<u8>>;
+
+/// Each part of a job has its own results, and the last to come back must not silently replace the others.
+fn check_parts_agree(git: &Git, commit: &str, out: &[&String], before: &mut Brought) -> Res<()> {
+    let mut args = vec!["--literal-pathspecs", "ls-tree", "-r", "-z", commit, "--"];
+    args.extend(out.iter().map(|path| path.as_str()));
+    for line in git.bytes(&args)?.split(|b| *b == 0) {
+        let mut halves = line.splitn(2, |b| *b == b'\t');
+        let (Some(content), Some(path)) = (halves.next(), halves.next()) else {
+            continue;
+        };
+        let other = before.insert(path.into(), content.into());
+        if other.is_some_and(|other| other != content) {
+            let path = String::from_utf8_lossy(path);
+            return Err(format!(
+                "another part brought back a different {path}: put {PART} in its name"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 pub fn bring_back<'a>(
     settings: &Settings,
     top: &Path,
     commit: &str,
     source: &'a Source,
+    before: &mut Brought,
 ) -> Res<Vec<&'a String>> {
     let args = [
         "rev-parse",
@@ -522,6 +547,7 @@ pub fn bring_back<'a>(
     if there.is_empty() {
         return Ok(there);
     }
+    check_parts_agree(&git, commit, &there, before)?;
     let from = format!("--source={commit}");
     let mut restore = vec!["restore", &from, "--worktree", "--overlay", "--"];
     restore.extend(there.iter().map(|path| path.as_str()));

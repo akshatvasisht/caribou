@@ -15,28 +15,32 @@ mod tool;
 mod wire;
 mod worker;
 
+use code::Brought;
 use protocol::{
-    Amounts, Cancel, Delivered, Follow, Followed, Forget, Job, Machine, Needs, Status, Submit,
-    Submitted,
+    Amounts, Cancel, Delivered, Follow, Followed, Forget, Job, Machine, Needs, PART, Status,
+    Submit, Submitted, fill_in,
 };
 use std::ffi::OsString;
 use std::io::Write;
+use std::num::NonZeroU32;
 use wire::{NOT_THE_COMMAND, Res, Settings, call, insist};
 
 const USAGE: &str = "usage:
   caribou run [--cores N] [--ram-mb N] [--vram-mb N] [--in PATH] [--out PATH] [--resume PATH]
-            [--on MACHINE] -- COMMAND [ARGS...]
+            [--on MACHINE] [--parts N] -- COMMAND [ARGS...]
                              runs it, shows its output, exits with its code, brings back each --out
                              --in: what the command reads that Git does not have. A path in the
                              project is sent. For one outside it, only machines that have it are used
                              --resume: what the command saves as it runs and can continue from. If its
                              machine is lost, the next one gets the last whole save
+                             --parts: runs it N times, each where it fits best. {part} in COMMAND and
+                             in --out becomes 1 to N. The exit code is the worst one
                              exit code 125: the command did not run to its own end, for the reason
                              shown, such as too little memory, a failed setup or a cancel
   caribou attach JOB           follows a job again; stopping run or attach does not stop the job
   caribou submit ...           like run, but only prints the job number
   caribou status [JOB] [--json]
-  caribou cancel JOB
+  caribou cancel JOB...
   caribou forget MACHINE       takes a machine that is gone out of the pool; its worker can join again
   caribou coordinator          starts it in the background, and restarts it if it dies or hangs
   caribou worker NAME          the same, on each machine that runs jobs";
@@ -46,17 +50,22 @@ fn job_id(text: Option<&String>) -> Res<i64> {
         .ok_or("expected a job number".into())
 }
 
-fn submit(settings: &Settings, args: &[String]) -> Res<(i64, String)> {
+/// The number of each job, and the key that proves it is the one that was sent.
+fn submit(settings: &Settings, args: &[String]) -> Res<Vec<(i64, String)>> {
     let split = args.iter().position(|a| a == "--").ok_or(USAGE)?;
     let mut needs = Needs::default();
     let (mut reads, mut out, mut resume) = (Vec::new(), Vec::new(), Vec::new());
-    let mut machine = None;
+    let (mut machine, mut parts) = (None, None);
     for pair in args[..split].chunks(2) {
         match pair {
             [flag, path] if flag == "--in" => reads.push(path.clone()),
             [flag, path] if flag == "--out" => out.push(path.clone()),
             [flag, path] if flag == "--resume" => resume.push(path.clone()),
             [flag, name] if flag == "--on" => machine = Some(name.clone()),
+            [flag, n] if flag == "--parts" => {
+                let number: Result<NonZeroU32, _> = n.parse();
+                parts = Some(number.map_err(|_| format!("--parts {n}: not a number above 0"))?);
+            }
             [flag, n] => {
                 let need = match flag.as_str() {
                     "--cores" => &mut needs.cores,
@@ -70,6 +79,12 @@ fn submit(settings: &Settings, args: &[String]) -> Res<(i64, String)> {
             last => return Err(format!("nothing follows {}\n{USAGE}", last.join(" ")).into()),
         }
     }
+    let command = args[split + 1..].to_vec();
+    if parts.is_some() && !command.iter().any(|word| word.contains(PART)) {
+        return Err(
+            format!("--parts needs {PART} in the command, or each part does it all").into(),
+        );
+    }
     let here = std::env::current_dir()?;
     let project = code::project(&here);
     let key = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
@@ -80,18 +95,33 @@ fn submit(settings: &Settings, args: &[String]) -> Res<(i64, String)> {
     }
     let request = Submit {
         request: key.trim().into(),
-        command: args[split + 1..].to_vec(),
+        command,
+        part: None,
         needs,
         submitter: std::env::var("T3CODE_THREAD_ID").unwrap_or(project.clone()),
         project,
         source,
         on: machine,
     };
-    let Submitted { job } = insist(settings, || call(settings, &request))?;
-    Ok((job, request.request))
+    let send = |part: Option<u32>| {
+        let mut request = request.clone();
+        if let Some(part) = part {
+            request.request += &format!("-{part}");
+        }
+        for path in request.source.iter_mut().flat_map(|s| &mut s.out) {
+            *path = fill_in(path, part);
+        }
+        request.part = part;
+        let Submitted { job } = insist(settings, || call(settings, &request))?;
+        Ok((job, request.request))
+    };
+    match parts {
+        Some(parts) => (1..=parts.get()).map(|part| send(Some(part))).collect(),
+        None => Ok(vec![send(None)?]),
+    }
 }
 
-fn bring_back(settings: &Settings, job: &Job) -> Res<()> {
+fn bring_back(settings: &Settings, job: &Job, before: &mut Brought) -> Res<()> {
     let (Some(commit), Some(source)) = (&job.result, &job.source) else {
         return Ok(());
     };
@@ -111,7 +141,7 @@ fn bring_back(settings: &Settings, job: &Job) -> Res<()> {
         }
         top = code::top(&here)?;
     }
-    let brought = code::bring_back(settings, &top, commit, source)?;
+    let brought = code::bring_back(settings, &top, commit, source, before)?;
     insist(settings, || call(settings, &Delivered { job: job.job }))?;
     for path in brought {
         eprintln!("caribou: brought back {}", top.join(path).display());
@@ -119,7 +149,27 @@ fn bring_back(settings: &Settings, job: &Job) -> Res<()> {
     Ok(())
 }
 
-fn attach(settings: &Settings, id: i64, key: Option<String>) -> Res<i32> {
+fn run(settings: &Settings, args: &[String]) -> Res<i32> {
+    let jobs = submit(settings, args)?;
+    for (job, _) in &jobs {
+        eprintln!("caribou: job {job}, to follow it again: caribou attach {job}");
+    }
+    let (mut before, mut worst) = (Brought::new(), 0);
+    let several = jobs.len() > 1;
+    for (job, key) in jobs {
+        if several {
+            eprintln!("caribou: output of job {job}");
+        }
+        let code = attach(settings, job, Some(key), &mut before).unwrap_or_else(|e| {
+            eprintln!("caribou: {e}");
+            NOT_THE_COMMAND
+        });
+        worst = std::cmp::max_by_key(worst, code, |code| (*code == NOT_THE_COMMAND, *code));
+    }
+    Ok(worst)
+}
+
+fn attach(settings: &Settings, id: i64, key: Option<String>, before: &mut Brought) -> Res<i32> {
     let mut seen = Follow {
         job: id,
         key,
@@ -144,7 +194,7 @@ fn attach(settings: &Settings, id: i64, key: Option<String>) -> Res<i32> {
         shown.write_all(&wire::text_to_bytes(&text))?;
         shown.flush()?;
         if job.closed && text.is_empty() {
-            bring_back(settings, &job)?;
+            bring_back(settings, &job, before)?;
             if job.state != "completed" {
                 eprintln!("caribou: job {id} {}", job.state);
             }
@@ -161,6 +211,19 @@ fn attach(settings: &Settings, id: i64, key: Option<String>) -> Res<i32> {
             state: Some(job.state),
         };
     }
+}
+
+fn cancel(settings: &Settings, job: i64) -> Res<()> {
+    let done = call(settings, &Cancel { job })?.cancelled;
+    println!(
+        "job {job}: {}",
+        if done {
+            "cancelled; its machine is told to stop it"
+        } else {
+            "nothing to cancel"
+        }
+    );
+    Ok(())
 }
 
 fn show_machine(out: &mut impl Write, machine: &Machine) -> Res<()> {
@@ -268,14 +331,12 @@ fn main() {
         return;
     }
     let result = Settings::load().and_then(|settings| match args.first().map(String::as_str) {
-        Some("run") => {
-            let (job, key) = submit(&settings, &args[1..])?;
-            eprintln!("caribou: job {job}, to follow it again: caribou attach {job}");
-            attach(&settings, job, Some(key))
-        }
-        Some("attach") => attach(&settings, job_id(args.get(1))?, None),
+        Some("run") => run(&settings, &args[1..]),
+        Some("attach") => attach(&settings, job_id(args.get(1))?, None, &mut Brought::new()),
         Some("submit") => {
-            println!("job {}", submit(&settings, &args[1..])?.0);
+            for (job, _) in submit(&settings, &args[1..])? {
+                println!("job {job}");
+            }
             Ok(0)
         }
         Some("git") => code::connect(&settings, args.get(1).map_or("", String::as_str)).map(|_| 0),
@@ -285,16 +346,14 @@ fn main() {
         },
         Some("status") => status(&settings, &args[1..]).map(|_| 0),
         Some("cancel") => {
-            let job = job_id(args.get(1))?;
-            let done = call(&settings, &Cancel { job })?.cancelled;
-            println!(
-                "{}",
-                if done {
-                    "cancelled; its machine is told to stop it"
-                } else {
-                    "nothing to cancel"
-                }
-            );
+            let jobs = args[1..].iter().map(|job| job_id(Some(job)));
+            let jobs = jobs.collect::<Res<Vec<i64>>>()?;
+            if jobs.is_empty() {
+                return Err(USAGE.into());
+            }
+            for job in jobs {
+                cancel(&settings, job)?;
+            }
             Ok(0)
         }
         Some("forget") => {

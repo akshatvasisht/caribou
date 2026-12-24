@@ -21,6 +21,10 @@ output. Run quick commands, and ones that change this machine or need its runnin
   run again with a higher `--ram-mb`.
 - **Stopping `caribou run` does not stop the job.** Use `caribou attach JOB` to follow it again, not a second `run`,
   or `caribou cancel JOB` to stop it.
+- **Work that divides into independent parts,** such as a slow test suite, runs on several machines at once:
+  `caribou run --parts 4 --out report -- pytest --splits 4 --group {part} --junitxml=report/{part}.xml`. The command
+  must do only its share, and each result needs `{part}` in its name. Not worth it for parts of a few seconds. To
+  run one part again, write its number and leave out `--parts`.
 - **Long jobs that save their progress:** add `--resume PATH`. The command must continue from that path if it
   exists, and write each save under another name before renaming it.
 

@@ -88,6 +88,7 @@ Every machine needs Linux with systemd, and Git 2.41 or newer. To build, you als
 | Use a dataset that some machines have | `caribou run --in /data/images -- ./train.sh` |
 | Book GPU memory | `caribou run --vram-mb 8000 -- ./train.sh` |
 | Continue if the machine is lost | `caribou run --resume ckpt -- ./train.sh` |
+| Run a test suite in four parts at once | `caribou run --parts 4 -- pytest --splits 4 --group {part}` |
 | Follow a job again | `caribou attach 12` |
 | See machines and jobs, or one job | `caribou status`, `caribou status 12` |
 | Stop a job | `caribou cancel 12` |
