@@ -1,4 +1,4 @@
--------------------------------- MODULE Dhole --------------------------------
+-------------------------------- MODULE Caribou --------------------------------
 (***************************************************************************)
 (* What the Lean kernel cannot see: machines and the coordinator are       *)
 (* separate, learn things late, and die at any moment.                     *)

@@ -66,7 +66,7 @@ impl Runner {
             return Ok(std::fs::create_dir_all(&self.code)?);
         };
         if let Err(e) = code::check_out(&self.settings, &self.code, commit) {
-            eprintln!("dhole: starting this copy afresh: {e}");
+            eprintln!("caribou: starting this copy afresh: {e}");
             let _ = std::fs::remove_file(self.copy.join("ready"));
             self.empty()?;
             code::check_out(&self.settings, &self.code, commit)?;
@@ -97,7 +97,7 @@ impl Runner {
             .stdin(Stdio::null())
             .status();
         status.or_else(|e| {
-            eprintln!("dhole: {program}: {e}");
+            eprintln!("caribou: {program}: {e}");
             let missing = e.kind() == std::io::ErrorKind::NotFound;
             Ok(ExitStatus::from_raw(
                 (if missing { NOT_FOUND } else { NOT_RUNNABLE }) << 8,
@@ -113,7 +113,7 @@ impl Runner {
         let script = match code::setup_script(&self.code) {
             Ok(script) => script,
             Err(e) => {
-                eprintln!("dhole: {e}");
+                eprintln!("caribou: {e}");
                 return Ok(Some(ExitStatus::from_raw(NOT_THE_COMMAND << 8)));
             }
         };
@@ -121,7 +121,7 @@ impl Runner {
             let status = self.command(&["sh", "-c", &script], &self.code)?;
             if !status.success() {
                 eprintln!(
-                    "dhole: the setup script in t3.json failed ({status}), so the command did not run"
+                    "caribou: the setup script in t3.json failed ({status}), so the command did not run"
                 );
                 return Ok(Some(ExitStatus::from_raw(NOT_THE_COMMAND << 8)));
             }
@@ -136,7 +136,7 @@ impl Runner {
         paths.retain(|path| {
             let made = self.code.join(path).symlink_metadata().is_ok();
             if !made {
-                eprintln!("dhole: --out {path}: the command did not make it");
+                eprintln!("caribou: --out {path}: the command did not make it");
             }
             made
         });
@@ -147,12 +147,12 @@ impl Runner {
         for path in &paths {
             let full = self.code.join(path);
             if full.is_dir() && folder::entries(&full).is_ok_and(|e| e.is_empty()) {
-                eprintln!("dhole: --out {path}: an empty folder, which is not brought back");
+                eprintln!("caribou: --out {path}: an empty folder, which is not brought back");
             }
             let (bytes, changed) = measure(&full);
             total += bytes;
             if changed + SAMPLE < begun {
-                eprintln!("dhole: --out {path}: the command left it as an earlier job made it");
+                eprintln!("caribou: --out {path}: the command left it as an earlier job made it");
             }
         }
         let why = if total / MB < self.settings.largest_result_mb {
@@ -171,7 +171,7 @@ impl Runner {
         }
         let machine = self.text("machine")?;
         eprintln!(
-            "dhole: {why}, so it stays on {machine} in {}",
+            "caribou: {why}, so it stays on {machine} in {}",
             kept.display()
         );
         Ok(None)
@@ -187,7 +187,7 @@ impl Runner {
         } else {
             return Ok(None);
         };
-        eprintln!("dhole: {why}, so this attempt does not count");
+        eprintln!("caribou: {why}, so this attempt does not count");
         Ok(Some(json!({"why": why})))
     }
 
@@ -224,7 +224,7 @@ impl Runner {
         std::fs::create_dir_all(&folder)?;
         let resumed = progress.as_ref().map_or(Ok(false), Progress::restore)?;
         if resumed {
-            eprintln!("dhole: continuing from the progress saved by an earlier attempt");
+            eprintln!("caribou: continuing from the progress saved by an earlier attempt");
         }
         if let Some(progress) = progress {
             std::thread::spawn(move || progress.keep_saving());
@@ -245,7 +245,7 @@ impl Runner {
             return Ok(blame);
         }
         let result = self.save_results(started).unwrap_or_else(|e| {
-            eprintln!("dhole: the results are lost: {e}");
+            eprintln!("caribou: the results are lost: {e}");
             None
         });
         Ok(
@@ -259,7 +259,7 @@ impl Runner {
     fn note_memory(&self, killed: bool) -> bool {
         if killed {
             let booked = &self.job["booked"]["ram_mb"];
-            eprintln!("dhole: stopped for using more memory than it booked ({booked} MB)");
+            eprintln!("caribou: stopped for using more memory than it booked ({booked} MB)");
         }
         killed
     }
@@ -277,7 +277,7 @@ pub fn run(settings: &Settings, order: &Path, report: &Path) -> Res<()> {
     };
     let done = runner
         .run()
-        .inspect_err(|_| eprintln!("dhole: this attempt could not finish"))?;
+        .inspect_err(|_| eprintln!("caribou: this attempt could not finish"))?;
     let partial = report.with_extension("partial");
     std::fs::write(&partial, done.to_string())?;
     Ok(std::fs::rename(partial, report)?)

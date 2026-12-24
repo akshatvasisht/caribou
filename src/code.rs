@@ -26,8 +26,8 @@ impl Git<'_> {
         command.arg("-C").arg(self.folder);
         command.args(args);
         for who in ["AUTHOR", "COMMITTER"] {
-            command.env(format!("GIT_{who}_NAME"), "dhole");
-            command.env(format!("GIT_{who}_EMAIL"), "dhole");
+            command.env(format!("GIT_{who}_NAME"), "caribou");
+            command.env(format!("GIT_{who}_EMAIL"), "caribou");
         }
         if let Some(index) = self.index {
             command.env("GIT_INDEX_FILE", index);
@@ -150,7 +150,7 @@ fn whole(top: &Path) -> Res<(String, String)> {
     let args = ["rev-parse", "--path-format=absolute", "--git-path"];
     let place = |name| at(top).run(&[&args[..], &[name]].concat());
     let index = PathBuf::from(place("index")?);
-    let copy = index.with_file_name(format!("dhole-index-{}", std::process::id()));
+    let copy = index.with_file_name(format!("caribou-index-{}", std::process::id()));
     if index.exists() {
         std::fs::copy(&index, &copy)?;
         File::open(&copy)?.set_modified(index.metadata()?.modified()?)?;
@@ -258,7 +258,7 @@ pub fn snapshot(
         borrowed: &objects,
         ..at(top_path)
     };
-    let mut args = vec!["commit-tree", &tree, "-m", "dhole"];
+    let mut args = vec!["commit-tree", &tree, "-m", "caribou"];
     let head = git.run(&["rev-parse", "--quiet", "--verify", "HEAD"]);
     let shallow = git.run(&["rev-parse", "--is-shallow-repository"])? == "true";
     if let Ok(head) = &head
@@ -296,7 +296,7 @@ fn exact(git: &Git, args: &[&str]) -> Res<String> {
 }
 
 pub fn send_results(settings: &Settings, folder: &Path, paths: &[&str]) -> Res<String> {
-    let index = folder.join(".git/dhole-index");
+    let index = folder.join(".git/caribou-index");
     let _ = std::fs::remove_file(&index);
     let git = Git {
         folder,
@@ -310,7 +310,7 @@ pub fn send_results(settings: &Settings, folder: &Path, paths: &[&str]) -> Res<S
         return Err("they hold a Git repository of their own".into());
     }
     let tree = git.run(&["write-tree"])?;
-    let commit = git.run(&["commit-tree", &tree, "-m", "dhole"])?;
+    let commit = git.run(&["commit-tree", &tree, "-m", "caribou"])?;
     git.send(settings, &commit, "results")?;
     Ok(commit)
 }
@@ -354,7 +354,7 @@ pub fn bring_back<'a>(
         "rev-parse",
         "--path-format=absolute",
         "--git-path",
-        "dhole-results",
+        "caribou-results",
     ];
     let index = PathBuf::from(format!("{}-{}", at(top).run(&args)?, std::process::id()));
     let git = Git {

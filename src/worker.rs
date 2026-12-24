@@ -109,12 +109,12 @@ fn listen_for_news(settings: Settings, name: String, news: Arc<AtomicBool>) {
 }
 
 fn worker_unit(name: &str) -> String {
-    format!("dholeworker-{name}.service")
+    format!("caribouworker-{name}.service")
 }
 
 impl Worker {
     fn unit(&self, (job, attempt): Attempt) -> String {
-        format!("dhole-{}-{job}-{attempt}.scope", self.name)
+        format!("caribou-{}-{job}-{attempt}.scope", self.name)
     }
     fn file(&self, (job, attempt): Attempt, kind: &str) -> PathBuf {
         self.dir.join(format!("attempts/{job}-{attempt}.{kind}"))
@@ -309,8 +309,8 @@ impl Worker {
             .arg("job")
             .arg(self.file(attempt, "order"))
             .arg(self.file(attempt, "report"))
-            .env("DHOLE_JOB", attempt.0.to_string())
-            .env("DHOLE_ATTEMPT", attempt.1.to_string())
+            .env("CARIBOU_JOB", attempt.0.to_string())
+            .env("CARIBOU_ATTEMPT", attempt.1.to_string())
             .stdin(Stdio::null())
             .stdout(input.try_clone()?)
             .stderr(input)
@@ -430,7 +430,7 @@ impl Worker {
     /// Forgets every earlier attempt: they are taken back, and a new database reuses their numbers.
     fn join(&mut self) -> Res<()> {
         self.stop(self.running.keys().copied().collect())?;
-        let all = format!("dhole-{}-*.scope", self.name);
+        let all = format!("caribou-{}-*.scope", self.name);
         Worker::stop_units(&[all], Vec::new())?;
         self.reports.clear();
         self.ready.clear();

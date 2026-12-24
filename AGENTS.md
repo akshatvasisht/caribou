@@ -1,8 +1,8 @@
-# Dhole
+# Caribou
 
 A scheduler and load balancer for one owner's machines on one Tailscale network. It takes a command, picks where it
 runs, starts it fast, and recovers it. Its main users are coding agents in T3 Code. A Rust program does the work,
-and a kernel in Lean, `dholekernel`, takes every scheduling decision. "The pool" is the machines together.
+and a kernel in Lean, `cariboukernel`, takes every scheduling decision. "The pool" is the machines together.
 
 Priorities in order: recovery, a simple command, starting fast, correct placement, visibility.
 
@@ -11,7 +11,7 @@ Priorities in order: recovery, a simple command, starting fast, correct placemen
 - Build and test only. Do not push, deploy, rent, or spend without the owner's approval.
 - Do not build renting, splitting one model across machines, or moving a running job until the owner asks.
 - Challenge every new flag, setting, file and dependency.
-- T3 Code owns conversations and their code. Dhole owns jobs: a command and its booked resources. What is inside one
+- T3 Code owns conversations and their code. Caribou owns jobs: a command and its booked resources. What is inside one
   is not its concern. Repos reach machines by Git, never by syncing folders. Setting up a machine belongs to a
   separate repo.
 
@@ -47,11 +47,11 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
 - Who submitted is read, never asked: `T3CODE_THREAD_ID` if set, else the project. Both are labels for `status` and
   for taking turns, not proof. A project is its main Git folder, the same for every worktree.
 - `forget` is refused while a machine has jobs: cut off is not dead, and they may still run there.
-- `skills/dhole` tells agents in other projects when to use Dhole. Keep it to what `dhole help` cannot say.
+- `skills/caribou` tells agents in other projects when to use Caribou. Keep it to what `caribou help` cannot say.
 
 ## Coordinator rules
 
-1. **Each event:** call `dholekernel` with the saved state, save the new state and the event in one SQLite
+1. **Each event:** call `cariboukernel` with the saved state, save the new state and the event in one SQLite
    transaction, then act or reply. Recovery is loading the last saved state.
 2. **One event at a time.**
 3. **Clock:** `now` is Unix time in milliseconds. Do not start until the clock has been synchronised since boot. If
@@ -126,7 +126,7 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
 ## When something fails
 
 One failure costs the smallest thing it can: a request before an attempt, an attempt before a job, a job before a
-machine, a machine before the pool. Say what failed in `dhole status`.
+machine, a machine before the pool. Say what failed in `caribou status`.
 
 - **Whose fault** is recorded for each attempt. The command exited or used too much memory: the job's, so it is
   finished. Killed or could not start: unknown, so try again. Machine lost: the same, counted apart with a higher
@@ -157,7 +157,7 @@ machine, a machine before the pool. Say what failed in `dhole status`.
 - **Git carries both ways,** through one store on the coordinator's host. Code out: a snapshot including uncommitted
   changes, so a job can start with the submitter's machine off. Results back: what `--out` names, to the same place
   in the submitter's project. If the submitter is away it waits for `attach`.
-- A result over a size limit stays on its machine and Dhole prints where. Ignored files are never sent. Submodules
+- A result over a size limit stays on its machine and Caribou prints where. Ignored files are never sent. Submodules
   and Git LFS files are sent whole, so no machine needs access to where they come from.
 - **Saved progress** (`--resume`) goes to the coordinator while the command runs, whole or not at all, and for a
   limited part of the time. An attempt starts from the last save, or from none: never from files an earlier job

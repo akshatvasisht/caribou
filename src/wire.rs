@@ -36,7 +36,7 @@ impl std::error::Error for Refused {}
 
 pub fn say_once(told: &mut bool, what: &str) {
     if !std::mem::replace(told, true) {
-        eprintln!("dhole: {what}");
+        eprintln!("caribou: {what}");
     }
 }
 
@@ -53,7 +53,7 @@ pub const OUTPUT_BYTES: u64 = 128 * 1024;
 const LONGEST_JSON_ESCAPE: u64 = "\\u0000".len() as u64;
 const _: () = assert!(OUTPUT_BYTES * LONGEST_JSON_ESCAPE < LONGEST_REQUEST);
 
-pub const SETTINGS_VARIABLE: &str = "DHOLE_SETTINGS";
+pub const SETTINGS_VARIABLE: &str = "CARIBOU_SETTINGS";
 const DEFAULTS: &str = include_str!("../defaults.json");
 
 #[derive(Clone, Deserialize)]
@@ -114,7 +114,7 @@ fn real_time() -> NonZeroU64 {
 impl Settings {
     pub fn load() -> Res<Settings> {
         let path = std::env::var(SETTINGS_VARIABLE).or_else(|_| {
-            std::env::var("HOME").map(|home| format!("{home}/.config/dhole/settings.json"))
+            std::env::var("HOME").map(|home| format!("{home}/.config/caribou/settings.json"))
         })?;
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
         let mut all: serde_json::Map<String, Value> = serde_json::from_str(DEFAULTS)?;

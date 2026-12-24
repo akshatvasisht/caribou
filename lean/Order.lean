@@ -10,7 +10,7 @@ arriving together spread out.
 
 set_option autoImplicit false
 
-namespace Dhole
+namespace Caribou
 variable {ι : Type}
 
 /-- One attempt that did not end by itself: it could not run or was killed, or its machine was lost. -/
@@ -683,4 +683,4 @@ theorem fill_leaves_nothing_idle_when_overdue {s : State ι} (h : Inv s) (L : Na
       hu b (List.mem_filter.mp ((List.mergeSort_perm _ _).subset hb)).1
   simp [slower, this]
 
-end Dhole
+end Caribou

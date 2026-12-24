@@ -32,7 +32,7 @@ def heartbeatDelay : Nat := 30 * 1000
 /-- Clocks may run this many parts per million fast or slow. -/
 def drift : Nat := 10000
 
-/-- What the kernel uses. Nothing else should pass a lease length to `Dhole.step`. -/
+/-- What the kernel uses. Nothing else should pass a lease length to `Caribou.step`. -/
 def coordinatorLease : Nat := workerLease + extraWait
 
 theorem lease_pos : 0 < coordinatorLease := by decide

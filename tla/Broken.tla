@@ -1,6 +1,6 @@
 ------------------------------- MODULE Broken -------------------------------
 (* Each change below removes one design rule. TLC must find a failure for each. *)
-EXTENDS Dhole
+EXTENDS Caribou
 
 \* The heartbeat renews everything placed on the machine, whether or not it is running.
 RenewAll(n) ==

@@ -27,8 +27,8 @@ const SCHEMA: &str = "
   CREATE INDEX IF NOT EXISTS jobs_turns ON jobs (submitter, closed);";
 
 pub const BROKEN: &str = "broken-database-";
-const DATABASE: &str = "dhole.db";
-const BACKUP: &str = "dhole-backup.db";
+const DATABASE: &str = "caribou.db";
+const BACKUP: &str = "caribou-backup.db";
 
 fn schema_number() -> i32 {
     let mix = |sum: i32, byte| sum.wrapping_mul(31).wrapping_add(i32::from(byte));
@@ -41,7 +41,7 @@ fn use_database(path: &Path) -> Res<Connection> {
     let tables: i64 = db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
     if tables > 0 && made_by != schema_number() {
         let path = path.display();
-        return Err(format!("{path} is from another version of dhole: move it away").into());
+        return Err(format!("{path} is from another version of caribou: move it away").into());
     }
     db.pragma_update(None, "user_version", schema_number())?;
     db.pragma_update(None, "journal_mode", "WAL")?;
@@ -93,7 +93,7 @@ fn restore(data: &Path, now: u64) -> Res<()> {
         return Ok(());
     };
     drop(db);
-    let copy = "dhole-restored.db";
+    let copy = "caribou-restored.db";
     for name in files_of(copy).iter().chain(&files_of(DATABASE)) {
         let _ = std::fs::remove_file(data.join(name));
     }
@@ -121,7 +121,7 @@ pub fn open(data: &Path, now: u64) -> Res<Connection> {
 }
 
 pub fn back_up(data: &Path) -> Res<()> {
-    let part = data.join("dhole-backup.part");
+    let part = data.join("caribou-backup.part");
     let _ = std::fs::remove_file(&part);
     let db = Connection::open(data.join(DATABASE))?;
     db.execute("VACUUM INTO ?1", [part.to_str().ok_or("data folder name")?])?;

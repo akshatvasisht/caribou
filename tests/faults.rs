@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 const KERNEL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/lean/.lake/build/bin/dholekernel"
+    "/lean/.lake/build/bin/cariboukernel"
 );
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -98,7 +98,7 @@ impl Pool {
     fn coordinator(machines: &[Value], scale: u32) -> Pool {
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let tag = format!("t{}x{number}", std::process::id());
-        let dir = std::env::temp_dir().join(format!("dhole-{tag}"));
+        let dir = std::env::temp_dir().join(format!("caribou-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         let port = 20000 + (std::process::id() * 10 + number) % 10000;
         let machines: serde_json::Map<String, Value> = machines
@@ -141,7 +141,7 @@ impl Pool {
             .unwrap();
     }
     fn service(&self) -> String {
-        format!("dholecoordinator-{}.service", self.port)
+        format!("cariboucoordinator-{}.service", self.port)
     }
     fn kill_kernel(&self) {
         let parent = self.children[0].id().to_string();
@@ -157,7 +157,7 @@ impl Pool {
             .unwrap() as usize
     }
     fn db(&self) -> rusqlite::Connection {
-        rusqlite::Connection::open(self.dir.join("data/dhole.db")).unwrap()
+        rusqlite::Connection::open(self.dir.join("data/caribou.db")).unwrap()
     }
     fn name(&self, worker: usize) -> String {
         format!("{}w{worker}", self.tag)
@@ -192,7 +192,7 @@ impl Pool {
         });
         let started = self
             .command(&["worker", &self.name(worker)])
-            .env("DHOLE_SETTINGS", self.linked(worker))
+            .env("CARIBOU_SETTINGS", self.linked(worker))
             .output()
             .unwrap();
         assert!(started.status.success());
@@ -203,15 +203,15 @@ impl Pool {
         self.dir.join(format!("linked{worker}.json"))
     }
     fn signal_worker(&self, worker: usize, signal: &str) {
-        let unit = format!("dholeworker-{}.service", self.name(worker));
+        let unit = format!("caribouworker-{}.service", self.name(worker));
         systemctl(&["kill", &format!("--signal={signal}"), &unit]);
     }
     fn command(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_dhole"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_caribou"));
         c.args(args)
             .current_dir(&self.dir)
             .env_remove("T3CODE_THREAD_ID")
-            .env("DHOLE_SETTINGS", self.dir.join("settings.json"));
+            .env("CARIBOU_SETTINGS", self.dir.join("settings.json"));
         c
     }
     fn spawn(&mut self, args: &[&str]) {
@@ -245,7 +245,7 @@ impl Pool {
         std::fs::remove_file(folder.join("gone")).unwrap();
         folder
     }
-    /// `dhole run` in a folder: its exit code, what it printed, and what pool said about it.
+    /// `caribou run` in a folder: its exit code, what it printed, and what pool said about it.
     fn run_in(&self, folder: &Path, args: &[&str]) -> (i32, String, String) {
         let mut command = self.command(&[&["run"], args].concat());
         let out = command.current_dir(folder).output().unwrap();
@@ -272,7 +272,7 @@ impl Pool {
     }
     fn lose_database(&mut self) {
         self.kill_coordinator();
-        for file in ["dhole.db", "dhole.db-wal", "dhole.db-shm"] {
+        for file in ["caribou.db", "caribou.db-wal", "caribou.db-shm"] {
             let _ = std::fs::remove_file(self.dir.join("data").join(file));
         }
         self.restart_coordinator();
@@ -317,7 +317,7 @@ impl Pool {
         self.run(&["status", job]).1
     }
     fn units(&self) -> String {
-        let pattern = format!("dhole-{}w*", self.tag);
+        let pattern = format!("caribou-{}w*", self.tag);
         let out = Command::new("systemctl")
             .args([
                 "--user",
@@ -339,9 +339,9 @@ impl Drop for Pool {
             let _ = child.kill();
             let _ = child.wait();
         }
-        systemctl(&["stop", &format!("dholeworker-{}w*.service", self.tag)]);
+        systemctl(&["stop", &format!("caribouworker-{}w*.service", self.tag)]);
         systemctl(&["stop", &self.service()]);
-        let pattern = format!("dhole-{}w*.scope", self.tag);
+        let pattern = format!("caribou-{}w*.scope", self.tag);
         let _ = Command::new("systemctl")
             .args(["--user", "kill", "--signal=KILL", &pattern])
             .output();
@@ -368,9 +368,9 @@ fn wait_for_saves(db: &rusqlite::Connection, saves: i64) {
 fn tracked_script(pool: &Pool, seconds: f32) -> String {
     let dir = pool.dir.display().to_string();
     format!(
-        "exec 9> {dir}/lock-$DHOLE_JOB; flock -n 9 || echo >> {dir}/overlap
-         echo $DHOLE_JOB-$DHOLE_ATTEMPT | tee made >> {dir}/started; sleep {seconds}
-         test $((DHOLE_JOB % 4)) != 0 || test $DHOLE_ATTEMPT -ge 1 || kill -KILL $$"
+        "exec 9> {dir}/lock-$CARIBOU_JOB; flock -n 9 || echo >> {dir}/overlap
+         echo $CARIBOU_JOB-$CARIBOU_ATTEMPT | tee made >> {dir}/started; sleep {seconds}
+         test $((CARIBOU_JOB % 4)) != 0 || test $CARIBOU_ATTEMPT -ge 1 || kill -KILL $$"
     )
 }
 
@@ -421,7 +421,7 @@ fn cancel_stops_the_whole_job() {
     let script = "trap '' TERM; setsid sleep 600 & sleep 600";
     let job = pool.submit(&["--cores", "2", "--", "sh", "-c", script]);
     pool.wait("start", |p| p.units().contains("running"));
-    let unit = format!("dhole-{}-{job}-0.scope", pool.name(0));
+    let unit = format!("caribou-{}-{job}-0.scope", pool.name(0));
     let weight = systemctl(&["show", "--property=CPUWeight", "--value", &unit]);
     assert_eq!(weight.trim(), "200");
     assert!(pool.run(&["cancel", &job]).0);
@@ -497,9 +497,9 @@ fn a_job_no_machine_can_run_says_so() {
 #[test]
 fn a_frozen_worker_takes_its_jobs_down_and_comes_back() {
     let pool = Pool::start();
-    let script = "test $DHOLE_ATTEMPT != 0 && exit; trap '' TERM; setsid sleep 600 & sleep 600";
+    let script = "test $CARIBOU_ATTEMPT != 0 && exit; trap '' TERM; setsid sleep 600 & sleep 600";
     let job = pool.submit(&["--", "sh", "-c", script]);
-    let first = format!("dhole-{}-{job}-0.scope", pool.name(0));
+    let first = format!("caribou-{}-{job}-0.scope", pool.name(0));
     pool.wait("start", |_| {
         systemctl(&["is-active", &first]).trim() == "active"
     });
@@ -1166,7 +1166,7 @@ fn a_job_outlives_whoever_follows_it() {
 fn only_the_attempt_that_finished_gives_results() {
     let pool = Pool::start();
     let folder = pool.project();
-    let script = "echo $DHOLE_ATTEMPT | tee made; test $DHOLE_ATTEMPT = 1 || kill -KILL $$";
+    let script = "echo $CARIBOU_ATTEMPT | tee made; test $CARIBOU_ATTEMPT = 1 || kill -KILL $$";
     let (code, shown, said) = pool.run_in(&folder, &["--out", "made", "--", "sh", "-c", script]);
     assert_eq!((code, shown.as_str()), (0, "0\n1\n"), "{said}");
     assert!(said.contains("ended early (killed)"), "{said}");
@@ -1210,7 +1210,7 @@ fn a_lost_job_continues_from_the_progress_it_saved() {
 
     pool.restart_with(json!({}));
     let old = pool.name(0);
-    systemctl(&["stop", &format!("dholeworker-{old}.service")]);
+    systemctl(&["stop", &format!("caribouworker-{old}.service")]);
     pool.worker(1);
     let join = |joins: &Value| {
         pool.send(&json!({"do": "join", "worker": old, "joins": joins,
@@ -1258,7 +1258,7 @@ fn a_result_that_is_too_large_stays_where_it_was_made() {
 #[test]
 fn every_attempt_is_measured_and_logged() {
     let pool = Pool::start();
-    let script = "test $DHOLE_ATTEMPT = 1 || kill -KILL $$
+    let script = "test $CARIBOU_ATTEMPT = 1 || kill -KILL $$
         exec python3 -c 'import time; x = b\"1\" * (40 << 20); time.sleep(1)'";
     let job = pool.submit(&["--", "sh", "-c", script]);
     pool.wait_for(&job, "completed");
@@ -1450,7 +1450,7 @@ fn a_machine_drops_its_jobs_when_its_owner_returns() {
     seat(&pool, "yes");
     start(&pool);
     pool.wait("up", |p| state(p, " up "));
-    let script = "trap '' TERM; test $DHOLE_ATTEMPT != 0 || sleep 600";
+    let script = "trap '' TERM; test $CARIBOU_ATTEMPT != 0 || sleep 600";
     let job = pool.submit(&["--", "sh", "-c", script]);
     pool.wait("start", |p| p.units().contains("running"));
 
@@ -1702,12 +1702,12 @@ fn the_coordinator_comes_back_by_itself_even_with_a_broken_database() {
     assert!(pool.run(&["status", &job]).1.contains("attempt: 0"));
 
     pool.wait("a backup", |p| {
-        let saved = rusqlite::Connection::open(p.dir.join("data/dhole-backup.db")).unwrap();
+        let saved = rusqlite::Connection::open(p.dir.join("data/caribou-backup.db")).unwrap();
         let jobs = saved.query_row("SELECT count(*) FROM jobs", [], |r| r.get(0));
         jobs == Ok(2)
     });
-    std::fs::write(pool.dir.join("data/dhole.db"), "not a database").unwrap();
-    let _ = std::fs::remove_file(pool.dir.join("data/dhole.db-wal"));
+    std::fs::write(pool.dir.join("data/caribou.db"), "not a database").unwrap();
+    let _ = std::fs::remove_file(pool.dir.join("data/caribou.db-wal"));
     systemctl(&["kill", "--signal=KILL", &pool.service()]);
     pool.wait("a new database", |_| restarts("3"));
     assert!(pool.run(&["status"]).1.contains("the database broke"));
@@ -1730,8 +1730,8 @@ fn the_coordinator_comes_back_by_itself_even_with_a_broken_database() {
     let said = String::from_utf8(out.stderr).unwrap();
     assert!(said.contains("another version"), "{said}");
 
-    std::fs::remove_file(pool.dir.join("data/dhole.db")).unwrap();
-    std::fs::write(pool.dir.join("data/dhole-backup.db"), "not a database").unwrap();
+    std::fs::remove_file(pool.dir.join("data/caribou.db")).unwrap();
+    std::fs::write(pool.dir.join("data/caribou-backup.db"), "not a database").unwrap();
     pool.restart_coordinator();
     pool.wait("an empty database", |p| p.run(&["status"]).0);
     assert_eq!(pool.count("true"), 0);
@@ -1743,7 +1743,7 @@ fn nothing_is_lost_while_the_coordinators_disk_is_nearly_full() {
     let folder = pool.project();
     let go = pool.dir.join("go");
     let script = format!(
-        "echo first; until test -e {}-$DHOLE_JOB; do sleep 0.05; done; echo last",
+        "echo first; until test -e {}-$CARIBOU_JOB; do sleep 0.05; done; echo last",
         go.display()
     );
     let plain = pool.submit(&["--", "sh", "-c", &script]);
@@ -2177,7 +2177,7 @@ impl Script {
         panic!("the worker never sent {kind}");
     }
     fn job(&self, script: &str) -> Value {
-        let script = format!("echo $DHOLE_ATTEMPT >> {}; {script}", self.mark.display());
+        let script = format!("echo $CARIBOU_ATTEMPT >> {}; {script}", self.mark.display());
         json!({"jobs": [{"job": 1, "attempt": 0, "command": ["sh", "-c", script], "project": "p",
             "source": null, "booked": {"cores": 1, "ram_mb": 64}}]})
     }
@@ -2201,7 +2201,7 @@ fn a_worker_starts_only_what_an_answered_heartbeat_listed() {
     });
     assert_eq!(second["running"], json!([[1, 0]]));
     script.wait_for_start();
-    let worker = format!("dholeworker-{}.service", script.pool.name(0));
+    let worker = format!("caribouworker-{}.service", script.pool.name(0));
     systemctl(&["kill", "--signal=STOP", &worker]);
     systemctl(&["stop", &worker]);
     assert!(!script.running(), "a job outlived its worker");

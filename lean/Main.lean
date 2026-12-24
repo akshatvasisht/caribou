@@ -10,7 +10,7 @@ returned state durably before acting on it, and passes it back next time. Every 
 `examples.jsonl`.
 -/
 
-open Lean Dhole Config
+open Lean Caribou Config
 
 abbrev R := Res Kind
 

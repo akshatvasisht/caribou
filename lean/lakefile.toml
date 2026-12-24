@@ -1,13 +1,13 @@
-name = "dhole"
-defaultTargets = ["DholeLib", "dholekernel"]
+name = "caribou"
+defaultTargets = ["CaribouLib", "cariboukernel"]
 
 [leanOptions]
 warningAsError = true   # `sorry` is a warning, so this makes it fail the build
 
 [[lean_lib]]
-name = "DholeLib"
+name = "CaribouLib"
 roots = ["Kernel", "Perf", "Order", "Config", "Audit"]
 
 [[lean_exe]]
-name = "dholekernel"
+name = "cariboukernel"
 root = "Main"

@@ -18,20 +18,20 @@ use std::io::Write;
 use wire::{NOT_THE_COMMAND, Res, Settings, call};
 
 const USAGE: &str = "usage:
-  dhole run [--cores N] [--ram-mb N] [--vram-mb N] [--out PATH] [--resume PATH] [--on MACHINE]
+  caribou run [--cores N] [--ram-mb N] [--vram-mb N] [--out PATH] [--resume PATH] [--on MACHINE]
             -- COMMAND [ARGS...]
                              runs it, shows its output, exits with its code, brings back each --out
                              --resume: what the command saves as it runs and can continue from. If its
                              machine is lost, the next one gets the last whole save
                              exit code 125: the command did not run to its own end, for the reason
                              shown, such as too little memory, a failed setup or a cancel
-  dhole attach JOB           follows a job again; stopping run or attach does not stop the job
-  dhole submit ...           like run, but only prints the job number
-  dhole status [JOB] [--json]
-  dhole cancel JOB
-  dhole forget MACHINE       takes a machine that is gone out of the pool; its worker can join again
-  dhole coordinator          starts it in the background, and restarts it if it dies or hangs
-  dhole worker NAME          the same, on each machine that runs jobs";
+  caribou attach JOB           follows a job again; stopping run or attach does not stop the job
+  caribou submit ...           like run, but only prints the job number
+  caribou status [JOB] [--json]
+  caribou cancel JOB
+  caribou forget MACHINE       takes a machine that is gone out of the pool; its worker can join again
+  caribou coordinator          starts it in the background, and restarts it if it dies or hangs
+  caribou worker NAME          the same, on each machine that runs jobs";
 
 const NEEDS: [(&str, &str); 3] = [
     ("--cores", "cores"),
@@ -81,7 +81,7 @@ fn submit(settings: &Settings, args: &[String]) -> Res<(Value, Value)> {
     let key = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
     let source = code::snapshot(settings, &here, &out, &resume)?;
     if source.is_null() {
-        eprintln!("dhole: this folder is not in Git, so the command starts in an empty one");
+        eprintln!("caribou: this folder is not in Git, so the command starts in an empty one");
     }
     let request = json!({"do": "submit", "command": args[split + 1..], "needs": needs,
         "submitter": std::env::var("T3CODE_THREAD_ID").unwrap_or(project.clone()),
@@ -111,7 +111,7 @@ fn bring_back(settings: &Settings, job: &Value) -> Res<()> {
     let brought = code::bring_back(settings, &top, commit, &named)?;
     insist(settings, &json!({"do": "delivered", "job": job["job"]}))?;
     for path in brought {
-        eprintln!("dhole: brought back {}", top.join(path).display());
+        eprintln!("caribou: brought back {}", top.join(path).display());
     }
     Ok(())
 }
@@ -125,12 +125,12 @@ fn attach(settings: &Settings, job: &Value, key: Value) -> Res<i32> {
         }
         if seen["attempt"].is_u64() && news["attempt"] != seen["attempt"] {
             eprintln!(
-                "dhole: the last attempt ended early ({}), so it starts again",
+                "caribou: the last attempt ended early ({}), so it starts again",
                 text(&news["last_attempt"])
             );
         }
         if news["state"] != seen["state"] && news["closed"] == false {
-            eprintln!("dhole: job {job} {}", text(&news["state"]));
+            eprintln!("caribou: job {job} {}", text(&news["state"]));
         }
         let mut shown = std::io::stdout().lock();
         shown.write_all(&wire::text_to_bytes(news["text"].as_str().unwrap_or("")))?;
@@ -142,7 +142,7 @@ fn attach(settings: &Settings, job: &Value, key: Value) -> Res<i32> {
             bring_back(settings, &news)?;
             let state = text(&news["state"]);
             if state != "completed" {
-                eprintln!("dhole: job {job} {state}");
+                eprintln!("caribou: job {job} {state}");
             }
             return Ok(match (state.as_str(), news["exit"].as_i64()) {
                 ("completed" | "failed", Some(code)) => code as i32,
@@ -242,7 +242,7 @@ fn text(v: &Value) -> String {
 fn main() {
     let args = std::env::args_os().skip(1).map(OsString::into_string);
     let Ok(args) = args.collect::<Result<Vec<String>, _>>() else {
-        eprintln!("dhole: an argument is not valid text");
+        eprintln!("caribou: an argument is not valid text");
         std::process::exit(NOT_THE_COMMAND);
     };
     if matches!(
@@ -255,7 +255,7 @@ fn main() {
     let result = Settings::load().and_then(|settings| match args.first().map(String::as_str) {
         Some("run") => {
             let (job, key) = submit(&settings, &args[1..])?;
-            eprintln!("dhole: job {job}, to follow it again: dhole attach {job}");
+            eprintln!("caribou: job {job}, to follow it again: caribou attach {job}");
             attach(&settings, &job, key)
         }
         Some("attach") => attach(&settings, &job_id(args.get(1))?.into(), Value::Null),
@@ -296,7 +296,7 @@ fn main() {
         _ => Err(USAGE.into()),
     });
     std::process::exit(result.unwrap_or_else(|e| {
-        eprintln!("dhole: {e}");
+        eprintln!("caribou: {e}");
         NOT_THE_COMMAND
     }));
 }

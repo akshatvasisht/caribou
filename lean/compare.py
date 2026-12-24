@@ -28,7 +28,7 @@ def make_jobs(seed, cores_of, load, slower, spread):
 class Kernel:
     def __init__(self, cores_of):
         self.cores_of = cores_of
-        exe = os.path.join(HERE, ".lake/build/bin/dholekernel")
+        exe = os.path.join(HERE, ".lake/build/bin/cariboukernel")
         self.process = subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.state = None
         self.since = {}
