@@ -35,8 +35,9 @@ const USAGE: &str = "usage:
                              machine is lost, the next one gets the last whole save
                              --parts: runs it N times, each where it fits best. {part} in COMMAND,
                              --out and --resume becomes 1 to N. The exit code is the worst one
-                             exit code 125: the command did not run to its own end, for the reason
-                             shown, such as too little memory, a failed setup or a cancel
+                             exit code 125: the command did not run to its own end or what it made at
+                             --out is not here, for the reason shown, such as too little memory, a
+                             failed setup or a cancel
   caribou attach JOB           follows a job again; stopping run or attach does not stop the job
   caribou submit ...           like run, but only prints the job number
   caribou status [JOB] [--json]

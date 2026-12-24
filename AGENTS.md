@@ -42,7 +42,8 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
 ## The command
 
 - `run` is `submit` then `attach`, one piece of code. It exits with the command's code, or 125 when the command did
-  not run to its own end, so that an agent does not try to fix code that is not broken.
+  not run to its own end or succeeded without its results arriving, so that an agent does not try to fix code that is
+  not broken or go on with an old result.
 - Who submitted is read, never asked: `T3CODE_THREAD_ID` if set, else the project. Both are labels for `status` and
   for taking turns, not proof. A project is its main Git folder, the same for every worktree.
 - `forget` is refused while a machine has jobs: cut off is not dead, and they may still run there.

@@ -108,8 +108,8 @@ Every machine needs Linux with systemd, and Git 2.41 or newer. To build, you als
 - **`--out` brings back only what this job made.** Its path is emptied first, except for files that are part of the
   code. Name the file, not the folder, if that folder is also a build cache: `--out target/release/app`. A file of
   the code that you changed while the job ran is not replaced: Caribou says so instead.
-- **Exit code 125** means the command did not run to its own end, for the reason shown. Any other code is the
-  command's own.
+- **Exit code 125** means that the command did not run to its own end, or that what it made at `--out` is not here,
+  for the reason shown. Any other code is the command's own, also if it did not make what `--out` names.
 
 > **Warning:** jobs run as you and can reach your files. Run only code you trust. With Tailscale, every user and
 > program on your devices counts as you.

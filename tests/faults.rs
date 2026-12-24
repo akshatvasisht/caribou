@@ -1036,25 +1036,30 @@ fn a_command_whose_results_cannot_be_sent_is_still_finished() {
     let pool = Pool::start();
     let folder = pool.project();
     let ran = pool.dir.join("ran");
-    for (path, script, says) in [
+    for (path, script, says, unsent) in [
         (
             "link/x",
             "mkdir real; echo > real/x; ln -s real link",
             "link is a link",
+            125,
         ),
         (
             "lib",
             "git init -q lib; cd lib; git -c user.name=a -c user.email=a commit -q --allow-empty -m a; echo > a",
             "stays on",
+            125,
         ),
-        ("none", "mkdir none", "empty"),
+        ("none", "mkdir none", "empty", 0),
+        ("never", "true", "did not make it", 0),
     ] {
-        write(&ran, "");
-        let script = format!("echo >> {}; {script}; exit 3", ran.display());
-        let (code, shown, said) = pool.run_script(&folder, path, &script);
-        assert_eq!((code, lines(&ran)), (3, 1), "{path}: {shown}{said}");
-        assert!(shown.contains(says), "{path}: {shown}");
-        assert!(!said.contains("brought back"), "{path}: {said}");
+        for (own, expected) in [(3, 3), (0, unsent)] {
+            write(&ran, "");
+            let script = format!("echo >> {}; {script}; exit {own}", ran.display());
+            let (code, shown, said) = pool.run_script(&folder, path, &script);
+            assert_eq!((code, lines(&ran)), (expected, 1), "{path}: {shown}{said}");
+            assert!(shown.contains(says), "{path}: {shown}");
+            assert!(!said.contains("brought back"), "{path}: {said}");
+        }
     }
 }
 
@@ -1429,7 +1434,7 @@ fn a_result_that_is_too_large_stays_where_it_was_made() {
     let pool = Pool::start();
     let folder = pool.project();
     let (code, shown, _) = pool.run_script(&folder, "made", "head -c 2000000 /dev/zero > made");
-    assert!(code == 0 && !folder.join("made").exists(), "{shown}");
+    assert!(code == 125 && !folder.join("made").exists(), "{shown}");
     let kept = shown.trim().rsplit(' ').next().unwrap();
     let size = Path::new(kept).join("made").metadata().unwrap().len();
     assert_eq!(size, 2000000, "{shown}");

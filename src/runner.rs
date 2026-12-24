@@ -180,7 +180,7 @@ impl Runner {
         Ok(true)
     }
 
-    fn save_results(&self) -> Res<Option<String>> {
+    fn save_results(&self, all: &mut bool) -> Res<Option<String>> {
         let Some(source) = &self.errand.order.source else {
             return Ok(None);
         };
@@ -188,6 +188,7 @@ impl Runner {
         paths.retain(|path| {
             if let Err(e) = folder::check_no_link_above(&self.code, path.as_ref()) {
                 eprintln!("caribou: not brought back: {e}");
+                *all = false;
                 return false;
             }
             let made = self.code.join(path).symlink_metadata().is_ok();
@@ -222,11 +223,8 @@ impl Runner {
             std::fs::rename(self.code.join(path), to)?;
         }
         let machine = &self.errand.worker;
-        eprintln!(
-            "caribou: {why}, so it stays on {machine} in {}",
-            kept.display()
-        );
-        Ok(None)
+        let kept = kept.display();
+        Err(format!("{why}, so it stays on {machine} in {kept}").into())
     }
 
     fn blame_machine(&self, scope: &Scope, measured: Measured) -> Option<Outcome> {
@@ -300,11 +298,17 @@ impl Runner {
         {
             return Ok(blame);
         }
-        let result = self.save_results().unwrap_or_else(|e| {
-            eprintln!("caribou: the results are lost: {e}");
+        let mut all = true;
+        let result = self.save_results(&mut all).unwrap_or_else(|e| {
+            eprintln!("caribou: not brought back: {e}");
+            all = false;
             None
         });
-        Ok(self.outcome(exit_code(status), killed, result, measured))
+        let mut exit = exit_code(status);
+        if exit == Some(0) && !all {
+            exit = Some(NOT_THE_COMMAND.into());
+        }
+        Ok(self.outcome(exit, killed, result, measured))
     }
 
     fn outcome(
