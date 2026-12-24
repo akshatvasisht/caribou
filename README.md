@@ -59,8 +59,9 @@ Every machine needs Linux with systemd, and Git 2.41 or newer. To build, you als
    "machines": { "desktop": { "cores": 6, "yields_to_owner": true } }
    ```
 
-   Each program reads the file on its own machine when it starts, so stop it and start it again after a change.
-   Do the same on every machine after installing another version: two versions do not understand each other.
+   Each program reads the file on its own machine when it starts. After a change, stop it with the command it showed
+   then, and start it again. Do the same on every machine after installing another version: two versions do not
+   understand each other.
 
 3. Start it. Both commands keep running in the background:
 

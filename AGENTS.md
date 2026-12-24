@@ -80,8 +80,8 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
    everything not in it. Then start what is missing, but only once a heartbeat that listed it has been answered.
 3. **Heartbeat before output,** which may be too much for a slow link.
 4. **Lease:** time it from when the answered heartbeat was sent, on a clock that does not jump and keeps counting
-   while the machine sleeps. Check the wall clock too, and believe whichever says more time has passed. If
-   `Config.workerLease` passes without a newer answer, stop all jobs.
+   while the machine sleeps. Check the wall clock too, and believe whichever says more time has passed. Each job has
+   its own lease, which grows while it runs. If that passes without a newer answer, stop the job.
 5. **Attempt ended, for any reason:** send `complete` or `fail` until it is answered. Never start that attempt again,
    even if a reply still lists it.
 6. **Owner returned** (only where the settings say `yields_to_owner`): stop jobs locally at once without waiting for
@@ -108,11 +108,6 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
     which must keep sending heartbeats. The runner fetches the code, runs setup, runs the command, saves results and
     measures run time and peak memory. Results carry the attempt number, and only those of the attempt reported
     complete are used.
-
-## Resources
-
-- `demand` is the job's total. `each` is the minimum on every machine that runs a part. Every owned machine has as much
-  `local` as cores, a rented one none, and every job asks for 1.
 
 ## Choosing where a job runs
 
