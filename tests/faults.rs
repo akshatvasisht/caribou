@@ -2026,6 +2026,23 @@ fn a_silent_machine_loses_its_job_sooner_if_the_job_is_young() {
 }
 
 #[test]
+fn a_report_that_comes_after_the_lease_completes_nothing() {
+    let pool = Pool::coordinator(&[], 60);
+    pool.pretend(0, 4);
+    let job = pool.submit(&["--", "true"]);
+    assert_eq!(pool.placed(job), Some(0));
+    let ends: i64 = pool.query("SELECT json ->> '$.alloc[0].parts[0].deadline' FROM state");
+    let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    while now().as_millis() as i64 * 60 <= ends {
+        sleep(1);
+    }
+    let report = json!({"type": "complete", "job": job, "attempt": 0, "exit": 0});
+    pool.tell("ended", 0, report);
+    let how: String = pool.query("SELECT how FROM attempts");
+    assert_eq!(how, "its machine was lost");
+}
+
+#[test]
 fn the_kernel_is_told_who_sent_a_job_and_whether_it_is_overdue() {
     let pool = Pool::coordinator(&[], 60);
     pool.pretend(0, 1);

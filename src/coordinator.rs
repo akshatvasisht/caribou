@@ -81,10 +81,11 @@ fn how_it_ended(event: &Event) -> (&str, Option<&str>) {
 }
 
 /// Whether an attempt ended because of this event. If not, its lease ran out.
-fn ended_by(event: &Event, ended: &Alloc) -> bool {
+fn ended_by(event: &Event, ended: &Alloc, closed: &[i64]) -> bool {
     match event {
         Event::Join { node } => node.id == ended.node(),
-        Event::Cancel { job } | Event::End(Ended { job, .. }) => *job == ended.spec.id,
+        Event::End(end) if matches!(end.outcome, Outcome::Fail { .. }) => end.job == ended.spec.id,
+        Event::End(_) | Event::Cancel { .. } => closed.contains(&ended.spec.id),
         _ => false,
     }
 }
@@ -116,11 +117,10 @@ fn save_job(tx: &Transaction, now: u64, id: i64, job: &Submit, only: Option<i64>
     Ok(())
 }
 
-fn save_attempt(tx: &Transaction, now: u64, ended: &Alloc, event: &Event) -> Res<()> {
-    let named = ended_by(event, ended);
-    let (outcome, fault) = if named { how_it_ended(event) } else { LOST };
+fn save_attempt(tx: &Transaction, now: u64, ended: &Alloc, event: Option<&Event>) -> Res<()> {
+    let (outcome, fault) = event.map_or(LOST, how_it_ended);
     let (exit, measured) = match event {
-        Event::End(ended) if named => match &ended.outcome {
+        Some(Event::End(ended)) => match &ended.outcome {
             Outcome::Complete(report) => (report.exit, report.measured),
             Outcome::Fail { measured, .. } => (None, *measured),
         },
@@ -255,7 +255,7 @@ impl Coordinator {
         }
         if let Event::End(ended) = event
             && let Outcome::Complete(report) = &ended.outcome
-            && changed
+            && decision.closed.contains(&ended.job)
         {
             tx.execute(
                 "UPDATE jobs SET result = ?2 WHERE id = ?1",
@@ -272,6 +272,7 @@ impl Coordinator {
         }
         let gone = |a: &&Alloc| !still.contains(&a.attempt());
         for ended in self.state.alloc.iter().filter(gone) {
+            let event = Some(event).filter(|event| ended_by(event, ended, &decision.closed));
             save_attempt(&tx, now, ended, event)?;
         }
         tx.commit()?;
