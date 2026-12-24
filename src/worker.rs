@@ -6,9 +6,9 @@ use crate::protocol::{
     Amounts, Ask, Assigned, Attempt, Config, Ended, Ending, Failed, Heard, InPool, Join, Joined,
     Mode, News, Order, Output, Renew, Usage,
 };
-use crate::runner::{Errand, Outcome};
+use crate::runner::{Errand, Outcome, Scope};
 use crate::service::{self, running_units, still_alive, systemctl, tell_systemd};
-use crate::wire::{self, OUTPUT_BYTES, Refused, Res, SECOND_MS, Settings, Stamp};
+use crate::wire::{self, MB, OUTPUT_BYTES, Refused, Res, SECOND_MS, Settings, Stamp};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -554,10 +554,16 @@ impl Worker {
                 return Ok(());
             }
             let percent = (busy - busy_before) * 100 / (total - total_before).max(1);
+            let free = disk_free_mb(&self.dir)?;
+            let own = Scope::own()?;
+            let jobs = self
+                .running
+                .keys()
+                .map(|a| own.beside(&self.unit(*a)).memory());
             self.load = Some(Usage {
                 busy_percent: percent,
-                ram_free_mb: memory_mb("MemAvailable:")?,
-                disk_free_mb: disk_free_mb(&self.dir)?,
+                ram_for_jobs_mb: memory_mb("MemAvailable:")? + jobs.sum::<u64>() / MB,
+                disk_free_mb: free,
             });
         }
         self.measured = Some((Stamp::now()?, (busy, total)));

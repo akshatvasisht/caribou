@@ -205,12 +205,22 @@ pub struct Told {
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum Shut {
+    Owner,
+    Silent,
+    Memory,
+    Disk,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Why {
     TooBig,
     Pausing,
     Room,
     Next(i64),
     Behind(i64),
+    Shut(Vec<(i64, Shut)>),
 }
 
 pub struct Kernel {

@@ -321,7 +321,7 @@ impl Pool {
         self.tell("renew", worker, json!({"running": running}))
     }
     fn is_loaded(&self, worker: usize, busy: u32, ram: u32, disk: u32) {
-        let load = json!({"busy_percent": busy, "ram_free_mb": ram, "disk_free_mb": disk});
+        let load = json!({"busy_percent": busy, "ram_for_jobs_mb": ram, "disk_free_mb": disk});
         self.tell("renew", worker, json!({"running": [], "load": load}));
     }
     fn finish(&self, worker: usize, job: i64, exit: u32, run_ms: u32) {

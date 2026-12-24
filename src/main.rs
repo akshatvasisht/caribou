@@ -181,8 +181,8 @@ fn show_machine(out: &mut impl Write, machine: &Machine) -> Res<()> {
     };
     let load = machine.load.as_ref().map_or(String::new(), |load| {
         format!(
-            ", {}% busy, {} MB of memory and {} MB of disk free",
-            load.busy_percent, load.ram_free_mb, load.disk_free_mb
+            ", {}% busy, {} MB of memory left for jobs, {} MB of disk free",
+            load.busy_percent, load.ram_for_jobs_mb, load.disk_free_mb
         )
     });
     let avoided = if machine.resting {
@@ -250,7 +250,11 @@ fn status(settings: &Settings, args: &[String]) -> Res<()> {
     }
     for one in &shown.jobs {
         let command = one.command.join(" ");
-        writeln!(out, "job {:<5} {:<24} {command}", one.job, one.state)?;
+        let time = one.placed_seconds_ago.map_or(String::new(), |s| {
+            format!(" for {}h {}m", s / 3600, s / 60 % 60)
+        });
+        let state = one.state.clone() + &time;
+        writeln!(out, "job {:<5} {state:<24} {command}", one.job)?;
         if job.is_some() {
             show_details(&mut out, one)?;
         }

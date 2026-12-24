@@ -19,13 +19,16 @@ const FROM_OUTSIDE: [i32; 4] = [1, 2, 9, 15];
 const CRASHED: i32 = 128;
 const SAMPLE: Duration = Duration::from_millis(100);
 
-struct Scope(PathBuf);
+pub struct Scope(PathBuf);
 
 impl Scope {
-    fn own() -> Res<Scope> {
+    pub fn own() -> Res<Scope> {
         let text = std::fs::read_to_string("/proc/self/cgroup")?;
         let path = text.trim_end().strip_prefix("0::/").ok_or("no cgroup v2")?;
         Ok(Scope(Path::new("/sys/fs/cgroup").join(path)))
+    }
+    pub fn beside(&self, unit: &str) -> Scope {
+        Scope(self.0.with_file_name(unit))
     }
     fn number(&self, file: &str, key: &str) -> u64 {
         std::fs::read_to_string(self.0.join(file))
@@ -37,7 +40,7 @@ impl Scope {
             .unwrap_or(0)
     }
     /// Without file caches, which the system takes back when memory is short.
-    fn memory(&self) -> u64 {
+    pub fn memory(&self) -> u64 {
         self.number("memory.stat", "anon") + self.number("memory.stat", "shmem")
     }
 }

@@ -114,6 +114,14 @@ def told (f : Facts (Fin 3)) (es : List (Event (Fin 3))) :=
     [machine 1 1 0, machine 2 4 0, work 1 2, work 2 5, work 4 2] = [(1, .tooBig), (2, .tooBig), (4, .pausing)]
 #guard told (facts [ask 2 (submitted := 300), ask 3])
     [machine 2 4 0, work 1 4, .place 1 [(2, c 4 0)], work 2 2, work 3 2] = [(2, .next 2), (3, .room)]
+-- One that no machine takes now is told what is wrong with each that is big enough.
+#guard told (facts [ask 1] [⟨1, 61, 0, none, none⟩, ⟨2, 0, 0, none, some 4⟩, idle 3])
+    (two ++ [machine 3 1 0, work 1 2]) = [(1, .shut [(2, .disk), (1, .silent)])]
+-- Jobs that start together do not count on the same free memory.
+def uses (cores ram : Nat) : Res (Fin 3) := fun i => [cores, 0, ram].getD i 0
+def eight (j : Nat) : Event (Fin 3) := .submit ⟨j, uses 1 8, fun _ => 0, 0⟩
+#guard placed (facts [ask 1, ask 2] [⟨1, 0, 0, some 10, none⟩]) [.join ⟨1, uses 4 64, .up⟩, eight 1, eight 2]
+    = [(1, [1])]
 -- Past runs decide.
 def past (a b : List Nat) := facts [ask 1 (runs := [(2, a), (1, b)])]
 #guard placed (past [10] [4]) (two ++ [work 1 1]) = [(1, [1])]
@@ -198,6 +206,8 @@ def strict (asks : List Ask) := { facts asks with tooMany := 3 }
 -- The oldest overdue job is promised a machine, but none that has gone quiet.
 #guard promise (facts [ask 1 (submitted := 300), ask 2 (submitted := 400)] [idle 1, ⟨2, 61, 0, none, none⟩])
     (after (two ++ [work 1 1, work 2 1])) = some (1, 1)
+-- None is where programs outside the pool leave too little, as that would only stop the others.
+#guard promise (facts [ask 1 (submitted := 300)] [⟨1, 0, 0, none, some 4⟩]) (after [machine 1 4 0, work 1 1]) = none
 -- An overdue job that is waiting to try again keeps no machine from others, and is not promised a
 -- machine it would avoid.
 #guard promise (facts [ask 1 (submitted := 0) (failed := [2])] (now := 109)) (after (two ++ [work 1 1])) = none

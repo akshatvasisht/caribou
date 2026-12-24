@@ -64,8 +64,11 @@ instance : FromJson (Facts Kind) := ⟨fun j => do
     pause := ← get j "pause", tooMany := ← get j "tooMany", mostLost := ← get j "mostLost"
     rest := ← get j "rest" }⟩
 
+instance : ToJson Shut := ⟨fun
+  | .owner => "owner" | .silent => "silent" | .memory => "memory" | .disk => "disk"⟩
 instance : ToJson Why := ⟨fun
   | .tooBig => "tooBig" | .pausing => "pausing" | .room => "room"
+  | .shut nodes => .mkObj [("shut", toJson nodes)]
   | .next n => .mkObj [("next", toJson n)] | .behind n => .mkObj [("behind", toJson n)]⟩
 
 /-- Every request advances the clock first, so an expired lease can never be renewed. -/

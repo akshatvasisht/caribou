@@ -223,7 +223,8 @@ pub struct Git {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Usage {
     pub busy_percent: u64,
-    pub ram_free_mb: u64,
+    /// What programs outside the pool leave.
+    pub ram_for_jobs_mb: u64,
     pub disk_free_mb: u64,
 }
 
@@ -405,6 +406,7 @@ pub struct Job {
     pub last_attempt: Option<String>,
     pub run_ms: Option<i64>,
     pub peak_mb: Option<i64>,
+    pub placed_seconds_ago: Option<i64>,
     pub output: Option<PathBuf>,
     pub tail: Option<String>,
 }

@@ -3,8 +3,8 @@ use crate::code;
 use crate::database;
 use crate::folder;
 use crate::kernel::{
-    Alloc, Event, Facts, Failure, Going, Kernel, Node, Part, Seen, State, Told, Vector, Waiting,
-    Why, Wish,
+    Alloc, Event, Facts, Failure, Going, Kernel, Node, Part, Seen, Shut, State, Told, Vector,
+    Waiting, Why, Wish,
 };
 use crate::machine;
 use crate::progress::Shelf;
@@ -363,7 +363,7 @@ impl Coordinator {
                 node: node.id,
                 quiet: heard.elapsed().as_millis() as u64 * self.scale,
                 busy: load.map_or(0, |l| l.busy_percent),
-                ram: load.map(|l| l.ram_free_mb),
+                ram: load.map(|l| l.ram_for_jobs_mb),
                 disk: load.map(|l| l.disk_free_mb),
             }
         });
@@ -930,7 +930,7 @@ impl Coordinator {
 
     fn why_it_waits(&self, job: i64, named: Option<i64>, paths: &[String]) -> Res<String> {
         let mut waiting = self.told.waiting.iter();
-        let why = waiting.find(|(id, _)| *id == job).map(|(_, why)| *why);
+        let why = waiting.find(|(id, _)| *id == job).map(|(_, why)| why);
         Ok(match why {
             Some(Why::TooBig) => {
                 let mut machine = named.map_or(Ok("any machine".into()), |id| self.name(id))?;
@@ -945,10 +945,22 @@ impl Coordinator {
                 }
             }
             Some(Why::Pausing) => "waiting to try again".into(),
-            Some(Why::Next(node)) => format!("next on {}", self.name(node)?),
+            Some(Why::Next(node)) => format!("next on {}", self.name(*node)?),
             Some(Why::Behind(node)) => {
-                let name = self.name(node)?;
+                let name = self.name(*node)?;
                 format!("waiting for {name}, which should finish it sooner")
+            }
+            Some(Why::Shut(nodes)) => {
+                let said = nodes.iter().map(|(node, shut)| {
+                    let name = self.name(*node)?;
+                    Ok(match shut {
+                        Shut::Owner => format!("the owner of {name} is there or stopped it"),
+                        Shut::Silent => format!("{name} does not answer"),
+                        Shut::Memory => format!("other programs use the memory of {name}"),
+                        Shut::Disk => format!("the disk of {name} is nearly full"),
+                    })
+                });
+                format!("waiting: {}", said.collect::<Res<Vec<_>>>()?.join(", "))
             }
             Some(Why::Room) | None => "waiting".into(),
         })
@@ -959,7 +971,7 @@ impl Coordinator {
             "SELECT id, request, command, outcome,
                (SELECT count(*) FROM attempts WHERE job = id AND fault = 'unknown'), submitter, project, source, result, delivered,
                (SELECT name FROM nodes WHERE nodes.id = attempts.machine), attempts.attempt, attempts.exit,
-               how, run_ms, peak_mb, jobs.machine, paths
+               how, run_ms, peak_mb, jobs.machine, paths, placed
              FROM jobs LEFT JOIN attempts ON job = id AND attempt =
                (SELECT max(attempt) FROM attempts WHERE job = id)
              WHERE ?1 = id OR (?1 IS NULL AND (closed IS NULL OR id IN
@@ -990,12 +1002,16 @@ impl Coordinator {
                 last_attempt: row.get(13)?,
                 run_ms: row.get(14)?,
                 peak_mb: row.get(15)?,
+                placed_seconds_ago: None,
                 output: None,
                 tail: None,
             };
             if let Some(alloc) = self.state.alloc.iter().find(|a| a.spec.id == id) {
                 job.state = format!("placed on {}", self.name(alloc.node())?);
                 job.attempt = Some(alloc.spec.attempts);
+                let placed: i64 = row.get(18)?;
+                let now = wire::now_ms(self.scale) as i64;
+                job.placed_seconds_ago = Some((now - placed) / SECOND_MS as i64);
             } else if !job.closed {
                 let paths: Vec<String> = serde_json::from_str(&row.get::<_, String>(17)?)?;
                 job.state = self.why_it_waits(id, row.get(16)?, &paths)?;
