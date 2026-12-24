@@ -438,7 +438,7 @@ impl Coordinator {
                JOIN jobs AS other ON other.tree = this.tree AND other.command = this.command
                  AND other.project = this.project AND other.part IS this.part
                JOIN attempts AS good ON good.job = other.id
-               WHERE this.id = bad.job AND good.how = 'completed')))
+               WHERE this.id = bad.job AND good.how = 'completed' AND good.machine <> bad.machine)))
              GROUP BY nodes.id",
         )?;
         let rows = query.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;

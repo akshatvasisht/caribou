@@ -2053,11 +2053,13 @@ fn code_that_went_wrong_on_one_machine_is_tried_on_another() {
     pool.pretend(0, 4);
     pool.pretend(1, 4);
     pool.is_loaded(1, 90, 8000, 90000);
+    let requests = std::cell::Cell::new(0);
     let run_part = |tree: &str, exit: u32, part: Option<u32>| {
+        requests.set(requests.get() + 1);
         let source =
             json!({"tree": tree, "commit": "", "top": "", "folder": "", "out": [], "resume": []});
         let submit = json!({"do": "submit", "command": ["test"], "submitter": "a", "project": "p",
-            "request": format!("{tree}{exit}"), "part": part, "needs": {}, "source": source});
+            "request": requests.get().to_string(), "part": part, "needs": {}, "source": source});
         let job = pool.send(&submit)["job"].as_i64().unwrap();
         assert_eq!(pool.send(&submit)["job"], job, "sent twice, run twice");
         let worker = pool.placed(job).unwrap();
@@ -2069,6 +2071,9 @@ fn code_that_went_wrong_on_one_machine_is_tried_on_another() {
     assert_eq!(run_part("parts", 1, Some(1)), 0);
     let next = run_part("parts", 0, Some(2));
     assert_eq!(next, 0, "one part's error was held against the machine");
+    for exit in [0, 1, 1, 1] {
+        assert_eq!(run("flaky", exit), 0);
+    }
     for tree in ["a", "b", "c"] {
         assert_eq!(run(tree, 1), 0);
         assert!(!pool.run(&["status"]).1.contains("avoided"));
