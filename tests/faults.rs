@@ -1817,7 +1817,8 @@ fn the_coordinator_comes_back_by_itself_even_with_a_broken_database() {
     pool.wait_for_start();
     pool.kill_coordinator();
     assert!(pool.run(&["coordinator"]).0);
-    assert!(!pool.run(&["coordinator"]).0, "it started twice");
+    let (done, said) = pool.run(&["coordinator"]);
+    assert!(done && said.starts_with("already running"), "{said}");
     let kill = |signal: &str| systemctl(&["kill", signal, &pool.service()]);
     let restarts = |p: &Pool, count: &str| {
         let shown = systemctl(&["show", "--property=NRestarts", "--value", &p.service()]);

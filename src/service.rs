@@ -54,7 +54,10 @@ pub fn start(settings: &Settings, unit: &str, args: &[&str], more: &[&str]) -> R
         Err(format!("not ready yet, and it keeps trying\n{last}{where_to}").into())
     };
     match state()?.trim() {
-        "active" => return Err(format!("{unit} is already running\n{where_to}").into()),
+        "active" => {
+            println!("already running, with the settings from when it started\n{where_to}");
+            return Ok(());
+        }
         "activating" => return not_ready(),
         _ => {}
     }
