@@ -832,6 +832,31 @@ fn a_repeated_submit_is_one_job_and_a_save_cut_off_is_not_kept() {
 }
 
 #[test]
+fn long_commands_run_and_one_that_is_too_long_is_refused() {
+    let pool = Pool::with(json!({"cores": 3}));
+    let word = "x".repeat(100_000);
+    let long = |words: usize| {
+        let mut args = vec!["--", "sh", "-c", "sleep 1"];
+        args.extend(std::iter::repeat_n(word.as_str(), words));
+        args
+    };
+    let jobs = [(); 3].map(|()| pool.submit(&long(4)));
+    assert!(pool.run(&["status"]).0, "status cannot show them");
+    for job in jobs {
+        pool.wait_for(&job, "completed");
+    }
+    let mut refused = pool
+        .command(&[&["submit"], &long(12)[..]].concat())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let ended = refused.try_wait().unwrap();
+    let _ = refused.kill();
+    assert_eq!(ended.and_then(|e| e.code()), Some(125), "it asks for ever");
+}
+
+#[test]
 fn a_worker_that_could_hang_past_its_lease_runs_nothing() {
     let mut pool = Pool::coordinator(&[json!({})], 30);
     pool.set("restart_after_silent_seconds", 3600.into());

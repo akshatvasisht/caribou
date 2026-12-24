@@ -901,7 +901,7 @@ fn serve(
         println!("a caller got no answer: {e}");
     })?;
     let mut input = BufReader::new(stream.try_clone()?);
-    let mut request = wire::read_message(&mut input)?;
+    let mut request = wire::read_request(&mut input)?;
     if let Some(why) = access.refusal(&caller, &request) {
         return wire::write_message(&stream, &json!({"error": why}));
     }

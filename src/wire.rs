@@ -48,10 +48,10 @@ pub const MINUTE_MS: u64 = 60 * SECOND_MS;
 pub const DAY_MS: u64 = 24 * 60 * MINUTE_MS;
 pub const MB: u64 = 1 << 20;
 
-const MAX_MESSAGE: u64 = MB;
+const LONGEST_REQUEST: u64 = MB;
 pub const OUTPUT_BYTES: u64 = 128 * 1024;
 const LONGEST_JSON_ESCAPE: u64 = "\\u0000".len() as u64;
-const _: () = assert!(OUTPUT_BYTES * LONGEST_JSON_ESCAPE < MAX_MESSAGE);
+const _: () = assert!(OUTPUT_BYTES * LONGEST_JSON_ESCAPE < LONGEST_REQUEST);
 
 pub const SETTINGS_VARIABLE: &str = "DHOLE_SETTINGS";
 const DEFAULTS: &str = include_str!("../defaults.json");
@@ -182,9 +182,13 @@ pub fn text_to_bytes(text: &str) -> Vec<u8> {
     text.chars().map(|c| c as u8).collect()
 }
 
-pub fn read_message(input: &mut impl BufRead) -> Res<Value> {
+pub fn read_request(input: &mut impl BufRead) -> Res<Value> {
+    read_message(&mut input.take(LONGEST_REQUEST))
+}
+
+fn read_message(input: &mut impl BufRead) -> Res<Value> {
     let mut line = String::new();
-    input.take(MAX_MESSAGE).read_line(&mut line)?;
+    input.read_line(&mut line)?;
     if !line.ends_with('\n') {
         return Err(Error::new(ErrorKind::UnexpectedEof, "incomplete message").into());
     }
@@ -210,6 +214,9 @@ pub fn connect(settings: &Settings) -> Res<TcpStream> {
 
 /// Fails with an `io::Error` only when it is unknown whether the request arrived.
 pub fn call(settings: &Settings, message: &Value) -> Res<Value> {
+    if message.to_string().len() as u64 >= LONGEST_REQUEST {
+        return Err("the command is too long to send".into());
+    }
     let stream = connect(settings)?;
     if message["do"] == "news" {
         stream.set_read_timeout(Some(HOLD + TIMEOUT))?;
