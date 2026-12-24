@@ -1843,6 +1843,21 @@ fn only_the_owners_devices_are_answered_through_tailscale() {
 }
 
 #[test]
+fn a_job_that_ended_as_the_owner_returned_is_not_run_again() {
+    let pool = Pool::coordinator(&[json!({"yields_to_owner": true})], 30);
+    let ended = "ls DIR/data/*/attempts/*.report > /dev/null 2>&1";
+    let wait = format!("until test -e DIR/before || {ended}; do sleep 0.02; done; cat DIR/seat");
+    pool.fake("loginctl", &wait);
+    seat(&pool, "yes");
+    write(pool.dir.join("before"), "");
+    pool.worker(0);
+    seat(&pool, "no");
+    std::fs::remove_file(pool.dir.join("before")).unwrap();
+    let job = pool.submit(&["--", "sleep", "1"]);
+    assert!(pool.wait_for(job, "completed").contains("attempt: 0"));
+}
+
+#[test]
 fn a_project_larger_than_the_free_disk_is_refused() {
     let mut pool = Pool::coordinator(&[], 30);
     pool.fake("df", "echo Avail; echo 11");
@@ -2292,11 +2307,21 @@ fn a_worker_times_its_lease_from_when_it_asked() {
 #[test]
 fn a_silent_coordinator_delays_a_stop_by_one_request_at_most() {
     let script = Script::start();
-    let jobs = script.give(&["while :; do echo x; sleep 0.05; done"; 2]);
+    let first = "case \"$*\" in *' stop '*) pkill -f DIR/ran; sleep 0.3; esac";
+    let systemctl = format!("{first}; exec /usr/bin/systemctl \"$@\"");
+    script.pool.fake("systemctl", &systemctl);
+    let prints = "while :; do echo x; sleep 0.05; done";
+    let jobs = script.give(&[prints, prints, "sleep 1"]);
     script.answer("renew", |_| jobs.clone());
     let silent = Instant::now();
     script.pool.wait("stop", |_| !script.running());
     assert!(silent.elapsed().as_secs() < 7, "{:?}", silent.elapsed());
+    for _ in 0..3 {
+        let report = script.answer("ended", |_| json!({"accepted": true}));
+        let ended = report["job"] == 3;
+        assert_eq!(report["type"] == "complete", ended, "{report}");
+        assert_eq!(report["lost"] == true, !ended, "{report}");
+    }
 }
 
 #[test]

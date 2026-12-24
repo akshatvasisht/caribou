@@ -240,7 +240,11 @@ impl Worker {
         }
     }
 
-    fn stop(&mut self, which: impl Fn(&Attempt, &mut Running) -> bool) -> Res<Vec<Attempt>> {
+    /// What a job left is read first, since one that is stopped here may still write that it was killed.
+    fn stop(
+        &mut self,
+        which: impl Fn(&Attempt, &mut Running) -> bool,
+    ) -> Res<Vec<(Attempt, Option<Outcome>)>> {
         let (mut attempts, mut children, mut writing) = (Vec::new(), Vec::new(), Vec::new());
         for (attempt, mut job) in self.running.extract_if(which) {
             let how = if job.has_ended() { "ended" } else { "stopping" };
@@ -250,8 +254,9 @@ impl Worker {
             writing.push(job.writing);
         }
         if attempts.is_empty() {
-            return Ok(attempts);
+            return Ok(Vec::new());
         }
+        let left: Vec<_> = attempts.iter().map(|a| self.outcome(*a)).collect();
         self.ended.extend(&attempts);
         let names: Vec<String> = attempts.iter().map(|a| self.unit(*a)).collect();
         Worker::stop_units(&names, children)?;
@@ -259,7 +264,7 @@ impl Worker {
         for output in writing {
             let _ = output.recv_timeout(LAST_OUTPUT.saturating_sub(begun.elapsed()));
         }
-        Ok(attempts)
+        Ok(attempts.into_iter().zip(left).collect())
     }
 
     fn trash(&self) -> PathBuf {
@@ -489,9 +494,9 @@ impl Worker {
     }
 
     fn collect_finished(&mut self) -> Res<()> {
-        for attempt in self.stop(|_, job| job.has_ended())? {
+        for (attempt, outcome) in self.stop(|_, job| job.has_ended())? {
             let killed = || Outcome::failed("killed", Measured::default());
-            self.report(attempt, self.outcome(attempt).unwrap_or_else(killed));
+            self.report(attempt, outcome.unwrap_or_else(killed));
         }
         Ok(())
     }
@@ -553,7 +558,11 @@ impl Worker {
 
     /// Forgets every earlier attempt: they are taken back, and a new database reuses their numbers.
     fn join(&mut self) -> Res<()> {
-        self.stop(|_, _| true)?;
+        for (attempt, outcome) in self.stop(|_, _| true)? {
+            if let Some(outcome) = outcome {
+                self.report(attempt, outcome);
+            }
+        }
         let all = format!("caribou-{}-*.scope", self.name);
         Worker::stop_units(&[all], Vec::new())?;
         self.send_last_reports()?;
@@ -605,8 +614,8 @@ impl Worker {
 
     fn stop_if_lease_ran_out(&mut self) -> Res<()> {
         let silent = self.lease.elapsed(self.scale)?;
-        for attempt in self.stop(|_, job| silent >= job.lease)? {
-            self.report(attempt, Outcome::lost());
+        for (attempt, outcome) in self.stop(|_, job| silent >= job.lease)? {
+            self.report(attempt, outcome.unwrap_or_else(Outcome::lost));
         }
         Ok(())
     }
@@ -709,7 +718,7 @@ impl Worker {
     fn follow(&mut self, assigned: Assigned) -> Res<()> {
         let orders = assigned.jobs.into_iter();
         let wanted: HashMap<Attempt, Order> = orders.map(|o| ((o.job, o.attempt), o)).collect();
-        for attempt in self.stop(|a, _| !wanted.contains_key(a))? {
+        for (attempt, _) in self.stop(|a, _| !wanted.contains_key(a))? {
             let _ = self.send_rest_of_output(attempt);
             self.forget_output(attempt);
         }
