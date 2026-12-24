@@ -109,6 +109,7 @@ fn first_look(settings: &Settings, name: &str) -> Res<Option<(bool, Instant)>> {
 }
 
 /// Looks for paths here because a dead network disk can take seconds to answer, and heartbeats cannot wait.
+/// After no answer any answer is news: a coordinator that was away gives no work to a machine it has not heard.
 fn listen_for_news(settings: Settings, worker: String, news: Arc<AtomicBool>, main: Thread) {
     let mut ask = News {
         worker,
@@ -126,7 +127,10 @@ fn listen_for_news(settings: Settings, worker: String, news: Arc<AtomicBool>, ma
                 let looked = look_for.into_iter().map(|path| (can_read(&path), path));
                 ask.paths = looked.map(|(there, path)| (path, there)).collect();
             }
-            Err(_) => sleep(settings.pause()),
+            Err(_) => {
+                ask.seen = None;
+                sleep(settings.pause());
+            }
         }
     }
 }

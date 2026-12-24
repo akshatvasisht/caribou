@@ -2082,6 +2082,20 @@ fn a_new_database_can_reuse_job_numbers() {
 }
 
 #[test]
+fn a_coordinator_that_was_away_uses_a_machine_only_after_hearing_it() {
+    let mut pool = Pool::coordinator(&[json!({})], 5);
+    pool.worker(0);
+    pool.pretend(1, 64);
+    let begun = Instant::now();
+    pool.restart_with(json!({}));
+    let job = pool.submit(&["--", "sleep", "9"]);
+    pool.wait("a machine", |p| p.placed(job).is_some());
+    assert_eq!(pool.placed(job), Some(0));
+    assert!(begun.elapsed().as_secs() < 4, "it waited for a heartbeat");
+    assert!(pool.is(1, "suspect"));
+}
+
+#[test]
 fn a_silent_machine_loses_its_job_sooner_if_the_job_is_young() {
     let pool = Pool::coordinator(&[], 60);
     pool.pretend(0, 4);
@@ -2172,6 +2186,7 @@ fn a_job_that_finished_while_the_coordinator_was_away_is_not_run_again() {
     pool.pretend(0, 4);
     pool.pretend(1, 4);
     let job = pool.submit(&["--on", &pool.name(0), "--", "true"]);
+    assert_eq!(pool.placed(job), Some(0));
     pool.kill_coordinator();
     sleep(2500);
     pool.restart_with(json!({}));

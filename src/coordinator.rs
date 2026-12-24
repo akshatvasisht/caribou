@@ -53,7 +53,6 @@ struct Coordinator {
     config: Config,
     state: State,
     scale: u64,
-    started: Instant,
     heard: HashMap<i64, Instant>,
     loads: HashMap<i64, Usage>,
     paths: HashMap<i64, BTreeMap<String, bool>>,
@@ -196,7 +195,6 @@ impl Coordinator {
             config,
             state,
             scale,
-            started: Instant::now(),
             heard: HashMap::new(),
             loads: HashMap::new(),
             paths: HashMap::new(),
@@ -361,16 +359,16 @@ impl Coordinator {
                 });
             }
         }
-        let seen = self.state.nodes.iter().map(|node| {
-            let heard = self.heard.get(&node.id).unwrap_or(&self.started);
+        let seen = self.state.nodes.iter().filter_map(|node| {
+            let heard = self.heard.get(&node.id)?;
             let load = self.loads.get(&node.id);
-            Seen {
+            Some(Seen {
                 node: node.id,
                 quiet: heard.elapsed().as_millis() as u64 * self.scale,
                 busy: load.map_or(0, |l| l.busy_percent),
                 ram: load.map(|l| l.ram_for_jobs_mb),
                 disk: load.map(|l| l.disk_free_mb),
-            }
+            })
         });
         let settings = &self.settings;
         Ok(Facts {

@@ -40,8 +40,8 @@ structure Going where
   placed : Nat
   runs : List Nat
 
-/-- How long ago a machine was heard from, or the caller started if that is later, and what the machine
-last measured, if it has. -/
+/-- How long ago a machine was heard from, and what it last measured, if it has. A machine that the caller has
+not heard from since it started is not listed. -/
 structure Seen where
   node : Nat
   quiet : Nat
