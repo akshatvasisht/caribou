@@ -38,7 +38,7 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
 - Put a rule where breaking it fails: a type, else a `const` assertion, else a test. A `///` line only says why, where
   the code cannot. It never says what the code does or excuses a workaround.
 - This file holds rules the code cannot show. No hardware, results, counts, versions or lists of files.
-- Commits: `feat:`, `fix:` or `refactor:`, then a plain sentence in lower case. No credit to an AI.
+- Commits: `type: short summary`, as in `git log`. A body says only what the diff cannot show. No credit to an AI.
 
 ## The command
 
