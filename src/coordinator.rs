@@ -43,6 +43,7 @@ const SCHEMA: &str = "
 /// Two of these fit in the time a worker waits for an answer.
 const KERNEL_TIMEOUT: Duration = Duration::from_secs(2);
 const BROKEN: &str = "broken-database-";
+const BACKUP: &str = "pool-backup.db";
 const TAIL_BYTES: u64 = 2000;
 const NEWS_BYTES: u64 = 128 * 1024;
 
@@ -154,35 +155,89 @@ fn use_database(path: &Path) -> Res<Connection> {
     Ok(db)
 }
 
-/// Sets a broken database aside and starts an empty one, which is safe: every worker has to join
+/// The files SQLite keeps for one database, the main one last.
+fn files_of(name: &str) -> [String; 3] {
+    ["-wal", "-shm", ""].map(|end| format!("{name}{end}"))
+}
+
+/// Opens a database, or sets it aside if it is broken.
+fn open_or_set_aside(data: &Path, name: &str) -> Res<Option<Connection>> {
+    let e = match use_database(&data.join(name)) {
+        Ok(db) => return Ok(Some(db)),
+        Err(e) => e,
+    };
+    let broken = [ErrorCode::DatabaseCorrupt, ErrorCode::NotADatabase];
+    let code = e.downcast_ref::<rusqlite::Error>();
+    let code = code.and_then(rusqlite::Error::sqlite_error_code);
+    if !code.is_some_and(|c| broken.contains(&c)) {
+        return Err(e);
+    }
+    let aside = data.join(format!("{BROKEN}{}", wire::now_ms(1)));
+    println!("{name} is broken: {e}");
+    std::fs::create_dir_all(&aside)?;
+    for name in files_of(name) {
+        let old = data.join(&name);
+        if old.exists() {
+            std::fs::rename(old, aside.join(name))?;
+        }
+    }
+    Ok(None)
+}
+
+/// Puts the backup in place of a database that is gone, keeping only its history. What ran or waited may
+/// have finished since, so it is closed and not run again. With no saved state every worker has to join
 /// again, and joining stops its jobs.
-fn open_database(data: &Path) -> Res<Connection> {
-    let path = data.join("pool.db");
-    use_database(&path).or_else(|e| {
-        let broken = [ErrorCode::DatabaseCorrupt, ErrorCode::NotADatabase];
-        let code = e.downcast_ref::<rusqlite::Error>();
-        let code = code.and_then(rusqlite::Error::sqlite_error_code);
-        if !code.is_some_and(|c| broken.contains(&c)) {
-            return Err(e);
-        }
-        let aside = data.join(format!("{BROKEN}{}", wire::now_ms(1)));
-        println!("the database is broken: {e}");
-        std::fs::create_dir(&aside)?;
-        for name in ["pool.db-wal", "pool.db-shm", "pool.db"] {
-            let old = data.join(name);
-            if old.exists() {
-                std::fs::rename(old, aside.join(name))?;
-            }
-        }
-        use_database(&path)
-    })
+fn restore(data: &Path, now: u64) -> Res<()> {
+    if !data.join(BACKUP).exists() {
+        return Ok(());
+    }
+    let Some(db) = open_or_set_aside(data, BACKUP)? else {
+        return Ok(());
+    };
+    drop(db);
+    let copy = "pool-restored.db";
+    for name in files_of(copy).iter().chain(&files_of("pool.db")) {
+        let _ = std::fs::remove_file(data.join(name));
+    }
+    std::fs::copy(data.join(BACKUP), data.join(copy))?;
+    let db = use_database(&data.join(copy))?;
+    db.execute(
+        "UPDATE jobs SET closed = ?1, outcome = 'lost with the database' WHERE closed IS NULL",
+        [now as i64],
+    )?;
+    db.execute_batch("DELETE FROM state; DELETE FROM events; PRAGMA journal_mode = DELETE")?;
+    db.close().map_err(|(_, e)| e)?;
+    std::fs::rename(data.join(copy), data.join("pool.db"))?;
+    println!("history restored from {BACKUP}");
+    Ok(())
+}
+
+fn open_database(data: &Path, now: u64) -> Res<Connection> {
+    if data.join("pool.db").exists()
+        && let Some(db) = open_or_set_aside(data, "pool.db")?
+    {
+        return Ok(db);
+    }
+    restore(data, now)?;
+    use_database(&data.join("pool.db"))
+}
+
+/// Saves a whole copy of the database, which replaces the last one only once it is on the disk.
+fn back_up(data: &Path) -> Res<()> {
+    let part = data.join("pool-backup.part");
+    let _ = std::fs::remove_file(&part);
+    let db = Connection::open(data.join("pool.db"))?;
+    db.execute("VACUUM INTO ?1", [part.to_str().ok_or("data folder name")?])?;
+    File::open(&part)?.sync_all()?;
+    Ok(std::fs::rename(part, data.join(BACKUP))?)
 }
 
 impl Coordinator {
     fn open(settings: &Settings) -> Res<Coordinator> {
         let data = settings.path("data")?;
         std::fs::create_dir_all(&data)?;
-        let db = open_database(&data)?;
+        let scale = settings.num("time_scale")?.max(1);
+        let db = open_database(&data, wire::now_ms(scale))?;
         let saved: Option<String> = db
             .query_row("SELECT json FROM state", [], |r| r.get(0))
             .optional()?;
@@ -200,7 +255,6 @@ impl Coordinator {
             process: None,
         };
         let config = kernel.ask(&json!({"config": true}))?;
-        let scale = settings.num("time_scale")?.max(1);
         let mut c = Coordinator {
             db,
             data,
@@ -381,7 +435,8 @@ impl Coordinator {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if name.starts_with(BROKEN) {
                 notes.push(format!(
-                    "the database broke and the pool started an empty one; delete {} to hide this",
+                    "the database broke, so the pool went back to its last backup, or to an empty one; \
+                     delete {} to hide this",
                     path.display()
                 ));
             }
@@ -1051,6 +1106,14 @@ pub fn run(settings: &Settings) -> Res<()> {
         still_alive()?;
         if cleaned.is_none_or(|t| t.elapsed() > Duration::from_millis(DAY_MS)) {
             survive("old history not deleted", coordinator.forget_old_history())?;
+            if !coordinator.full.load(Ordering::Relaxed) {
+                let data = coordinator.data.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = back_up(&data) {
+                        println!("the database was not backed up: {e}");
+                    }
+                });
+            }
             cleaned = Some(Instant::now());
         }
         if ticked.elapsed() >= beat {

@@ -933,6 +933,8 @@ fn every_attempt_is_measured_and_logged() {
     assert!((40..64).contains(&completed.3), "{rows:?}");
     assert!(completed.4 > 0 && completed.5 <= 100, "{rows:?}");
     assert_eq!(completed.6, pool.name(0));
+    let shown: Value = serde_json::from_str(&pool.run(&["status", &job, "--json"]).1).unwrap();
+    assert_eq!(shown["jobs"][0]["peak_mb"], completed.3);
 }
 
 #[test]
@@ -1322,6 +1324,8 @@ fn the_coordinator_comes_back_by_itself_even_with_a_broken_database() {
         "until test -e {}/go; do sleep 0.05; done",
         pool.dir.display()
     );
+    let kept = pool.submit(&["--", "true"]);
+    pool.wait_for(&kept, "completed");
     let job = pool.submit(&["--", "sh", "-c", &script]);
     pool.wait("start", |p| p.units().contains("running"));
     pool.kill_coordinator();
@@ -1339,14 +1343,26 @@ fn the_coordinator_comes_back_by_itself_even_with_a_broken_database() {
     pool.wait_for(&job, "completed");
     assert!(pool.run(&["status", &job]).1.contains("attempt: 0"));
 
+    pool.wait("a backup", |p| {
+        let saved = rusqlite::Connection::open(p.dir.join("data/pool-backup.db")).unwrap();
+        let jobs = saved.query_row("SELECT count(*) FROM jobs", [], |r| r.get(0));
+        jobs == Ok(2)
+    });
     std::fs::write(pool.dir.join("data/pool.db"), "not a database").unwrap();
     let _ = std::fs::remove_file(pool.dir.join("data/pool.db-wal"));
     systemctl(&["kill", "--signal=KILL", &pool.service()]);
     pool.wait("a new database", |_| restarts("3"));
     assert!(pool.run(&["status"]).1.contains("the database broke"));
     pool.wait("worker", |p| p.is_up(0));
-    let job = pool.submit(&["--", "true"]);
-    pool.wait_for(&job, "completed");
+    let state = |job: &str| pool.run(&["status", job]).1;
+    assert!(state(&kept).contains("completed"));
+    assert!(
+        state(&job).contains("lost with the database"),
+        "it may run twice"
+    );
+    let next = pool.submit(&["--", "true"]);
+    assert_eq!(next, "3");
+    pool.wait_for(&next, "completed");
     std::thread::sleep(Duration::from_secs(3));
     assert!(restarts("3"), "a healthy coordinator was restarted");
 
@@ -1355,6 +1371,12 @@ fn the_coordinator_comes_back_by_itself_even_with_a_broken_database() {
     let out = pool.command(&["coordinator", "here"]).output().unwrap();
     let said = String::from_utf8(out.stderr).unwrap();
     assert!(said.contains("another version"), "{said}");
+
+    std::fs::remove_file(pool.dir.join("data/pool.db")).unwrap();
+    std::fs::write(pool.dir.join("data/pool-backup.db"), "not a database").unwrap();
+    pool.restart_coordinator();
+    pool.wait("an empty database", |p| p.run(&["status"]).0);
+    assert_eq!(pool.count("true"), 0);
 }
 
 #[test]

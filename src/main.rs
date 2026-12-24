@@ -18,7 +18,7 @@ const USAGE: &str = "usage:
                             runs it, shows its output, exits with its code, brings back each --out
   pool attach JOB           follows a job again; stopping run or attach does not stop the job
   pool submit ...           like run, but only prints the job number
-  pool status [JOB]
+  pool status [JOB] [--json]
   pool cancel JOB
   pool forget MACHINE       takes a machine that is gone out of the pool; its worker can join again
   pool coordinator          starts it in the background, and restarts it if it dies or hangs
@@ -145,15 +145,20 @@ fn attach(settings: &Settings, job: &Value, key: Value) -> Res<i32> {
 }
 
 fn status(settings: &Settings, args: &[String]) -> Res<()> {
-    let job = if args.is_empty() {
-        Value::Null
-    } else {
-        job_id(args.first())?.into()
+    let (json, args): (Vec<_>, Vec<_>) = args.iter().partition(|a| *a == "--json");
+    let job = match args[..] {
+        [] => Value::Null,
+        [job] => job_id(Some(job))?.into(),
+        _ => return Err(USAGE.into()),
     };
     let reply = call(settings, &json!({"do": "status", "job": job}))?;
     let jobs = reply["jobs"].as_array().ok_or("bad reply")?;
     if !job.is_null() && jobs.is_empty() {
         return Err("no such job".into());
+    }
+    if !json.is_empty() {
+        println!("{reply}");
+        return Ok(());
     }
     if job.is_null() {
         for node in reply["nodes"].as_array().into_iter().flatten() {
