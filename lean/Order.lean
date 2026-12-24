@@ -372,7 +372,8 @@ def opens (f : Facts ι) (s : State ι) (q : Spec ι) (nd : Node ι) : Option Na
   let ends := f.going.filter (!·.runs.isEmpty) |>.map fun g => (g.job, left f.now g)
   (0 :: (ends.map (·.2)).mergeSort (fun x y => decide (x ≤ y))).find? fun t =>
     let still := s.alloc.filter fun al => !ends.any fun (j, e) => j == al.spec.id && decide (e ≤ t)
-    decide (Fits { s with alloc := still } q nd)
+    let later := { s with alloc := still }
+    decide (Fits later q nd) && spared f later q nd
 
 /-- `time` on part of a machine, as time on all of it: the largest part it takes of any one kind counts. -/
 def spread (f : Facts ι) (nd : Node ι) (part : Res ι) (time : Nat) : Nat :=

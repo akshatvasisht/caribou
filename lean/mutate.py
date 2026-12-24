@@ -91,6 +91,7 @@ MUTATIONS = [
     ("plan before trying the free machine", O, "guard (nodes.all (!untried a ·))", "guard true"),
     ("plan for a machine where it never finished", O, "!(past a nd).isEmpty && (opens", "(opens"),
     ("wait behind work of unknown length", O, " && (opens f s q nd).isSome", ""),
+    ("wait for memory that is used outside the pool", O, " && spared f later q nd", ""),
     ("guess how long unknown work takes", O, "f.going.filter (!·.runs.isEmpty)", "f.going"),
     ("plan as if there were room now", O, "max ((later.lookup nd.id).getD 0) ((opens f s q nd).getD 0)", "(later.lookup nd.id).getD 0"),
     ("plan as if nothing were running", O, "(nd.id, backlog f s nd)", "(nd.id, 0)"),

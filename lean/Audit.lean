@@ -186,6 +186,9 @@ def fast (j : Nat) := ask j (runs := [(1, [100]), (2, [300])])
 -- Nor does any job wait for a machine where it never finished, or one it may not use.
 #guard behind 0 [10] [ask 1 (runs := [(1, []), (2, [900])])] = []
 #guard behind 0 [10] [ask 1 (only := some [2]) (runs := [(1, [100]), (2, [900])])] = []
+-- Nor for memory that programs outside the pool have taken.
+#guard placed (facts [twice] [⟨1, 0, 0, some 10, none⟩, idle 2] (going := [⟨0, 0, 1000, []⟩]))
+    [big 1, big 2, eight 0, .place 0 [(1, uses 1 8)], eight 1] = [(0, [1]), (1, [2])]
 -- Machines are chosen longest job first, whatever order the jobs start in.
 #guard (plan (facts [fast 1, fast 2, ask 3 (runs := [(1, [1000]), (2, [2000])])]) none
     (after (two ++ [work 1 4, work 2 4, work 3 4]))).map (fun g => (g.job, g.node, g.done))
