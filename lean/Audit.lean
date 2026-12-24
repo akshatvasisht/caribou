@@ -213,9 +213,10 @@ def failedOn (l : List Nat) (now := 1000) (lost := false) := facts [ask 1 (faile
 #guard placed (failedOn [2] 109) (two ++ [work 1 1]) = []
 #guard placed (failedOn [2] 110) (two ++ [work 1 1]) = [(1, [1])]
 #guard placed (failedOn [2, 2] 119) (two ++ [work 1 1]) = []
--- The first lost machine costs no wait, but the next one does.
-#guard placed (failedOn [2] 100 true) (two ++ [work 1 1]) = [(1, [1])]
+-- The first loss costs no wait and is not held against the machine. The next one is.
+#guard placed (failedOn [2] 100 true) (two ++ [work 1 1]) = [(1, [2])]
 #guard placed (failedOn [2, 2] 109 true) (two ++ [work 1 1]) = []
+#guard placed (failedOn [2, 2] 110 true) (two ++ [work 1 1]) = [(1, [1])]
 #guard pausing (facts [] (now := 209)) { ask 1 with failures := [⟨2, 100, false⟩, ⟨2, 190, false⟩] }
 -- A job given up holds nothing.
 def strict (asks : List Ask) := { facts asks with tooMany := 3 }

@@ -228,8 +228,10 @@ def gaveUp (f : Facts ι) (a : Ask) : Bool :=
 def resting (f : Facts ι) (n : Nat) : Bool :=
   f.trouble.any fun (m, jobs, last) => m == n && decide (f.tooMany ≤ jobs ∧ f.now < last + f.rest)
 
+/-- One loss is not held against a machine either. If the job brought it down, it does so once more there. -/
 def doubtful (f : Facts ι) (a : Ask) (nd : Node ι) : Bool :=
-  a.failures.any (·.node == nd.id) || a.erred.contains nd.id || resting f nd.id
+  let there := a.failures.filter (·.node == nd.id)
+  there.any (!·.lost) || there.length > 1 || a.erred.contains nd.id || resting f nd.id
 
 def canTake (f : Facts ι) (a : Ask) (q : Spec ι) (nd : Node ι) : Bool :=
   ready f nd && couldRun a q nd && hasRoom f q nd
