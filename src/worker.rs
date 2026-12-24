@@ -1,10 +1,10 @@
 use crate::folder;
 use crate::machine::{disk_free_mb, largest_gpu_mb, machine_time, memory_mb, owner_is_here};
 use crate::protocol::{
-    Amounts, Ask, Assigned, Attempt, Config, Ended, Ending, Heard, InPool, Join, Joined, Mode,
-    News, Order, Output, Renew, Report, Usage,
+    Amounts, Ask, Assigned, Attempt, Config, Ended, Ending, Failed, Heard, InPool, Join, Joined,
+    Mode, News, Order, Output, Renew, Usage,
 };
-use crate::runner::Errand;
+use crate::runner::{Errand, Outcome};
 use crate::service::{self, running_units, still_alive, systemctl, tell_systemd};
 use crate::wire::{self, OUTPUT_BYTES, Refused, Res, SECOND_MS, Settings, Stamp};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -21,7 +21,6 @@ use std::time::{Duration, Instant, SystemTime};
 const POLL: Duration = Duration::from_millis(100);
 const OWNER_POLL: Duration = Duration::from_secs(1);
 const MAX_CPU_WEIGHT: u64 = 10_000;
-const KILLED: i64 = -1;
 const LAST_OUTPUT: Duration = Duration::from_secs(1);
 
 struct Worker {
@@ -371,24 +370,29 @@ impl Worker {
         }
     }
 
-    fn ended(&self, (job, attempt): Attempt, report: Report) -> Ended {
-        Ended {
-            worker: self.name.clone(),
-            job,
-            attempt,
-            report,
-        }
-    }
-
-    fn failed(&mut self, attempt: Attempt, exit: Option<i64>, why: String) {
-        let why = Some(why);
-        let report = Report {
-            exit,
-            why,
-            ..Report::default()
+    fn ended(&mut self, (job, attempt): Attempt, outcome: Outcome) {
+        let worker = self.name.clone();
+        let ending = match outcome {
+            Outcome::Finished(report) => Ending::Complete(Ended {
+                worker,
+                job,
+                attempt,
+                report,
+            }),
+            Outcome::Failed {
+                why,
+                lost,
+                measured,
+            } => Ending::Fail(Failed {
+                worker,
+                job,
+                attempt,
+                why,
+                lost,
+                measured,
+            }),
         };
-        let ending = Ending::Fail(self.ended(attempt, report));
-        self.reports.push_back((attempt, ending));
+        self.reports.push_back(((job, attempt), ending));
     }
 
     fn collect_finished(&mut self) -> Res<()> {
@@ -401,19 +405,8 @@ impl Worker {
         for attempt in finished {
             self.stop(vec![attempt])?;
             let left = std::fs::read_to_string(self.file(attempt, "report"));
-            let mut report: Report = left
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok())
-                .unwrap_or_default();
-            let finished = report.exit.is_some() || report.out_of_memory;
-            report.exit = report.exit.or(Some(KILLED));
-            let ended = self.ended(attempt, report);
-            let ending = if finished {
-                Ending::Complete
-            } else {
-                Ending::Fail
-            };
-            self.reports.push_back((attempt, ending(ended)));
+            let left = left.ok().and_then(|text| serde_json::from_str(&text).ok());
+            self.ended(attempt, left.unwrap_or_else(|| Outcome::failed("killed")));
         }
         Ok(())
     }
@@ -480,7 +473,7 @@ impl Worker {
             let lost: Vec<Attempt> = self.running.keys().copied().collect();
             self.stop(lost.clone())?;
             for attempt in lost {
-                self.failed(attempt, None, "its machine lost the coordinator".into());
+                self.ended(attempt, Outcome::lost());
             }
             self.ready.clear();
         }
@@ -591,7 +584,7 @@ impl Worker {
                     println!("job {} attempt {}: {e}", attempt.0, attempt.1);
                     self.ended.insert(attempt);
                     let why = format!("could not start: {e}");
-                    self.failed(attempt, Some(KILLED), why);
+                    self.ended(attempt, Outcome::failed(&why));
                 }
             } else {
                 self.ready.insert(attempt, order);

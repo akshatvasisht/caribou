@@ -1,11 +1,10 @@
+use crate::tool::{QUICK, ask, output};
 use crate::wire::{MB, MINUTE_MS, Res, Settings, now_ms};
-use std::io::ErrorKind;
+use std::fs::Metadata;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const ASK_AGAIN: Duration = Duration::from_millis(100);
-/// A broken driver can leave its own tools waiting for ever.
 const GPU_ANSWERS_IN: Duration = Duration::from_secs(20);
 
 pub fn machine_time() -> (u64, u64) {
@@ -23,11 +22,9 @@ pub fn machine_time() -> (u64, u64) {
 }
 
 pub fn disk_free_mb(folder: &Path) -> Res<u64> {
-    let out = Command::new("df")
-        .args(["--output=avail", "--block-size=1M"])
-        .arg(folder)
-        .output()?;
-    let text = String::from_utf8(out.stdout)?;
+    let args = ["--output=avail", "--block-size=1M", "--"];
+    let folder = folder.to_str().ok_or("a folder's name is not valid text")?;
+    let text = ask("df", &[&args[..], &[folder]].concat(), QUICK)?.ok_or("df is missing")?;
     Ok(text.lines().last().unwrap_or("").trim().parse()?)
 }
 
@@ -63,61 +60,61 @@ pub fn largest_gpu_mb() -> Res<u64> {
     Ok(sizes.into_iter().max().unwrap_or(0))
 }
 
-/// What a tool prints, or nothing if this machine does not have it. The answer must be short.
-fn ask(tool: &str, args: &[&str], limit: Duration) -> Res<Option<String>> {
-    let asked = Command::new(tool)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let mut asked = match asked {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        asked => asked?,
-    };
-    let begun = Instant::now();
-    while begun.elapsed() < limit {
-        if asked.try_wait()?.is_none() {
-            std::thread::sleep(ASK_AGAIN);
-            continue;
-        }
-        let out = asked.wait_with_output()?;
-        if !out.status.success() {
-            return Err(format!("{tool} failed").into());
-        }
-        return Ok(Some(String::from_utf8(out.stdout)?));
-    }
-    let _ = asked.kill();
-    Err(format!("{tool} does not answer").into())
-}
-
 pub fn gpu_answers() -> bool {
     ask("nvidia-smi", &["--list-gpus"], GPU_ANSWERS_IN).is_ok()
 }
 
+/// The size of everything in a path, and when any of it last changed.
 pub fn measure(path: &Path) -> (u64, SystemTime) {
+    let mut found = (0, UNIX_EPOCH);
+    visit(path, &mut |file| {
+        found.0 += if file.is_dir() { 0 } else { file.len() };
+        found.1 = found.1.max(file.modified().unwrap_or(UNIX_EPOCH));
+    });
+    found
+}
+
+/// When this file last changed. Unlike its other times, a command cannot set this one.
+pub fn changed(file: &Metadata) -> (i64, i64) {
+    (file.ctime(), file.ctime_nsec())
+}
+
+/// How many files a path holds, and how many of them have not changed since.
+pub fn count_older(path: &Path, since: (i64, i64)) -> (u64, u64) {
+    let mut count = (0, 0);
+    visit(path, &mut |file| {
+        if !file.is_dir() {
+            count.0 += 1;
+            count.1 += u64::from(changed(file) < since);
+        }
+    });
+    count
+}
+
+fn visit(path: &Path, look: &mut impl FnMut(&Metadata)) {
     let Ok(found) = path.symlink_metadata() else {
-        return (0, UNIX_EPOCH);
+        return;
     };
-    let changed = found.modified().unwrap_or(UNIX_EPOCH);
-    if !found.is_dir() {
-        return (found.len(), changed);
+    look(&found);
+    if found.is_dir() {
+        let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
+        entries.for_each(|e| visit(&e.path(), look));
     }
-    let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
-    let parts = entries.map(|e| measure(&e.path()));
-    parts.fold((0, changed), |a, b| (a.0 + b.0, a.1.max(b.1)))
 }
 
 /// Remote logins do not count: the coding agents use those.
 pub fn owner_is_here(settings: &Settings) -> Res<bool> {
-    let seen = Command::new("loginctl")
-        .args(["show-seat", "seat0"])
-        .args(["--property=IdleHint", "--property=IdleSinceHint"])
-        .output()?;
-    let text = String::from_utf8(seen.stdout)?;
+    let args = [
+        "show-seat",
+        "seat0",
+        "--property=IdleHint",
+        "--property=IdleSinceHint",
+    ];
+    let seen = output("loginctl", &args, QUICK)?.ok_or("loginctl is missing")?;
     if !seen.status.success() {
         return Ok(false);
     }
+    let text = String::from_utf8(seen.stdout)?;
     if text.contains("IdleHint=no") {
         return Ok(true);
     }
@@ -125,18 +122,4 @@ pub fn owner_is_here(settings: &Settings) -> Res<bool> {
     let left_ms = left.and_then(|t| t.parse::<u64>().ok()).unwrap_or(0) / 1000;
     let away = now_ms(1).saturating_sub(left_ms) * settings.time_scale.get();
     Ok(away < settings.owner_gone_after_minutes * MINUTE_MS)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{ASK_AGAIN, Res, ask};
-
-    #[test]
-    fn a_tool_may_be_missing_fail_or_hang() -> Res<()> {
-        assert_eq!(ask("no-such-tool", &[], ASK_AGAIN)?, None);
-        assert_eq!(ask("echo", &["8"], ASK_AGAIN * 50)?, Some("8\n".into()));
-        assert!(ask("false", &[], ASK_AGAIN * 50).is_err());
-        assert!(ask("sleep", &["60"], ASK_AGAIN).is_err());
-        Ok(())
-    }
 }

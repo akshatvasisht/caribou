@@ -100,9 +100,9 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
 12. **Output:** write each attempt's text to its own file and send new bytes with their position, so a repeat writes
     the same bytes to the same place. The rest goes before the attempt is reported. The coordinator keeps the only
     lasting copy.
-13. **Tell me when something changes:** one kind of request, held open until there is news. An idle worker uses it
-    to start fast, `attach` to follow a job. To a worker it only means "send a heartbeat now". It names no jobs, so
-    losing, delaying or repeating it is harmless and rule 3 still holds.
+13. **Tell me when something changes:** a request held open until there is news, so that an idle worker starts fast.
+    The answer only means "send a heartbeat now". It names no jobs, so losing, delaying or repeating it is harmless
+    and rule 3 still holds.
 14. **Job runner:** everything slow for one job runs inside that job's limits, never in the worker's main loop,
     which must keep sending heartbeats. The runner fetches the code, runs setup, runs the command, saves results and
     measures run time and peak memory. Results carry the attempt number, and only those of the attempt reported
@@ -173,9 +173,9 @@ machine, a machine before the pool. Say what failed in `caribou status`.
 
 ## Access
 
-- No keys. The coordinator listens on its own machine's address, local or in Tailscale, and asks Tailscale who each
-  caller is. Only the owner's untagged devices are answered. A worker speaks for its own machine alone, so it is
-  named after it, without dashes. No answer from Tailscale is silence, not a refusal.
+- No keys. The coordinator listens on its own machine's address. At a local one, it answers only the user who started
+  it. In Tailscale, it answers only the owner's untagged devices, and a worker speaks for its own machine alone, so it
+  is named after it, without dashes. A caller that cannot be identified gets no answer, which is not a refusal.
 - Jobs run as the owner, as the agents already do. A bad job can reach the owner's files.
 
 ## Testing

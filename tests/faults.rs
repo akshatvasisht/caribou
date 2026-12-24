@@ -793,11 +793,15 @@ fn ordinary_projects_of_every_shape_arrive() {
     git(&pool.dir, &["clone", "--quiet", "--depth=1", &from, &to]);
     let (code, shown, said) = pool.run_in(&shallow, &["--", "cat", "part/file"]);
     assert_eq!((code, shown.as_str()), (0, "new\n"), "{said}");
+    let abandoned = shallow.join(format!(".git/caribou-index-{}", u32::MAX));
+    std::fs::write(&abandoned, "").unwrap();
     let allow = ["-c", "protocol.file.allow=always", "submodule", "--quiet"];
     git(&shallow, &[&allow[..], &["add", &from, "lib"]].concat());
     std::fs::write(shallow.join("lib/part/file"), "newer\n").unwrap();
     let (code, shown, said) = pool.run_in(&shallow, &["--", "cat", "lib/part/file"]);
     assert_eq!((code, shown.as_str()), (0, "newer\n"), "{said}");
+
+    assert!(!abandoned.exists());
 
     let refused = pool.command(&["status"]).arg(odd).output().unwrap();
     assert_eq!(refused.status.code(), Some(125));
@@ -1282,7 +1286,7 @@ fn every_attempt_is_measured_and_logged() {
     let mut query = db
         .prepare("SELECT how, exit, run_ms, peak_mb, cpu_ms, busy_percent, name FROM attempts JOIN nodes ON id = machine")
         .unwrap();
-    type Row = (String, i64, i64, i64, i64, i64, String);
+    type Row = (String, Option<i64>, i64, i64, i64, i64, String);
     let rows: Vec<Row> = query
         .query_map([], |r| {
             Ok((
@@ -1301,8 +1305,11 @@ fn every_attempt_is_measured_and_logged() {
     let [killed, completed] = rows.as_slice() else {
         panic!("{rows:?}")
     };
-    assert!(killed.0 == "killed" && killed.1 == -1, "{rows:?}");
-    assert!(completed.0 == "completed" && completed.1 == 0, "{rows:?}");
+    assert!(killed.0 == "killed" && killed.1.is_none(), "{rows:?}");
+    assert!(
+        completed.0 == "completed" && completed.1 == Some(0),
+        "{rows:?}"
+    );
     assert!((1000..3000).contains(&completed.2), "{rows:?}");
     assert!((40..64).contains(&completed.3), "{rows:?}");
     assert!(completed.4 > 0 && completed.5 <= 100, "{rows:?}");
@@ -1797,6 +1804,20 @@ const TAILSCALE: &str = r#"#!/bin/sh
 case $1 in status) cat DIR/self;; whois) cat DIR/caller;; esac"#;
 
 #[test]
+fn results_say_what_was_there_before_the_command() {
+    let pool = Pool::start();
+    let folder = pool.project();
+    let run = |script| pool.run_in(&folder, &["--out", "made", "--", "sh", "-c", script]);
+    let (code, shown, _) = run("mkdir made; echo > made/a");
+    assert_eq!((code, shown.as_str()), (0, ""));
+    let (code, shown, _) = run("echo > made/b; touch -d 2001-01-01 made/b");
+    assert!(
+        code == 0 && shown.contains("1 of 2 files were there before"),
+        "{shown}"
+    );
+}
+
+#[test]
 fn only_the_owners_devices_are_answered_and_each_for_itself() {
     let mut pool = Pool::coordinator(&[json!({})], 30);
     let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
@@ -1989,7 +2010,7 @@ fn a_job_that_failed_on_one_machine_goes_to_another() {
         let number: u64 = job.parse().unwrap();
         pool.send(
             &json!({"do": "fail", "worker": pool.name(0), "job": number, "attempt": 0,
-            "exit": -1, "why": "could not start"}),
+            "why": "could not start"}),
         );
         assert!(state(job).contains(&format!("placed on {}", pool.name(1))));
     }

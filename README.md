@@ -91,13 +91,12 @@ Every machine needs Linux with systemd, and Git. To build, you also need [Rust](
 
 - **Files Git ignores are not sent.** If the project has a `t3.json` with a setup script, it runs once in each new
   copy.
-- **`--out` brings back the whole path,** including what earlier jobs of the project left in it. Have the command
-  empty it first if that matters.
+- **`--out` brings back the whole path,** and says how many of its files were there before the command ran. Have the
+  command empty it first if that matters.
 - **Exit code 125** means the command did not run to its own end, for the reason shown. Any other code is the
   command's own.
 
-> **Warning:** jobs run as you and can reach your files. Run only code you trust. If `listen` is a local address such
-> as `127.0.0.1`, every user of that machine can run jobs as you.
+> **Warning:** jobs run as you and can reach your files. Run only code you trust.
 
 ## Develop
 

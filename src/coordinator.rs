@@ -8,22 +8,21 @@ use crate::kernel::{
 use crate::machine;
 use crate::progress::Shelf;
 use crate::protocol::{
-    Accepted, Amounts, Assigned, Attempt, Cancel, Cancelled, Config, Delivered, Done, Ended,
-    Ending, Follow, Followed, Forget, Git, Heard, InPool, Job, Join, Joined, Machine, Mode, News,
-    Order, Output, Renew, Report, Request, Save, Saved, Shown, Status, Stored, Submit, Submitted,
-    Usage,
+    Accepted, Amounts, Assigned, Attempt, Cancel, Cancelled, Config, Delivered, Done, Ending,
+    Follow, Followed, Forget, Git, Heard, InPool, Job, Join, Joined, Machine, Measured, Mode, News,
+    Order, Output, Renew, Request, Save, Saved, Shown, Status, Stored, Submit, Submitted, Usage,
 };
 use crate::service::{self, still_alive, tell_systemd};
+use crate::tool;
 use crate::wire::{
     self, Answer, DAY_MS, Fatal, MINUTE_MS, OUTPUT_BYTES, Res, SECOND_MS, Settings, TIMEOUT,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -66,10 +65,7 @@ fn how_it_ended(event: &Event) -> (&str, Option<&str>) {
         Event::Complete { .. } => ("failed", Some("job")),
         Event::Fill { .. } => ("gave up", None),
         Event::Cancel { .. } => ("cancelled", None),
-        Event::Fail { report, .. } if report.exit.is_none() => {
-            (report.why.as_deref().unwrap_or(LOST.0), LOST.1)
-        }
-        Event::Fail { report, .. } => (report.why.as_deref().unwrap_or("killed"), Some("unknown")),
+        Event::Fail { why, lost, .. } => (why, Some(if *lost { "lost" } else { "unknown" })),
         Event::Join { node } if node.mode == Mode::OwnerBusy => {
             ("its machine's owner came back", None)
         }
@@ -77,14 +73,63 @@ fn how_it_ended(event: &Event) -> (&str, Option<&str>) {
     }
 }
 
-/// The attempt this event reports, if it does.
-fn reported(event: &Event) -> Option<(i64, &Report)> {
+/// Whether an attempt ended because of this event. If not, its lease ran out.
+fn ended_by(event: &Event, ended: &Alloc) -> bool {
     match event {
-        Event::Complete { job, report, .. } | Event::Fail { job, report, .. } => {
-            Some((*job, report))
+        Event::Join { node } => node.id == ended.node(),
+        Event::Cancel { job } | Event::Complete { job, .. } | Event::Fail { job, .. } => {
+            *job == ended.spec.id
         }
-        _ => None,
+        _ => false,
     }
+}
+
+fn save_job(tx: &Transaction, now: u64, id: i64, job: &Submit, only: Option<i64>) -> Res<()> {
+    let source = job.source.as_ref().map(serde_json::to_string).transpose()?;
+    tx.execute(
+        "INSERT INTO jobs (id, request, submitter, project, command, source, submitted, machine, tree)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            id,
+            job.request,
+            job.submitter,
+            job.project,
+            serde_json::to_string(&job.command)?,
+            source,
+            now as i64,
+            only,
+            job.source.as_ref().map(|s| &s.tree)
+        ],
+    )?;
+    Ok(())
+}
+
+fn save_attempt(tx: &Transaction, now: u64, ended: &Alloc, event: &Event) -> Res<()> {
+    let named = ended_by(event, ended);
+    let (outcome, fault) = if named { how_it_ended(event) } else { LOST };
+    let (exit, measured) = match event {
+        Event::Complete { report, .. } if named => (report.exit, report.measured),
+        Event::Fail { measured, .. } if named => (None, *measured),
+        _ => (None, Measured::default()),
+    };
+    let (job, attempt) = ended.attempt();
+    tx.execute(
+        "INSERT INTO attempts VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            job,
+            attempt,
+            ended.node(),
+            now as i64,
+            outcome,
+            fault,
+            exit,
+            measured.run_ms.map(|n| n as i64),
+            measured.cpu_ms.map(|n| n as i64),
+            measured.peak_mb.map(|n| n as i64),
+            measured.busy_percent.map(|n| n as i64)
+        ],
+    )?;
+    Ok(())
 }
 
 fn amounts(kind: &str, from: &Amounts) -> u64 {
@@ -174,23 +219,8 @@ impl Coordinator {
         }
 
         let tx = self.db.transaction()?;
-        if let (Event::Submit { job: id, .. }, Some((job, machine))) = (event, new_job) {
-            let source = job.source.as_ref().map(serde_json::to_string).transpose()?;
-            tx.execute(
-                "INSERT INTO jobs (id, request, submitter, project, command, source, submitted, machine, tree)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    id,
-                    job.request,
-                    job.submitter,
-                    job.project,
-                    serde_json::to_string(&job.command)?,
-                    source,
-                    now as i64,
-                    machine,
-                    job.source.as_ref().map(|s| &s.tree)
-                ],
-            )?;
+        if let (Event::Submit { job, .. }, Some((submit, only))) = (event, new_job) {
+            save_job(&tx, now, *job, submit, only)?;
         }
         tx.execute(
             "INSERT INTO events (now, event) VALUES (?1, ?2)",
@@ -201,15 +231,14 @@ impl Coordinator {
              ON CONFLICT (one) DO UPDATE SET json = excluded.json, last_event = excluded.last_event",
             params![serde_json::to_string(&next)?, tx.last_insert_rowid()],
         )?;
-        let (outcome, fault) = how_it_ended(event);
+        let (outcome, _) = how_it_ended(event);
         for id in &decision.closed {
             tx.execute(
                 "UPDATE jobs SET closed = ?2, outcome = ?3 WHERE id = ?1",
                 params![id, now as i64, outcome],
             )?;
         }
-        let report = reported(event);
-        if let Some((job, report)) = report.filter(|_| changed) {
+        if let (Event::Complete { job, report, .. }, true) = (event, changed) {
             tx.execute(
                 "UPDATE jobs SET result = ?2 WHERE id = ?1",
                 params![job, report.result],
@@ -225,34 +254,7 @@ impl Coordinator {
         }
         let gone = |a: &&Alloc| !still.contains(&a.attempt());
         for ended in self.state.alloc.iter().filter(gone) {
-            let ((job, attempt), node) = (ended.attempt(), ended.node());
-            let report = report
-                .filter(|(id, _)| *id == job)
-                .map(|(_, report)| report);
-            let named = match event {
-                Event::Join { node: joined } => joined.id == node,
-                Event::Cancel { job: id } => *id == job,
-                _ => report.is_some(),
-            };
-            let (outcome, fault) = if named { (outcome, fault) } else { LOST };
-            let number =
-                |of: fn(&Report) -> Option<u64>| report.and_then(of).map(|amount| amount as i64);
-            tx.execute(
-                "INSERT INTO attempts VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    job,
-                    attempt,
-                    node,
-                    now as i64,
-                    outcome,
-                    fault,
-                    report.and_then(|r| r.exit),
-                    number(|r| r.run_ms),
-                    number(|r| r.cpu_ms),
-                    number(|r| r.peak_mb),
-                    number(|r| r.busy_percent)
-                ],
-            )?;
+            save_attempt(&tx, now, ended, event)?;
         }
         tx.commit()?;
         self.state = next;
@@ -519,20 +521,24 @@ impl Coordinator {
             Request::Forget(forget) => Answer::reply::<Forget>(self.forget(&forget.machine)?),
             Request::Renew(renew) => Answer::reply::<Renew>(self.renew(renew)?),
             Request::Complete(ended) => {
-                Answer::reply::<Ending>(self.ended(ended, |job, attempt, report| {
-                    Event::Complete {
-                        job,
-                        attempt,
-                        report,
-                    }
-                })?)
+                let attempt = (ended.job, ended.attempt);
+                let event = Event::Complete {
+                    job: ended.job,
+                    attempt: ended.attempt,
+                    report: ended.report,
+                };
+                Answer::reply::<Ending>(self.end(&ended.worker, attempt, &event)?)
             }
-            Request::Fail(ended) => {
-                Answer::reply::<Ending>(self.ended(ended, |job, attempt, report| Event::Fail {
-                    job,
-                    attempt,
-                    report,
-                })?)
+            Request::Fail(failed) => {
+                let attempt = (failed.job, failed.attempt);
+                let event = Event::Fail {
+                    job: failed.job,
+                    attempt: failed.attempt,
+                    why: failed.why,
+                    lost: failed.lost,
+                    measured: failed.measured,
+                };
+                Answer::reply::<Ending>(self.end(&failed.worker, attempt, &event)?)
             }
             Request::Output(output) => Answer::reply::<Output>(self.output(&output)?),
             Request::Save(save) => {
@@ -608,19 +614,14 @@ impl Coordinator {
         Ok(InPool::Yes(Assigned { jobs }))
     }
 
-    fn ended(
-        &mut self,
-        ended: Ended,
-        event: fn(i64, i64, Report) -> Event,
-    ) -> Res<InPool<Accepted>> {
-        let Some(node) = self.heard_from(&ended.worker)? else {
+    fn end(&mut self, worker: &str, attempt: Attempt, event: &Event) -> Res<InPool<Accepted>> {
+        let Some(node) = self.heard_from(worker)? else {
             return Ok(InPool::No { join: true });
         };
-        let (job, attempt) = (ended.job, ended.attempt);
-        if !self.has(node, (job, attempt))? {
+        if !self.has(node, attempt)? {
             return Ok(InPool::Yes(Accepted { accepted: false }));
         }
-        let accepted = self.event(&event(job, attempt, ended.report), None)?;
+        let accepted = self.event(event, None)?;
         self.settle()?;
         Ok(InPool::Yes(Accepted { accepted }))
     }
@@ -980,9 +981,11 @@ fn serve(
 ) -> Res<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    let caller = access.look_up(stream.peer_addr()?.ip()).inspect_err(|e| {
-        println!("a caller got no answer: {e}");
-    })?;
+    let caller = access
+        .look_up(stream.peer_addr()?, stream.local_addr()?)
+        .inspect_err(|e| {
+            println!("a caller got no answer: {e}");
+        })?;
     let mut input = BufReader::new(stream.try_clone()?);
     let mut request = match wire::read_request(&mut input) {
         Ok(request) => request,
@@ -1040,14 +1043,11 @@ fn survive(what: &str, done: Res<()>) -> Res<()> {
 
 /// A clock that is ahead ends leases early, and then a job could run twice. The kernel forgets that it
 /// was set after hours without internet.
-fn clock_was_set() -> Res<bool> {
-    let asked = Command::new("timedatectl")
-        .args(["show", "--property=NTPSynchronized", "--value"])
-        .output()?;
-    Ok(
-        asked.stdout.starts_with(b"yes")
-            || Path::new("/run/systemd/timesync/synchronized").exists(),
-    )
+fn clock_was_set() -> bool {
+    let args = ["show", "--property=NTPSynchronized", "--value"];
+    let said = tool::ask("timedatectl", &args, tool::QUICK);
+    matches!(said, Ok(Some(said)) if said.starts_with("yes"))
+        || Path::new("/run/systemd/timesync/synchronized").exists()
 }
 
 pub fn start(settings: &Settings) -> Res<()> {
@@ -1058,7 +1058,7 @@ pub fn start(settings: &Settings) -> Res<()> {
 
 pub fn run(settings: &Settings) -> Res<()> {
     let mut told = false;
-    while !clock_was_set()? {
+    while !clock_was_set() {
         wire::say_once(
             &mut told,
             "waiting for the clock to be set from the network",

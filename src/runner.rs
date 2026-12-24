@@ -1,8 +1,8 @@
 use crate::code;
 use crate::folder;
-use crate::machine::{disk_free_mb, gpu_answers, machine_time, measure};
+use crate::machine::{changed, count_older, disk_free_mb, gpu_answers, machine_time, measure};
 use crate::progress::Progress;
-use crate::protocol::{Order, Report, Source};
+use crate::protocol::{Measured, Order, Report, Source};
 use crate::wire::{MB, NOT_THE_COMMAND, Res, Settings};
 use serde::{Deserialize, Serialize};
 use std::os::unix::process::ExitStatusExt;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 const NOT_FOUND: i32 = 127;
 const NOT_RUNNABLE: i32 = 126;
@@ -47,6 +47,44 @@ pub struct Errand {
     pub copy: PathBuf,
     pub trash: PathBuf,
     pub kept: PathBuf,
+}
+
+/// What the runner leaves for the worker.
+#[derive(Serialize, Deserialize)]
+pub enum Outcome {
+    Finished(Report),
+    Failed {
+        why: String,
+        lost: bool,
+        measured: Measured,
+    },
+}
+
+impl Outcome {
+    pub fn failed(why: &str) -> Outcome {
+        Outcome::Failed {
+            why: why.into(),
+            lost: false,
+            measured: Measured::default(),
+        }
+    }
+    pub fn lost() -> Outcome {
+        Outcome::Failed {
+            why: "its machine lost the coordinator".into(),
+            lost: true,
+            measured: Measured::default(),
+        }
+    }
+    fn of(report: Report) -> Outcome {
+        if report.exit.is_none() && !report.out_of_memory {
+            return Outcome::Failed {
+                why: "killed".into(),
+                lost: false,
+                measured: report.measured,
+            };
+        }
+        Outcome::Finished(report)
+    }
 }
 
 struct Runner {
@@ -133,7 +171,7 @@ impl Runner {
         Ok(None)
     }
 
-    fn save_results(&self, begun: SystemTime) -> Res<Option<String>> {
+    fn save_results(&self, begun: (i64, i64)) -> Res<Option<String>> {
         let Some(source) = &self.errand.order.source else {
             return Ok(None);
         };
@@ -154,10 +192,12 @@ impl Runner {
             if full.is_dir() && folder::entries(&full).is_ok_and(|e| e.is_empty()) {
                 eprintln!("caribou: --out {path}: an empty folder, which is not brought back");
             }
-            let (bytes, changed) = measure(&full);
-            total += bytes;
-            if changed + SAMPLE < begun {
-                eprintln!("caribou: --out {path}: the command left it as an earlier job made it");
+            total += measure(&full).0;
+            let (all, old) = count_older(&full, begun);
+            if old > 0 {
+                eprintln!(
+                    "caribou: --out {path}: {old} of {all} files were there before the command ran"
+                );
             }
         }
         let why = if total / MB < self.settings.largest_result_mb {
@@ -182,7 +222,7 @@ impl Runner {
         Ok(None)
     }
 
-    fn blame_machine(&self) -> Res<Option<Report>> {
+    fn blame_machine(&self, measured: Measured) -> Option<Outcome> {
         let gpu = self.errand.order.booked.vram_mb > 0;
         let free = disk_free_mb(&self.errand.copy).unwrap_or(u64::MAX);
         let why = if free < self.settings.disk_reserve_mb {
@@ -190,16 +230,17 @@ impl Runner {
         } else if gpu && !gpu_answers() {
             "its machine's GPU does not answer"
         } else {
-            return Ok(None);
+            return None;
         };
         eprintln!("caribou: {why}, so this attempt does not count");
-        Ok(Some(Report {
-            why: Some(why.into()),
-            ..Report::default()
-        }))
+        Some(Outcome::Failed {
+            why: why.into(),
+            lost: false,
+            measured,
+        })
     }
 
-    fn run(&self) -> Res<Report> {
+    fn run(&self) -> Res<Outcome> {
         let scope = Arc::new(Scope::own()?);
         let peak = Arc::new(AtomicU64::new(0));
         let (sampled, scope_again) = (peak.clone(), scope.clone());
@@ -214,14 +255,14 @@ impl Runner {
         self.fetch()?;
         if let Some(status) = self.set_up()? {
             let killed = scope.number("memory.events", "oom_kill") > 0;
-            if !killed && let Some(blame) = self.blame_machine()? {
+            if !killed && let Some(blame) = self.blame_machine(Measured::default()) {
                 return Ok(blame);
             }
-            return Ok(Report {
+            return Ok(Outcome::of(Report {
                 exit: status.code().map(i64::from),
                 out_of_memory: self.note_memory(killed),
                 ..Report::default()
-            });
+            }));
         }
         let order = &self.errand.order;
         let inside = order.source.as_ref().map_or("", |s| &s.folder);
@@ -236,18 +277,26 @@ impl Runner {
         if let Some(progress) = progress {
             std::thread::spawn(move || progress.keep_saving());
         }
-        let started = SystemTime::now();
+        let mark = self.errand.copy.join("started");
+        std::fs::write(&mark, "now")?;
+        let started = changed(&mark.metadata()?);
         let (begun, cpu) = (Instant::now(), scope.number("cpu.stat", "usage_usec"));
         let (busy, total) = machine_time();
         let status = self.command(&words, &folder)?;
         let (busy_after, total_after) = machine_time();
         let run_ms = begun.elapsed().as_millis() as u64;
         let cpu_ms = (scope.number("cpu.stat", "usage_usec") - cpu) / 1000;
+        let measured = Measured {
+            run_ms: (!resumed).then_some(run_ms),
+            cpu_ms: Some(cpu_ms),
+            peak_mb: Some(peak.load(Ordering::Relaxed).div_ceil(MB)),
+            busy_percent: Some((busy_after - busy) * 100 / (total_after - total).max(1)),
+        };
         let killed = !status.success() && scope.number("memory.events", "oom_kill") > 0;
 
         if !status.success()
             && !killed
-            && let Some(blame) = self.blame_machine()?
+            && let Some(blame) = self.blame_machine(measured)
         {
             return Ok(blame);
         }
@@ -255,16 +304,12 @@ impl Runner {
             eprintln!("caribou: the results are lost: {e}");
             None
         });
-        Ok(Report {
+        Ok(Outcome::of(Report {
             exit: status.code().map(i64::from),
             out_of_memory: self.note_memory(killed),
-            why: None,
             result,
-            run_ms: (!resumed).then_some(run_ms),
-            cpu_ms: Some(cpu_ms),
-            peak_mb: Some(peak.load(Ordering::Relaxed).div_ceil(MB)),
-            busy_percent: Some((busy_after - busy) * 100 / (total_after - total).max(1)),
-        })
+            measured,
+        }))
     }
 
     fn note_memory(&self, killed: bool) -> bool {

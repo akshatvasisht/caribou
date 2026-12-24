@@ -1,4 +1,4 @@
-use crate::protocol::{Attempt, Config, Mode, Report};
+use crate::protocol::{Attempt, Config, Measured, Mode, Report};
 use crate::wire::{Res, TIMEOUT};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -107,8 +107,10 @@ pub enum Event {
     Fail {
         job: i64,
         attempt: i64,
+        why: String,
+        lost: bool,
         #[serde(flatten)]
-        report: Report,
+        measured: Measured,
     },
     Fill {
         facts: Facts,

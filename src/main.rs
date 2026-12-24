@@ -11,6 +11,7 @@ mod progress;
 mod protocol;
 mod runner;
 mod service;
+mod tool;
 mod wire;
 mod worker;
 

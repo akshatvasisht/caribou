@@ -1,76 +1,168 @@
-use crate::wire::Res;
-use serde_json::Value;
-use std::net::IpAddr;
-use std::process::Command;
+use crate::tool;
+use crate::wire::{Res, TIMEOUT};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::MetadataExt;
 
 #[derive(Clone)]
 pub enum Access {
-    ThisMachine,
+    ThisMachine { owner: u32 },
     Tailscale { owner: u64 },
 }
 
-fn tailscale(args: &[&str]) -> Res<Value> {
-    let out = Command::new("tailscale").args(args).output();
-    let out = out.map_err(|e| format!("tailscale: {e}"))?;
-    if !out.status.success() {
-        let said = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("tailscale {}: {}", args[0], said.trim()).into());
+pub enum Caller {
+    User(u32),
+    Device(Device),
+}
+
+#[derive(Deserialize)]
+struct Status {
+    #[serde(rename = "Self")]
+    this: ThisDevice,
+}
+
+#[derive(Deserialize)]
+struct ThisDevice {
+    #[serde(rename = "TailscaleIPs")]
+    addresses: Vec<IpAddr>,
+    #[serde(rename = "UserID")]
+    user: u64,
+    #[serde(rename = "Tags")]
+    tags: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct WhoIs {
+    #[serde(rename = "Node")]
+    node: Device,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Device {
+    name: String,
+    user: u64,
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    sharer: u64,
+}
+
+impl Device {
+    /// The name this machine's worker must have, since a worker's name has no dashes.
+    fn worker_name(&self) -> String {
+        self.name.split('.').next().unwrap_or("").replace('-', "")
     }
-    Ok(serde_json::from_slice(&out.stdout)?)
 }
 
-/// Tailscale leaves the list out when it is empty. A tagged machine belongs to nobody.
-fn is_tagged(machine: &Value) -> bool {
-    machine["Tags"].as_array().is_some_and(|t| !t.is_empty())
+fn tailscale<T: DeserializeOwned>(args: &[&str]) -> Res<T> {
+    let said = tool::ask("tailscale", args, TIMEOUT)?.ok_or("tailscale is not installed")?;
+    Ok(serde_json::from_str(&said)?)
 }
 
-/// The name a machine's worker must have, since a worker's name has no dashes.
-fn worker_name(machine: &Value) -> String {
-    let name = machine["Name"].as_str().unwrap_or("");
-    name.split('.').next().unwrap_or("").replace('-', "")
+/// A tagged machine belongs to nobody.
+fn is_tagged(tags: Option<&Vec<String>>) -> bool {
+    tags.is_some_and(|tags| !tags.is_empty())
+}
+
+/// An address as `/proc/net/tcp` writes it: each four bytes as one number of this machine.
+fn as_listed(address: SocketAddr) -> String {
+    let bytes = match address.ip() {
+        IpAddr::V4(ip) => ip.octets().to_vec(),
+        IpAddr::V6(ip) => ip.octets().to_vec(),
+    };
+    let (words, _) = bytes.as_chunks::<4>();
+    let words = words
+        .iter()
+        .map(|w| format!("{:08X}", u32::from_ne_bytes(*w)));
+    format!("{}:{:04X}", words.collect::<String>(), address.port())
+}
+
+/// The user whose connection goes from one address to the other.
+fn user_of(list: &str, from: SocketAddr, to: SocketAddr) -> Option<u32> {
+    let (from, to) = (as_listed(from), as_listed(to));
+    list.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let ours = fields.get(1) == Some(&from.as_str()) && fields.get(2) == Some(&to.as_str());
+        ours.then(|| fields.get(7)?.parse().ok())?
+    })
 }
 
 impl Access {
     pub fn on(address: IpAddr) -> Res<Access> {
         if address.is_loopback() {
-            return Ok(Access::ThisMachine);
+            let owner = std::fs::metadata("/proc/self")?.uid();
+            return Ok(Access::ThisMachine { owner });
         }
-        let this = tailscale(&["status", "--json", "--peers=false"])?["Self"].take();
-        let mine = this["TailscaleIPs"].as_array().into_iter().flatten();
-        if !mine
-            .filter_map(Value::as_str)
-            .any(|ip| ip.parse() == Ok(address))
-        {
+        let Status { this } = tailscale(&["status", "--json", "--peers=false"])?;
+        if !this.addresses.contains(&address) {
             return Err("listen must be this machine's own address, local or in Tailscale".into());
         }
-        if is_tagged(&this) {
+        if is_tagged(this.tags.as_ref()) {
             return Err("the coordinator's machine has a Tailscale tag, so it has no owner".into());
         }
-        let owner = this["UserID"].as_u64().ok_or("tailscale gave no owner")?;
-        Ok(Access::Tailscale { owner })
+        Ok(Access::Tailscale { owner: this.user })
     }
 
-    /// What Tailscale knows about a caller. Fails when it cannot say, which is not a refusal.
-    pub fn look_up(&self, caller: IpAddr) -> Res<Value> {
+    /// Fails when nothing can say who the caller is, which is not a refusal.
+    pub fn look_up(&self, caller: SocketAddr, here: SocketAddr) -> Res<Caller> {
         match self {
-            Access::ThisMachine => Ok(Value::Null),
+            Access::ThisMachine { .. } => {
+                let list = if caller.is_ipv4() { "tcp" } else { "tcp6" };
+                let list = std::fs::read_to_string(format!("/proc/net/{list}"))?;
+                let user = user_of(&list, caller, here).ok_or("the caller has gone")?;
+                Ok(Caller::User(user))
+            }
             Access::Tailscale { .. } => {
-                Ok(tailscale(&["whois", "--json", &caller.to_string()])?["Node"].take())
+                let WhoIs { node } = tailscale(&["whois", "--json", &caller.ip().to_string()])?;
+                Ok(Caller::Device(node))
             }
         }
     }
 
-    pub fn refusal(&self, caller: &Value, worker: Option<&str>) -> Option<String> {
-        let Access::Tailscale { owner } = self else {
-            return None;
-        };
-        let shared = caller["Sharer"].as_u64() > Some(0);
-        if caller["User"].as_u64() != Some(*owner) || is_tagged(caller) || shared {
-            return Some("this is not one of the owner's devices".into());
+    pub fn refusal(&self, caller: &Caller, worker: Option<&str>) -> Option<String> {
+        match (self, caller) {
+            (Access::ThisMachine { owner }, Caller::User(user)) if user == owner => None,
+            (Access::Tailscale { owner }, Caller::Device(device))
+                if device.user == *owner
+                    && device.sharer == 0
+                    && !is_tagged(device.tags.as_ref()) =>
+            {
+                let name = device.worker_name();
+                worker
+                    .is_some_and(|worker| worker != name)
+                    .then(|| format!("the worker on this machine must be called {name}"))
+            }
+            (Access::ThisMachine { .. }, _) => Some("this is another user".into()),
+            (Access::Tailscale { .. }, _) => Some("this is not one of the owner's devices".into()),
         }
-        let name = worker_name(caller);
-        worker
-            .is_some_and(|worker| worker != name)
-            .then(|| format!("the worker on this machine must be called {name}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Access, Caller, user_of};
+    use crate::wire::Res;
+    use std::net::{TcpListener, TcpStream};
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn only_the_user_who_started_it_is_answered_on_this_machine() -> Res<()> {
+        let me = std::fs::metadata("/proc/self")?.uid();
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = TcpListener::bind(address)?;
+            let caller = TcpStream::connect(listener.local_addr()?)?;
+            let access = Access::on(listener.local_addr()?.ip())?;
+            let seen = access.look_up(caller.local_addr()?, listener.local_addr()?)?;
+            assert!(matches!(seen, Caller::User(user) if user == me));
+            assert_eq!(access.refusal(&seen, None), None);
+            assert!(access.refusal(&Caller::User(me + 1), None).is_some());
+        }
+        let list = "sl local_address rem_address st queue when retry uid
+            0: 0100007F:9C40 0100007F:1D2A 01 0:0 0:0 0 1001 0 0";
+        let (from, to) = ("127.0.0.1:40000".parse()?, "127.0.0.1:7466".parse()?);
+        assert_eq!(user_of(list, from, to), Some(1001));
+        assert_eq!(user_of(list, to, from), None);
+        Ok(())
     }
 }

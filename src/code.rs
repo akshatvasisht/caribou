@@ -1,3 +1,4 @@
+use crate::folder;
 use crate::protocol::{self, Request, Source, Status};
 use crate::wire::{self, Refused, Res, SETTINGS_VARIABLE, STALLED, Settings};
 use serde_json::Value;
@@ -145,6 +146,21 @@ fn inside(folder: &str, path: &str, flag: &str) -> Res<String> {
     Ok(parts.join("/"))
 }
 
+/// A command that was killed leaves its files beside the project's index.
+fn remove_abandoned(folder: &Path) -> Res<()> {
+    for path in folder::entries(folder)? {
+        let name = path.file_name().and_then(OsStr::to_str).unwrap_or("");
+        let owner = name
+            .strip_prefix("caribou-")
+            .and_then(|n| n.rsplit_once('-'));
+        let owner = owner.and_then(|(_, n)| n.split('.').next()?.parse::<u32>().ok());
+        if owner.is_some_and(|id| !Path::new(&format!("/proc/{id}")).exists()) {
+            folder::delete(&path)?;
+        }
+    }
+    Ok(())
+}
+
 /// The copied index keeps its time, or Git would take a file changed just after the index was written
 /// for unchanged.
 fn whole(top: &Path) -> Res<(String, String)> {
@@ -152,6 +168,7 @@ fn whole(top: &Path) -> Res<(String, String)> {
     let place = |name| at(top).run(&[&args[..], &[name]].concat());
     let index = PathBuf::from(place("index")?);
     let copy = index.with_file_name(format!("caribou-index-{}", std::process::id()));
+    remove_abandoned(index.parent().ok_or("no Git folder")?)?;
     if index.exists() {
         std::fs::copy(&index, &copy)?;
         File::open(&copy)?.set_modified(index.metadata()?.modified()?)?;

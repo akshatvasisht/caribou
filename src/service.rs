@@ -1,4 +1,5 @@
-use crate::wire::{Res, SECOND_MS, SETTINGS_VARIABLE, Settings};
+use crate::tool;
+use crate::wire::{Res, SECOND_MS, SETTINGS_VARIABLE, Settings, TIMEOUT};
 use std::os::unix::net::UnixDatagram;
 use std::process::Command;
 
@@ -12,16 +13,10 @@ pub fn systemctl(args: &[&str]) -> Res<String> {
 
 /// Fails when systemd does not answer, since that is not the same as nothing running.
 pub fn running_units(patterns: &[String]) -> Res<Vec<String>> {
-    let out = Command::new("systemctl")
-        .args(["--user", "list-units", "--plain", "--no-legend"])
-        .arg("--state=active,activating,deactivating")
-        .args(patterns)
-        .output()?;
-    if !out.status.success() {
-        let said = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("systemctl: {}", said.trim()).into());
-    }
-    let text = String::from_utf8(out.stdout)?;
+    let mut args = vec!["--user", "list-units", "--plain", "--no-legend"];
+    args.push("--state=active,activating,deactivating");
+    args.extend(patterns.iter().map(String::as_str));
+    let text = tool::ask("systemctl", &args, TIMEOUT)?.ok_or("systemctl is missing")?;
     let names = text.lines().filter_map(|l| l.split_whitespace().next());
     Ok(names.map(String::from).collect())
 }

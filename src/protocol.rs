@@ -16,7 +16,7 @@ macro_rules! requests {
         #[serde(tag = "do", rename_all = "lowercase")]
         pub enum Request {
             Complete(Ended),
-            Fail(Ended),
+            Fail(Failed),
             $($kind($kind),)*
         }
         $(
@@ -57,7 +57,7 @@ impl Request {
             | Request::Output(Output { worker, .. })
             | Request::Save(Save { worker, .. })
             | Request::Complete(Ended { worker, .. })
-            | Request::Fail(Ended { worker, .. }) => Some(worker),
+            | Request::Fail(Failed { worker, .. }) => Some(worker),
             Request::Submit(_)
             | Request::Cancel(_)
             | Request::Status(_)
@@ -267,8 +267,14 @@ pub struct Stored {
 pub struct Report {
     pub exit: Option<i64>,
     pub out_of_memory: bool,
-    pub why: Option<String>,
     pub result: Option<String>,
+    #[serde(flatten)]
+    pub measured: Measured,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Measured {
     pub run_ms: Option<u64>,
     pub cpu_ms: Option<u64>,
     pub peak_mb: Option<u64>,
@@ -284,18 +290,31 @@ pub struct Ended {
     pub report: Report,
 }
 
+/// An attempt that did not end by itself. `lost` means that its machine was cut off, which is rarely the job's fault.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Failed {
+    pub worker: String,
+    pub job: i64,
+    pub attempt: i64,
+    pub why: String,
+    #[serde(default)]
+    pub lost: bool,
+    #[serde(flatten)]
+    pub measured: Measured,
+}
+
 /// `Complete` is a command that ended by itself, whatever its exit code. `Fail` is any other end.
 #[derive(Clone)]
 pub enum Ending {
     Complete(Ended),
-    Fail(Ended),
+    Fail(Failed),
 }
 
 impl From<Ending> for Request {
     fn from(ending: Ending) -> Request {
         match ending {
             Ending::Complete(ended) => Request::Complete(ended),
-            Ending::Fail(ended) => Request::Fail(ended),
+            Ending::Fail(failed) => Request::Fail(failed),
         }
     }
 }
