@@ -3,5 +3,7 @@ __pycache__/
 states/
 target/
 /data/
-*.md
-*.md.bak
+/old/
+/HANDOFF.md
+/LATER.md
+*.bak
