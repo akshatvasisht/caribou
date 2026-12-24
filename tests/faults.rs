@@ -885,6 +885,18 @@ fn only_the_attempt_that_finished_gives_results() {
 }
 
 #[test]
+fn a_change_made_just_after_git_looked_is_sent() {
+    let pool = Pool::start();
+    let folder = pool.project();
+    std::fs::write(folder.join("part/file"), "old").unwrap();
+    git(&folder, &["add", "--all"]);
+    std::fs::write(folder.join("part/file"), "new").unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    let said = pool.run_in(&folder, &["--", "cat", "part/file"]).1;
+    assert_eq!(said, "new");
+}
+
+#[test]
 fn a_result_that_is_too_large_stays_where_it_was_made() {
     let pool = Pool::start();
     let folder = pool.project();

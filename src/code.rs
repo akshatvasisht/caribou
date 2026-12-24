@@ -1,5 +1,6 @@
 use crate::wire::{self, Refused, Res, Settings};
 use serde_json::{Value, json};
+use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Component, Path, PathBuf};
@@ -150,7 +151,8 @@ fn inside(folder: &str, path: &str) -> Res<String> {
 }
 
 /// Saves everything in a project as one tree, with what is in its submodules and the contents of large
-/// files. Returns the folders that hold its objects too.
+/// files. Returns the folders that hold its objects too. The copied index keeps its time, or Git would take
+/// a file changed just after the index was written for unchanged.
 fn whole(top: &Path) -> Res<(String, String)> {
     let args = ["rev-parse", "--path-format=absolute", "--git-path"];
     let place = |name| at(top).run(&[&args[..], &[name]].concat());
@@ -158,6 +160,7 @@ fn whole(top: &Path) -> Res<(String, String)> {
     let copy = index.with_file_name(format!("pool-index-{}", std::process::id()));
     if index.exists() {
         std::fs::copy(&index, &copy)?;
+        File::open(&copy)?.set_modified(index.metadata()?.modified()?)?;
     }
     let list = copy.with_extension("large");
     let tree = write_tree(top, &copy, &list);
