@@ -51,22 +51,22 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
 
 ## Coordinator rules
 
-1. For each event: call `dholekernel` with the saved state, save the new state and the event in one SQLite
+1. **Each event:** call `dholekernel` with the saved state, save the new state and the event in one SQLite
    transaction, then act or reply. Recovery is loading the last saved state.
-2. Handle one event at a time.
-3. `now` is Unix time in milliseconds. Do not start until the clock has been synchronised since boot. If `now` is
-   well behind the saved clock, leases stop expiring: do not carry on, tell the owner. A sped-up test clock
+2. **One event at a time.**
+3. **Clock:** `now` is Unix time in milliseconds. Do not start until the clock has been synchronised since boot. If
+   `now` is well behind the saved clock, leases stop expiring: do not carry on, tell the owner. A sped-up test clock
    multiplies Unix time, so that a restart never sends it backwards.
-4. Send `fill` at least once per heartbeat interval, since any event expires leases.
-5. A refused event returns the state unchanged. Check the state; do not assume success.
-6. A command that exits by itself is finished, whatever its exit code: send `complete` and keep the code. Attempts
-   lost to a machine, a kill or a returning owner are retried, up to a limit in the settings. One stopped for using
-   too much memory is finished: say what it booked, and let the submitter run it again with more. The kernel fixes a
-   job's needs when it is submitted.
-7. After a lost database, job numbers start again from the last backup or from 1, so nothing kept outside the
+4. **Filling:** send `fill` at least once per heartbeat interval, since any event expires leases.
+5. **Refusals:** a refused event returns the state unchanged. Check the state; do not assume success.
+6. **Finished or retried:** a command that exits by itself is finished, whatever its exit code: send `complete` and
+   keep the code. Attempts lost to a machine, a kill or a returning owner are retried, up to a limit in the
+   settings. One stopped for using too much memory is finished: say what it booked, and let the submitter run it
+   again with more. The kernel fixes a job's needs when it is submitted.
+7. **Lost database:** afterwards job numbers start again from the last backup or from 1, so nothing kept outside the
    database may be found by job number alone after a `join`.
-8. A request may only look at open jobs. Finished ones are kept for good, so any query over all of them gets slower
-   every day.
+8. **Queries:** a request may only look at open jobs. Finished ones are kept for good, so any query over all of them
+   gets slower every day.
 
 ## Worker rules
 
@@ -78,7 +78,7 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
 2. **Heartbeat:** send `renew` listing `[job, attempt]` for what is running or about to start. The reply lists what
    this machine should have. First stop everything not in the reply. Then start what is missing, but only once a
    heartbeat that listed it has been answered.
-3. There are no separate start or stop messages. The heartbeat reply is the only instruction.
+3. **Only instruction:** there are no separate start or stop messages. The heartbeat reply is all.
 4. **Lease:** time it from when the answered heartbeat was sent, on a clock that does not jump and keeps counting
    while the machine sleeps. Check the wall clock too, and believe whichever says more time has passed. If
    `Config.workerLease` passes without a newer answer, stop all jobs.
@@ -87,16 +87,16 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
 6. **Owner returned** (only where the settings say `yields_to_owner`): stop jobs locally at once without waiting for
    the network. Send no heartbeat while stopping. Only after they have stopped, send `join` with mode `ownerBusy`.
    When the owner leaves, send `join` with mode `up`. There are no separate owner messages.
-7. A stop must finish within `Config.stopTime`, by force if needed. That includes a request already timing out when
-   the lease ends, so stop sending after the first one that fails.
-8. Send one message at a time and wait for the answer before the next. Retrying is safe.
-9. Workers open the connection. The coordinator never connects to a worker.
-10. Memory is a hard cap at what the job booked, because it cannot be taken back from a running job. Processor time
-    is a share, not a cap: a job alone may use the whole machine. GPU memory cannot be capped. Keep `ram_reserve_mb`
-    free for the system.
-11. Jobs stop when their worker dies or hangs, without waiting for the lease. systemd runs the worker, kills it if
-    its main loop goes quiet for `hang_seconds`, and restarts it. That limit plus `Config.stopTime` must fit in the
-    gap between the two leases.
+7. **Stopping** must finish within `Config.stopTime`, by force if needed. That includes a request already timing out
+   when the lease ends, so stop sending after the first one that fails.
+8. **One message at a time:** send it and wait for the answer before the next. Retrying is safe.
+9. **Workers open the connection.** The coordinator never connects to a worker.
+10. **Limits:** memory is a hard cap at what the job booked, because it cannot be taken back from a running job.
+    Processor time is a share, not a cap: a job alone may use the whole machine. GPU memory cannot be capped. Keep
+    `ram_reserve_mb` free for the system.
+11. **Worker gone:** jobs stop when their worker dies or hangs, without waiting for the lease. systemd runs the
+    worker, kills it if its main loop goes quiet for `hang_seconds`, and restarts it. That limit plus
+    `Config.stopTime` must fit in the gap between the two leases.
 12. **Output:** write each attempt's text to its own file and send new bytes with their position, so a repeat writes
     the same bytes to the same place. The rest goes before the attempt is reported. The coordinator keeps the only
     lasting copy.

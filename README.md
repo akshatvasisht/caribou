@@ -1,69 +1,91 @@
-# Dhole
+<p align="center">
+  <img src="logo.svg" alt="Dhole logo" width="220">
+</p>
 
-Runs commands on whichever of your machines suits them best. Named after the
-[dhole](https://en.wikipedia.org/wiki/Dhole), the Indian wild dog, which hunts in packs.
+<h1 align="center">Dhole</h1>
+
+<p align="center">Runs commands on whichever of your machines suits them best.</p>
 
 ```
 dhole run -- cargo test
 ```
 
-Dhole sends your code, uncommitted changes included, to a machine with room, shows the output live, and
-exits with the command's own exit code. It is made for coding agents that would otherwise all run their builds
-and tests on one machine, and works as well by hand.
+Dhole sends your code, uncommitted changes included, to a machine with room. It shows the output live and exits with
+the command's own exit code. It is made for coding agents, which would otherwise all run their builds and tests on
+one machine, and it works as well by hand.
+
+The name is from the [dhole](https://en.wikipedia.org/wiki/Dhole), the Indian wild dog, which hunts in packs.
+
+> **Status:** tested on one machine. Not yet tried on several real ones.
+
+## What it does
 
 - **Survives failures.** If a machine crashes or drops off the network, the job runs again on another.
-- **Books resources.** Each job has cores, memory and GPU memory set aside. Dhole learns the amounts from
-  past runs.
-- **Picks the faster machine** from how long the same command took on each.
+- **Books resources.** Each job has cores, memory and GPU memory set aside. Dhole learns the amounts from past runs.
+- **Picks the faster machine,** from how long the same command took on each.
 - **Continues long jobs** from their last saved progress, with `--resume`.
-- **Needs no keys.** Machines talk over your own [Tailscale](https://tailscale.com) network, and only your
-  devices are answered.
+- **Needs no keys.** Machines talk over your own [Tailscale](https://tailscale.com) network, and only your devices are
+  answered.
 
-The rules that keep a job from being lost or run twice are proved in Lean, and the protocol between machines is
-checked in TLA+.
-
-**Status:** tested on one machine. Not yet tried on several real ones.
+The rules that keep a job from being lost or run twice are proved in Lean. The protocol between machines is checked
+in TLA+.
 
 ## Install
 
-Every machine needs Linux with systemd and Git. Building needs [Rust](https://rustup.rs) and
+Every machine needs Linux with systemd, and Git. To build, you also need [Rust](https://rustup.rs) and
 [Lean](https://lean-lang.org/install/).
 
-```
-(cd lean && lake build)
-cargo install --path .
-mkdir -p ~/.config/dhole && cp settings.json ~/.config/dhole/
-```
+1. Build and install it:
 
-In that copy, set `kernel` to the full path of `lean/.lake/build/bin/dholekernel`, `data` to a folder for
-Dhole's own files, and `listen` to the address of the machine that will coordinate, the same on every machine.
+   ```
+   (cd lean && lake build)
+   cargo install --path .
+   mkdir -p ~/.config/dhole && cp settings.json ~/.config/dhole/
+   ```
 
-```
-dhole coordinator      # on one machine
-dhole worker NAME      # on each machine that runs jobs
-dhole status
-```
+2. Edit `~/.config/dhole/settings.json`:
 
-Both keep running in the background. Run `loginctl enable-linger` once on each machine so that they also run while
-you are logged out. With Tailscale, `NAME` is the machine's Tailscale name without dashes.
+   | Setting | Value |
+   |---|---|
+   | `listen` | Address and port of the machine that coordinates, the same on every machine |
+   | `kernel` | Full path of `lean/.lake/build/bin/dholekernel` |
+   | `data` | A folder for Dhole's own files |
 
-To tell Claude Code about Dhole in all your projects:
+3. Start it. Both commands keep running in the background:
 
-```
-mkdir -p ~/.claude/skills && ln -s "$PWD/skills/dhole" ~/.claude/skills/dhole
-```
+   ```
+   dhole coordinator      # on one machine
+   dhole worker NAME      # on each machine that runs jobs
+   dhole status           # shows the machines
+   ```
+
+   With Tailscale, `NAME` is the machine's Tailscale name without dashes. Run `loginctl enable-linger` once on each
+   machine to keep Dhole running while you are logged out.
+
+4. To tell Claude Code about Dhole in all your projects, link the skill:
+
+   ```
+   mkdir -p ~/.claude/skills && ln -s "$PWD/skills/dhole" ~/.claude/skills/dhole
+   ```
 
 ## Use
 
-```
-dhole run --out dist -- npm run build                  # bring back what it made
-dhole run --vram-mb 8000 --resume ckpt -- ./train.sh   # continue if its machine is lost
-dhole status 12                                        # look at one job
-```
+| To | Run |
+|---|---|
+| Bring back what a command made | `dhole run --out dist -- npm run build` |
+| Book GPU memory | `dhole run --vram-mb 8000 -- ./train.sh` |
+| Continue if the machine is lost | `dhole run --resume ckpt -- ./train.sh` |
+| Follow a job again | `dhole attach 12` |
+| See machines and jobs, or one job | `dhole status`, `dhole status 12` |
+| Stop a job | `dhole cancel 12` |
 
-`dhole help` lists everything. If the project has a `t3.json` with a setup script, it runs once in each new copy.
+`dhole help` lists everything.
 
-Jobs run as you and can reach your files, so run only code you trust.
+- **Files Git ignores are not sent.** If the project has a `t3.json` with a setup script, it runs once in each new copy.
+- **Exit code 125** means the command did not run to its own end, for the reason shown. Any other code is the
+  command's own.
+
+> **Warning:** jobs run as you and can reach your files. Run only code you trust.
 
 ## Develop
 
