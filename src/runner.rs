@@ -1,7 +1,7 @@
 use crate::code;
 use crate::machine::{disk_free_mb, gpu_answers, machine_time, measure};
 use crate::progress::Progress;
-use crate::wire::{Res, Settings};
+use crate::wire::{NOT_THE_COMMAND, Res, Settings};
 use serde_json::{Value, json};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -103,14 +103,16 @@ impl Runner {
             Ok(script) => script,
             Err(e) => {
                 eprintln!("dhole: {e}");
-                return Ok(Some(ExitStatus::from_raw(1 << 8)));
+                return Ok(Some(ExitStatus::from_raw(NOT_THE_COMMAND << 8)));
             }
         };
         if let Some(script) = script {
             let status = self.command(&["sh", "-c", &script], &self.code)?;
             if !status.success() {
-                eprintln!("dhole: the setup script in t3.json failed, so the command did not run");
-                return Ok(Some(status));
+                eprintln!(
+                    "dhole: the setup script in t3.json failed ({status}), so the command did not run"
+                );
+                return Ok(Some(ExitStatus::from_raw(NOT_THE_COMMAND << 8)));
             }
         }
         std::fs::write(ready, "")?;

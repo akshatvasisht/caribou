@@ -17,6 +17,9 @@ impl std::fmt::Display for Fatal {
 
 impl std::error::Error for Fatal {}
 
+/// The exit code when the command did not run to its own end, so that it is not taken for a failing command.
+pub const NOT_THE_COMMAND: i32 = 125;
+
 /// The coordinator answered, and the answer was no.
 #[derive(Debug)]
 pub struct Refused(String);

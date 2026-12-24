@@ -812,8 +812,13 @@ fn a_failed_setup_is_reported_and_tried_again() {
     };
     setup("exit 5");
     let (code, shown, _) = pool.run_in(&folder, &["--", "echo", "ran"]);
-    assert_eq!(code, 5);
+    assert_eq!(code, 125, "a failed setup looks like a failed command");
     assert!(shown.contains("the setup script in t3.json failed") && !shown.contains("ran\n"));
+    assert_eq!(
+        pool.run_in(&folder, &["--no-such-option", "1", "--", "true"])
+            .0,
+        125
+    );
     setup("echo ready");
     let (code, shown, _) = pool.run_in(&folder, &["--", "echo", "ran"]);
     assert_eq!((code, shown.as_str()), (0, "ready\nran\n"));
@@ -1543,7 +1548,7 @@ fn only_the_owners_devices_are_answered_and_each_for_itself() {
             "{key}"
         );
         let (code, ..) = pool.run_in(&folder, &["--", "true"]);
-        assert_eq!(code, 1, "{key}");
+        assert_eq!(code, 125, "{key}");
     }
     let mut elsewhere = own.clone();
     elsewhere["Name"] = "other.example.ts.net.".into();

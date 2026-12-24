@@ -14,7 +14,7 @@ mod worker;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::Path;
-use wire::{Res, Settings, call};
+use wire::{NOT_THE_COMMAND, Res, Settings, call};
 
 const USAGE: &str = "usage:
   dhole run [--cores N] [--ram-mb N] [--vram-mb N] [--out PATH] [--resume PATH] [--on MACHINE]
@@ -22,6 +22,8 @@ const USAGE: &str = "usage:
                              runs it, shows its output, exits with its code, brings back each --out
                              --resume: what the command saves as it runs and can continue from. If its
                              machine is lost, the next one gets the last whole save
+                             exit code 125: the command did not run to its own end, for the reason
+                             shown, such as too little memory, a failed setup or a cancel
   dhole attach JOB           follows a job again; stopping run or attach does not stop the job
   dhole submit ...           like run, but only prints the job number
   dhole status [JOB] [--json]
@@ -145,7 +147,7 @@ fn attach(settings: &Settings, job: &Value, key: Value) -> Res<i32> {
             }
             return Ok(match (state.as_str(), news["exit"].as_i64()) {
                 ("completed" | "failed", Some(code)) => code as i32,
-                _ => 1,
+                _ => NOT_THE_COMMAND,
             });
         }
     }
@@ -288,7 +290,7 @@ fn main() {
         _ => Err(USAGE.into()),
     });
     std::process::exit(result.unwrap_or_else(|e| {
-        eprintln!("{e}");
-        1
+        eprintln!("dhole: {e}");
+        NOT_THE_COMMAND
     }));
 }
