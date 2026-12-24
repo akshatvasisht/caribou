@@ -477,9 +477,10 @@ theorem stale_report {s : State ι} (h : Inv s) {a₀ : Alloc ι} (ha₀ : a₀ 
 
 /-! ### Recovery -/
 
-/-- Whatever takes a job back puts it in the queue with a higher token. -/
+/-- Whatever takes a job back puts it in the queue with the next token and nothing else changed. -/
 theorem evict_requeues (s : State ι) (pred : Alloc ι → Bool) {a : Alloc ι} (ha : a ∈ s.alloc)
-    (hp : pred a = true) : requeue a ∈ (evict s pred).queue :=
+    (hp : pred a = true) :
+    ⟨a.spec.id, a.spec.demand, a.spec.each, a.spec.attempts + 1⟩ ∈ (evict s pred).queue :=
   List.mem_append_right _ (List.mem_map.mpr ⟨a, List.mem_filter.mpr ⟨ha, hp⟩, rfl⟩)
 
 /-- **A crashed job is recovered even though its machine stays healthy.** However many heartbeats
@@ -491,10 +492,17 @@ theorem unlisted_job_recovered (L : Nat) {a : Alloc ι} {p : Part ι} (hp : p �
     (hd : p.deadline ≤ now) :
     requeue a ∈ (doTick (beats.foldl (fun s b => doRenew L s b.1 b.2) s) now).queue := by
   induction beats generalizing s with
-  | nil => grind [doTick, evict_requeues, expired]
+  | nil => grind [doTick, evict_requeues, expired, requeue]
   | cons b t ih =>
     refine ih (List.mem_map.mpr ⟨a, ha, ?_⟩) (fun c hc => hb c (by simp [hc])) hc
     simp [hb b (by simp)]
+
+/-- **A heartbeat renews what it lists,** so a job is not handed on while its machine still reports it. -/
+theorem listed_job_renewed (L : Nat) {s : State ι} {a : Alloc ι} (ha : a ∈ s.alloc) (nid : Nat)
+    {held : List (Nat × Nat)} (hh : (a.spec.id, a.spec.attempts) ∈ held) :
+    { a with parts := a.parts.map fun p => { p with deadline := if p.node = nid then s.clock + L else p.deadline } }
+      ∈ (doRenew L s nid held).alloc :=
+  List.mem_map.mpr ⟨a, ha, by simp [hh]⟩
 
 /-- **A reboot strands nothing.** When a machine joins, every job with a part on it is requeued. -/
 theorem join_requeues (s : State ι) (nd : Node ι) {a : Alloc ι} (ha : a ∈ s.alloc)

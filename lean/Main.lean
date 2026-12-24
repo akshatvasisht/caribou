@@ -98,6 +98,11 @@ def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind ×
       ("silent", toJson ((s.nodes.filter (!answers f ·)).map (·.id)))])
   | t => throw s!"unknown event {t}"
 
+-- A heartbeat is granted the coordinator's lease, which is longer than the worker's.
+#guard ((apply 5 ⟨[], [], [⟨⟨7, Res.zero, Res.zero, 0⟩, [⟨1, Res.zero, 9⟩]⟩], 8, 0⟩
+    (.mkObj [("type", "renew"), ("node", 1), ("running", toJson [(7, 0)])])).toOption.map fun r =>
+      r.1.alloc.flatMap (·.parts.map (·.deadline))) = some [5 + coordinatorLease]
+
 def handle (j : Json) : Except String Json := do
   if let .ok _ := j.getObjVal? "config" then
     return .mkObj [("kinds", toJson kinds), ("workerLease", toJson workerLease),

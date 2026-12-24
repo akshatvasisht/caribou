@@ -183,7 +183,7 @@ def spare (slow : Nat) := placed (facts [ask 2 (runs := [(1, [9000]), (2, [2000]
     = [(1, .room)]
 
 -- A job goes elsewhere after a failure.
-def failedOn (l : List Nat) (now := 1000) := facts [ask 1 (failed := l)] (now := now)
+def failedOn (l : List Nat) (now := 1000) := facts [ask 1 (failed := l) (lost := true)] (now := now)
 #guard placed (failedOn [2]) (two ++ [work 1 1]) = [(1, [1])]
 -- Code that exited with an error on one machine is run on another next, at once.
 #guard placed (facts [ask 1 (erred := [2])] (now := 100)) (two ++ [work 1 1]) = [(1, [1])]
@@ -195,9 +195,9 @@ def failedOn (l : List Nat) (now := 1000) := facts [ask 1 (failed := l)] (now :=
 def strict (asks : List Ask) := { facts asks with tooMany := 3 }
 #guard placed (strict [ask 1 (submitted := 300) (failed := [1, 1, 1]), ask 2]) [machine 1 4 0, work 1 1, work 2 1]
     = [(2, [1])]
--- No machine is promised that has gone quiet.
-#guard promise (facts [ask 1 (submitted := 300)] [idle 1, ⟨2, 61, 0, none, none⟩]) (after (two ++ [work 1 1]))
-    = some (1, 1)
+-- The oldest overdue job is promised a machine, but none that has gone quiet.
+#guard promise (facts [ask 1 (submitted := 300), ask 2 (submitted := 400)] [idle 1, ⟨2, 61, 0, none, none⟩])
+    (after (two ++ [work 1 1, work 2 1])) = some (1, 1)
 -- An overdue job that is waiting to try again keeps no machine from others, and is not promised a
 -- machine it would avoid.
 #guard promise (facts [ask 1 (submitted := 0) (failed := [2])] (now := 109)) (after (two ++ [work 1 1])) = none

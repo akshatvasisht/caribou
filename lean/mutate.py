@@ -4,7 +4,7 @@ import os, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-K, P, O, C = "Kernel.lean", "Perf.lean", "Order.lean", "Config.lean"
+K, P, O, C, M = "Kernel.lean", "Perf.lean", "Order.lean", "Config.lean", "Main.lean"
 MUTATIONS = [
     ("over-commit a machine", K, "(∀ nd ∈ s.nodes, Res.le (load (a :: s.alloc) nd.id) nd.cap)", "True"),
     ("place on a machine that is not up", K, "nd.id = p.node ∧ nd.mode = Mode.up)", "nd.id = p.node)"),
@@ -12,9 +12,12 @@ MUTATIONS = [
     ("ignore per-machine needs, so local-only jobs can be rented", K, "  (∀ p ∈ a.parts, Res.le a.spec.each p.demand) ∧\n", "  True ∧\n"),
     ("reboot keeps old work", K, "let s₁ := doLeave s nd.id", "let s₁ := s"),
     ("heartbeat renews jobs it did not list", K, "if (a.spec.id, a.spec.attempts) ∈ held ∧ p.node = nid then", "if p.node = nid then"),
+    ("a heartbeat renews nothing", K, "∈ held ∧ p.node = nid then s.clock + L", "∈ held ∧ p.node = nid then p.deadline"),
+    ("the program grants the worker's lease", M, "pure (step coordinatorLease s e, [])", "pure (step workerLease s e, [])"),
     ("time the coordinator was away counts", K, "p.deadline + (now - s.clock)", "p.deadline + (if now ≤ s.clock then 1 else 0)"),
     ("ignore the fencing token", K, "a.spec.id == jid && a.spec.attempts == att", "a.spec.id == jid"),
     ("requeue without a new token", K, "attempts := a.spec.attempts + 1 }", "attempts := a.spec.attempts }"),
+    ("a job taken back may leave the owner's machines", K, "attempts := a.spec.attempts + 1 }", "attempts := a.spec.attempts + 1, each := Res.zero }"),
     ("leases never expire", K, "a.parts.any (fun p => decide (p.deadline ≤ now))", "false"),
     ("only expire when every part is silent", K, "a.parts.any (fun p => decide (p.deadline ≤ now))", "a.parts.all (fun p => decide (p.deadline ≤ now))"),
     ("accept a duplicate job id", K, "if sp.id < s.next then s", "if False then s"),
@@ -27,9 +30,12 @@ MUTATIONS = [
     ("a submitter's jobs go longest first", O, "usual x ≤ usual y", "usual y ≤ usual x"),
     ("a machine where it never finished counts as fastest", O, ".filter (!·.isEmpty)).map median", ").map median"),
     ("whoever just had a job closed goes first", O, "x.2.since ≤ y.2.since", "y.2.since ≤ x.2.since"),
+    ("the newest overdue job is promised a machine", O, "f.asks.findSome? fun a => do", "f.asks.reverse.findSome? fun a => do"),
     ("an overdue job is promised nothing", O, "guard (overdue f a && !pausing f a)", "guard false"),
     ("a promised machine takes other work", O, "m != nd.id || j == a.job", "m == m || j == a.job"),
     ("go back to where it failed", O, "a.failures.any (·.node == nd.id) || a.erred", "a.erred"),
+    ("go back to a machine that was lost with it", O, "a.failures.any (·.node == nd.id) ||", "a.failures.any (fun x => x.node == nd.id && !x.lost) ||"),
+    ("try again at once after losing a machine", O, "wait f.pause a.failures.length", "wait f.pause (a.failures.filter (!·.lost)).length"),
     ("go back to where the same code went wrong", O, "a.erred.contains nd.id || resting", "resting"),
     ("ignore a machine in trouble", O, "a.erred.contains nd.id || resting f nd.id", "a.erred.contains nd.id"),
     ("doubt strands a job", O, "(!doubtful f a nd || !nodes.any fun m => canTake f a q m && !doubtful f a m)", "!doubtful f a nd"),
@@ -87,6 +93,7 @@ MUTATIONS = [
     ("time left counts runs already outlasted", O, "g.runs.filter (ran < ·)", "g.runs"),
     ("say every waiting job is too big", O, "s.nodes.all fun nd => !couldRun a q nd", "s.nodes.any fun nd => !couldRun a q nd"),
     ("lease margin reversed", P, "L * M * b + σ * a * b ≤ (L + δ) * M * a", "(L + δ) * M * a ≤ L * M * b + σ * a * b"),
+    ("the kernel does not wait longer than the worker", C, "Nat := workerLease + extraWait", "Nat := workerLease"),
     ("no wait before handing a job on", C, "extraWait : Nat := 2 * 60 * 1000", "extraWait : Nat := 0"),
     ("heartbeat slower than the lease", C, "heartbeat : Nat := 30 * 1000", "heartbeat : Nat := 30 * 60 * 1000"),
     ("a proof left as sorry", K, "theorem empty_inv : Inv (State.empty : State ι) := by\n  constructor <;> simp [State.empty, State.ids]", "theorem empty_inv : Inv (State.empty : State ι) := sorry"),

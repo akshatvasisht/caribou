@@ -43,7 +43,8 @@ theorem lease_pos : 0 < coordinatorLease := by decide
 
 /-- Safe: the old copy is dead before the job is handed on (`Lease.lease_safe`). -/
 theorem handover_safe :
-    Lease.MarginOK 1000000 (1000000 - drift) (1000000 + drift) workerLease extraWait stopTime := by
+    Lease.MarginOK 1000000 (1000000 - drift) (1000000 + drift) workerLease
+      (coordinatorLease - workerLease) stopTime := by
   decide
 
 /-- Live: a healthy machine is not evicted. -/
