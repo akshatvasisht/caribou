@@ -24,8 +24,6 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -45,7 +43,7 @@ struct Coordinator {
     _alone: File,
     db: Connection,
     data: PathBuf,
-    disk_full: Arc<AtomicBool>,
+    disk_full: bool,
     output: PathBuf,
     store: PathBuf,
     shelf: Shelf,
@@ -182,11 +180,11 @@ impl Coordinator {
         shelf.tidy(&open)?;
         let mut kernel = Kernel::new(settings.kernel.clone());
         let config = kernel.config()?;
-        let c = Coordinator {
+        let mut c = Coordinator {
             _alone: alone,
             db,
             data,
-            disk_full: Arc::new(AtomicBool::new(false)),
+            disk_full: false,
             output,
             store,
             shelf,
@@ -289,12 +287,12 @@ impl Coordinator {
         Duration::from_millis(self.config.heartbeat / self.scale)
     }
 
-    fn look_at_disk(&self) {
+    fn look_at_disk(&mut self) {
         match machine::disk_free_mb(&self.data) {
             Err(e) => println!("disk not measured: {e}"),
             Ok(free) => {
                 let full = free < self.settings.disk_reserve_mb;
-                if full != self.disk_full.swap(full, Ordering::Relaxed) {
+                if full != std::mem::replace(&mut self.disk_full, full) {
                     println!("{free} MB of disk is free");
                 }
             }
@@ -306,7 +304,7 @@ impl Coordinator {
         if !self.cannot_place.is_empty() {
             notes.push(format!("jobs cannot be placed: {}", self.cannot_place));
         }
-        if self.disk_full.load(Ordering::Relaxed) {
+        if self.disk_full {
             let disk = "the coordinator's disk is nearly full, so code, output and results wait";
             notes.push(disk.into());
         }
@@ -656,7 +654,7 @@ impl Coordinator {
             return Ok(None);
         };
         let ours = self.has(node, (output.job, output.attempt))?;
-        let mut later = ours && self.disk_full.load(Ordering::Relaxed);
+        let mut later = ours && self.disk_full;
         if ours
             && !later
             && let Err(e) = self.save_output(output)
@@ -870,7 +868,7 @@ impl Coordinator {
             nodes,
             jobs,
             notes: self.notes()?,
-            full: self.disk_full.load(Ordering::Relaxed),
+            full: self.disk_full,
         })
     }
 
@@ -1013,7 +1011,6 @@ fn serve(
     stream: TcpStream,
     access: &Access,
     (store, shelf): (&Path, &Shelf),
-    full: &AtomicBool,
     queue: Sender<(Request, Sender<Answer>)>,
 ) -> Res<()> {
     stream.set_read_timeout(Some(TIMEOUT))?;
@@ -1041,9 +1038,6 @@ fn serve(
     let mut part = None;
     match &mut request {
         Request::Git(Git { service }) => {
-            if service == "receive-pack" && full.load(Ordering::Relaxed) {
-                return Err("the disk is nearly full".into());
-            }
             let free = machine::disk_free_mb(store).unwrap_or(u64::MAX / MB);
             let room = free.saturating_sub(shelf.reserve_mb) * MB;
             return code::serve(store, service, room, input);
@@ -1118,14 +1112,13 @@ pub fn run(settings: &Settings) -> Res<()> {
     let listener = TcpListener::bind(address)?;
     let mut coordinator = Coordinator::open(settings)?;
     let (sender, requests) = mpsc::channel();
-    let (store, full) = (coordinator.store.clone(), coordinator.disk_full.clone());
-    let shelf = coordinator.shelf.clone();
+    let (store, shelf) = (coordinator.store.clone(), coordinator.shelf.clone());
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let (queue, store, full) = (sender.clone(), store.clone(), full.clone());
+            let (queue, store) = (sender.clone(), store.clone());
             let (access, shelf) = (access.clone(), shelf.clone());
             std::thread::spawn(move || {
-                let _ = serve(stream, &access, (&store, &shelf), &full, queue);
+                let _ = serve(stream, &access, (&store, &shelf), queue);
             });
         }
     });
@@ -1139,7 +1132,7 @@ pub fn run(settings: &Settings) -> Res<()> {
         still_alive()?;
         if cleaned.is_none_or(|t| t.elapsed() > Duration::from_millis(DAY_MS)) {
             survive("old history not deleted", coordinator.forget_old_history())?;
-            if !coordinator.disk_full.load(Ordering::Relaxed) {
+            if !coordinator.disk_full {
                 let data = coordinator.data.clone();
                 std::thread::spawn(move || {
                     if let Err(e) = database::back_up(&data) {

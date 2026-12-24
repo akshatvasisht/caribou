@@ -1470,10 +1470,19 @@ fn unused_copies_and_sent_code_are_deleted() {
     let folder = pool.project();
     pool.prints(&folder, "touch cache", "");
     pool.prints(&folder, "test ! -e cache", "");
-    sleep(1000);
-    pool.restart_with(json!({}));
     let store = pool.dir.join("data/code.git");
-    assert_eq!(git(&store, &["for-each-ref"]), "");
+    let kept = |pool: &mut Pool| {
+        sleep(1000);
+        pool.restart_with(json!({}));
+        ["refs/code", "refs/results"]
+            .map(|kind| git(&store, &["for-each-ref", kind]).lines().count())
+    };
+    assert_eq!(kept(&mut pool), [0, 0]);
+    let args = ["--out", "made", "--", "sh", "-c", "echo > made"];
+    let ended = pool.submit_from("", &folder, &args);
+    pool.wait_for(ended, "completed");
+    pool.submit_from("", &folder, &["--in", "/no/such/path", "--", "true"]);
+    assert_eq!(kept(&mut pool), [1, 1], "a job still needs them");
 }
 
 #[test]
@@ -1809,7 +1818,18 @@ fn nothing_is_lost_while_the_coordinators_disk_is_nearly_full() {
     for job in jobs {
         write(format!("{go}-{job}"), "");
         sleep(3000);
+        let shown = pool.status(job);
+        assert!(
+            shown.contains("placed on") && shown.contains("tail: first"),
+            "{shown}"
+        );
     }
+    let results = ["for-each-ref", "refs/results"];
+    assert_eq!(
+        git(&pool.dir.join("data/code.git"), &results),
+        "",
+        "sent to a full disk"
+    );
     pool.restart_with(json!({"disk_reserve_mb": 0}));
     for job in jobs {
         let mut attach = pool.command(&["attach", &job.to_string()]);
