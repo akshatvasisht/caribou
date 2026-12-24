@@ -75,16 +75,16 @@ structure State (ι : Type) where
   nodes : List (Node ι)
   queue : List (Spec ι)
   alloc : List (Alloc ι)
-  /-- Closed jobs: completed or cancelled. -/
-  done : List Nat
+  /-- Every job number below this was used. One that is neither waiting nor running is closed. -/
+  next : Nat
   clock : Nat
 
 variable {ι : Type}
 
-def State.empty : State ι := ⟨[], [], [], [], 0⟩
+def State.empty : State ι := ⟨[], [], [], 0, 0⟩
 
 def State.ids (s : State ι) : List Nat :=
-  s.queue.map (·.id) ++ s.alloc.map (·.spec.id) ++ s.done
+  s.queue.map (·.id) ++ s.alloc.map (·.spec.id)
 
 def partLoad : List (Part ι) → Nat → Res ι
   | [], _ => Res.zero
@@ -123,8 +123,8 @@ def expired (now : Nat) (a : Alloc ι) : Bool := a.parts.any (fun p => decide (p
 def isAttempt (jid att : Nat) (a : Alloc ι) : Bool := a.spec.id == jid && a.spec.attempts == att
 
 def doSubmit (s : State ι) (sp : Spec ι) : State ι :=
-  if sp.id ∈ s.ids then s
-  else { s with queue := s.queue ++ [{ sp with attempts := 0 }] }
+  if sp.id < s.next then s
+  else { s with queue := s.queue ++ [{ sp with attempts := 0 }], next := sp.id + 1 }
 
 def doLeave (s : State ι) (nid : Nat) : State ι :=
   let s₁ := evict s (onNode nid)
@@ -172,18 +172,15 @@ def doPlace [DecidableRel (@Res.le ι)] (L : Nat) (s : State ι) (jid : Nat)
 def doComplete (s : State ι) (jid att : Nat) : State ι :=
   match takeBy (isAttempt jid att) s.alloc with
   | none => s
-  | some (_, rest) => { s with alloc := rest, done := jid :: s.done }
+  | some (_, rest) => { s with alloc := rest }
 
 /-- The attempt died but the machine is fine. The job goes back to the queue. -/
 def doFail (s : State ι) (jid att : Nat) : State ι := evict s (isAttempt jid att)
 
 /-- Close a waiting or running job for good. -/
 def doCancel (s : State ι) (jid : Nat) : State ι :=
-  if jid ∈ s.queue.map (·.id) ++ s.alloc.map (·.spec.id) then
-    { s with queue := s.queue.filter (fun q => q.id != jid)
-             alloc := s.alloc.filter (fun a => a.spec.id != jid)
-             done := jid :: s.done }
-  else s
+  { s with queue := s.queue.filter (fun q => q.id != jid)
+           alloc := s.alloc.filter (fun a => a.spec.id != jid) }
 
 def doTick (s : State ι) (now : Nat) : State ι :=
   if now ≤ s.clock then s else evict { s with clock := now } (expired now)
@@ -215,8 +212,10 @@ def step [DecidableRel (@Res.le ι)] (L : Nat) (s : State ι) : Event ι → Sta
 structure Inv (s : State ι) : Prop where
   /-- No machine is granted more than its capacity in any resource kind. -/
   cap : ∀ nd ∈ s.nodes, Res.le (load s.alloc nd.id) nd.cap
-  /-- A job is in exactly one place: waiting, running or closed. -/
+  /-- A job is waiting or running, never both or twice. -/
   ids : s.ids.Nodup
+  /-- A new job number was never used before. -/
+  fresh : ∀ j ∈ s.ids, j < s.next
   /-- Every part sits on a known machine whose owner is not using it. -/
   ref : ∀ a ∈ s.alloc, ∀ p ∈ a.parts, ∃ nd ∈ s.nodes, nd.id = p.node ∧ nd.mode ≠ Mode.ownerBusy
   /-- No part outlives its lease. -/
@@ -351,9 +350,11 @@ theorem evict_free (s : State ι) (nid : Nat) : Free (evict s (onNode nid)) nid 
 
 /-- Shrinking the running set, with everything else fixed, is safe. -/
 theorem Inv.shrink {s s' : State ι} (h : Inv s) (hn : s'.nodes = s.nodes)
-    (ha : s'.alloc.Sublist s.alloc) (hc : s'.clock = s.clock) (hi : s'.ids.Nodup) : Inv s' where
+    (ha : s'.alloc.Sublist s.alloc) (hc : s'.clock = s.clock) (hi : s'.ids.Nodup)
+    (hf : ∀ j ∈ s'.ids, j < s'.next) : Inv s' where
   cap nd hnd := Res.le_trans (load_sublist _ ha) (h.cap nd (hn ▸ hnd))
   ids := hi
+  fresh := hf
   ref a m p hp := by rw [hn]; exact h.ref a (ha.subset m) p hp
   lease a m p hp := by rw [hc]; exact h.lease a (ha.subset m) p hp
   nodes := by rw [hn]; exact h.nodes
@@ -361,6 +362,7 @@ theorem Inv.shrink {s s' : State ι} (h : Inv s) (hn : s'.nodes = s.nodes)
 
 theorem evict_inv {s : State ι} (h : Inv s) (pred : Alloc ι → Bool) : Inv (evict s pred) :=
   h.shrink rfl List.filter_sublist rfl ((evict_ids s pred).nodup_iff.mpr h.ids)
+    fun j hj => h.fresh j ((evict_ids s pred).subset hj)
 
 theorem doLeave_inv {s : State ι} (h : Inv s) (nid : Nat) : Inv (doLeave s nid) := by
   have h1 := evict_inv h (onNode nid)
@@ -368,6 +370,7 @@ theorem doLeave_inv {s : State ι} (h : Inv s) (nid : Nat) : Inv (doLeave s nid)
   exact {
     cap := fun nd hnd => h1.cap nd (List.mem_filter.mp hnd).1
     ids := h1.ids
+    fresh := h1.fresh
     ref := fun a ha p hp => by
       obtain ⟨nd, hnd, hid, hm⟩ := h1.ref a ha p hp
       refine ⟨nd, List.mem_filter.mpr ⟨hnd, ?_⟩, hid, hm⟩
@@ -386,6 +389,7 @@ theorem doJoin_inv {s : State ι} (h : Inv s) (nd : Node ι) : Inv (doJoin s nd)
         rw [load_zero _ _ hfree]; exact Res.zero_le _
       · exact h1.cap m hm
     ids := h1.ids
+    fresh := h1.fresh
     ref := fun a ha p hp => by
       obtain ⟨m, hm, r⟩ := h1.ref a ha p hp
       exact ⟨m, List.mem_cons_of_mem _ hm, r⟩
@@ -403,28 +407,35 @@ theorem doSubmit_inv {s : State ι} (h : Inv s) (sp : Spec ι) : Inv (doSubmit s
   unfold doSubmit
   split
   · exact h
-  · rename_i hnot
-    refine h.shrink rfl (List.Sublist.refl _) rfl ?_
-    have hperm : (State.ids { s with queue := s.queue ++ [{ sp with attempts := 0 }] }).Perm
+  · rename_i hnew
+    have hperm : (State.ids { s with queue := s.queue ++ [{ sp with attempts := 0 }], next := sp.id + 1 }).Perm
         (sp.id :: s.ids) := by
       rw [List.perm_iff_count]; intro a
       simp only [State.ids, List.map_append, List.map_cons, List.map_nil, List.count_append,
         List.count_cons, List.count_nil]
       omega
-    exact hperm.nodup_iff.mpr (List.nodup_cons.mpr ⟨hnot, h.ids⟩)
+    refine h.shrink rfl (List.Sublist.refl _) rfl
+      (hperm.nodup_iff.mpr (List.nodup_cons.mpr ⟨fun hm => hnew (h.fresh _ hm), h.ids⟩)) fun j hj => ?_
+    show j < sp.id + 1
+    rcases List.mem_cons.mp (hperm.subset hj) with rfl | hj
+    · omega
+    · have := h.fresh j hj; omega
+
+theorem doRenew_ids (L : Nat) (s : State ι) (nid : Nat) (r : List (Nat × Nat)) :
+    (doRenew L s nid r).ids = s.ids := by
+  have e : (s.alloc.map (renewAlloc nid r (s.clock + L))).map (·.spec.id) = s.alloc.map (·.spec.id) := by
+    rw [List.map_map]; apply List.map_congr_left; intro a _
+    simp [renewAlloc_spec]
+  show s.queue.map (·.id) ++ (s.alloc.map (renewAlloc nid r (s.clock + L))).map (·.spec.id) = _
+  rw [e]; rfl
 
 theorem doRenew_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (nid : Nat)
     (r : List (Nat × Nat)) : Inv (doRenew L s nid r) := {
     cap := fun nd hnd => by
       show Res.le (load (s.alloc.map _) nd.id) nd.cap
       rw [load_renew]; exact h.cap nd hnd
-    ids := by
-      have e : (s.alloc.map (renewAlloc nid r (s.clock + L))).map (·.spec.id)
-          = s.alloc.map (·.spec.id) := by
-        rw [List.map_map]; apply List.map_congr_left; intro a _
-        simp [renewAlloc_spec]
-      show (s.queue.map (·.id) ++ (s.alloc.map (renewAlloc nid r (s.clock + L))).map (·.spec.id) ++ s.done).Nodup
-      rw [e]; exact h.ids
+    ids := (doRenew_ids L s nid r).symm ▸ h.ids
+    fresh := fun j hj => h.fresh j (doRenew_ids L s nid r ▸ hj)
     ref := fun a ha p hp => by
       obtain ⟨b, hb, rfl⟩ := List.mem_map.mp ha
       obtain ⟨p', hp', hn, _, _⟩ := renew_part hp
@@ -457,7 +468,7 @@ theorem doTick_inv {s : State ι} (h : Inv s) (now : Nat) : Inv (doTick s now) :
   · exact h
   · have h1 := evict_inv h (expired now)
     exact {
-      cap := h1.cap, ids := h1.ids, ref := h1.ref, nodes := h1.nodes, granted := h1.granted
+      cap := h1.cap, ids := h1.ids, fresh := h1.fresh, ref := h1.ref, nodes := h1.nodes, granted := h1.granted
       lease := fun a ha p hp => by
         have := (List.mem_filter.mp ha).2
         simp only [expired, Bool.not_eq_true', List.any_eq_false, decide_eq_true_eq] at this
@@ -499,6 +510,11 @@ theorem doPlace_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (jid : Nat
           unfold doPlace at this
           rw [htake] at this
           simpa only [ite_eq_left (show Admissible s _ from ⟨g1, g2, g3, g4, g5⟩)] using this
+        fresh := by
+          have := fun j hj => h.fresh j ((doPlace_ids L s jid split).subset hj)
+          unfold doPlace at this
+          rw [htake] at this
+          simpa only [ite_eq_left (show Admissible s _ from ⟨g1, g2, g3, g4, g5⟩)] using this
         ref := fun a ha p hp => by
           rcases List.mem_cons.mp ha with rfl | ha
           · obtain ⟨nd, hnd, hid, hup⟩ := g4 p hp
@@ -518,68 +534,43 @@ theorem doPlace_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (jid : Nat
     · exact h
 end ops
 
-theorem doComplete_ids (s : State ι) (jid att : Nat) : (doComplete s jid att).ids.Perm s.ids := by
+/-- Closing one job takes away its number and no other. -/
+theorem doComplete_ids (s : State ι) (jid att : Nat) :
+    (doComplete s jid att).ids.Sublist s.ids ∧
+    ∀ j ∈ s.ids, j ∈ (doComplete s jid att).ids ∨ j = jid := by
   unfold doComplete
   split
-  · exact List.Perm.refl _
+  · exact ⟨.refl _, fun _ => .inl⟩
   · rename_i x rest htake
-    obtain ⟨hx, hperm, _⟩ := takeBy_some _ _ _ _ htake
+    obtain ⟨hx, hperm, hsub⟩ := takeBy_some _ _ _ _ htake
     have hxid : x.spec.id = jid := by simp [isAttempt] at hx; exact hx.1
-    rw [List.perm_iff_count]
-    intro b
-    have := (hperm.map (fun q : Alloc ι => q.spec.id)).count_eq b
-    simp only [State.ids, List.map_cons, List.count_cons, List.count_append, hxid] at this ⊢
-    omega
+    refine ⟨(List.Sublist.refl _).append (hsub.map _), fun j hj => ?_⟩
+    rcases List.mem_append.mp hj with hj | hj
+    · exact .inl (List.mem_append_left _ hj)
+    · rcases List.mem_cons.mp ((hperm.map (fun a : Alloc ι => a.spec.id)).subset hj) with e | hj
+      · exact .inr (e.trans hxid)
+      · exact .inl (List.mem_append_right _ hj)
 
 theorem doComplete_inv {s : State ι} (h : Inv s) (jid att : Nat) : Inv (doComplete s jid att) := by
-  have hids := (doComplete_ids s jid att).nodup_iff.mpr h.ids
-  unfold doComplete at hids ⊢
+  have hsub := (doComplete_ids s jid att).1
+  have hf := fun j hj => h.fresh j (hsub.subset hj)
+  have hids := h.ids.sublist hsub
+  unfold doComplete at hids hf ⊢
   split
   · exact h
   · rename_i x rest htake
-    rw [htake] at hids
-    exact h.shrink rfl (takeBy_some _ _ _ _ htake).2.2 rfl hids
+    rw [htake] at hids hf
+    exact h.shrink rfl (takeBy_some _ _ _ _ htake).2.2 rfl hids hf
 
-theorem doCancel_ids {s : State ι} (h : Inv s) (jid : Nat) : (doCancel s jid).ids.Perm s.ids := by
-  unfold doCancel
-  split
-  · rename_i hmem
-    have eq : (s.queue.filter (fun q => q.id != jid)).map (·.id)
-        = (s.queue.map (·.id)).filter (· != jid) := by simp [List.filter_map, Function.comp_def]
-    have ea : (s.alloc.filter (fun a => a.spec.id != jid)).map (·.spec.id)
-        = (s.alloc.map (·.spec.id)).filter (· != jid) := by simp [List.filter_map, Function.comp_def]
-    have hn := h.ids
-    unfold State.ids at hn ⊢
-    simp only [eq, ea]
-    have hd : jid ∉ s.done := fun hd => by
-      rw [List.nodup_append] at hn; exact hn.2.2 jid hmem jid hd rfl
-    rw [List.perm_iff_count]
-    intro b
-    by_cases hb : b = jid
-    · subst hb
-      have h1 := (List.nodup_iff_count.mp hn) b
-      have h2 : 0 < (s.queue.map (·.id) ++ s.alloc.map (·.spec.id)).count b :=
-        List.count_pos_iff.mpr hmem
-      have h3 : s.done.count b = 0 := List.count_eq_zero.mpr hd
-      simp only [List.count_append, List.count_cons] at h1 h2 ⊢
-      have e1 : ((s.queue.map (·.id)).filter (· != b)).count b = 0 :=
-        List.count_eq_zero.mpr (by simp)
-      have e2 : ((s.alloc.map (·.spec.id)).filter (· != b)).count b = 0 :=
-        List.count_eq_zero.mpr (by simp)
-      simp [e1, e2, h3]; omega
-    · simp only [List.count_append, List.count_cons]
-      rw [List.count_filter (by simp [hb]), List.count_filter (by simp [hb])]
-      simp [Ne.symm hb]
-  · exact List.Perm.refl _
+/-- Cancelling closes the job wherever it was, and no other. -/
+theorem doCancel_ids (s : State ι) (jid j : Nat) : j ∈ (doCancel s jid).ids ↔ j ∈ s.ids ∧ j ≠ jid := by
+  simp only [doCancel, State.ids, List.mem_append, List.mem_map, List.mem_filter, bne_iff_ne]
+  grind
 
-theorem doCancel_inv {s : State ι} (h : Inv s) (jid : Nat) : Inv (doCancel s jid) := by
-  have hids := (doCancel_ids h jid).nodup_iff.mpr h.ids
-  unfold doCancel at hids ⊢
-  split
-  · rename_i hm
-    rw [ite_eq_left hm] at hids
-    exact h.shrink rfl List.filter_sublist rfl hids
-  · exact h
+theorem doCancel_inv {s : State ι} (h : Inv s) (jid : Nat) : Inv (doCancel s jid) :=
+  h.shrink rfl List.filter_sublist rfl
+    (h.ids.sublist ((List.filter_sublist.map _).append (List.filter_sublist.map _)))
+    fun j hj => h.fresh j ((doCancel_ids s jid j).mp hj).1
 
 section main
 variable [DecidableRel (@Res.le ι)]
@@ -611,29 +602,57 @@ theorem reachable_inv {L : Nat} (hL : 0 < L) {s : State ι} (h : Reachable L s) 
   | init => exact empty_inv
   | step e _ ih => exact step_inv ih L hL e
 
-/-- **No job is lost or invented.** Only `submit` changes the set of known jobs. -/
-theorem step_ids {s : State ι} (h : Inv s) (L : Nat) (e : Event ι)
-    (he : ∀ sp, e ≠ Event.submit sp) : (step L s e).ids.Perm s.ids := by
+/-- **No job is lost.** Only cancelling or completing a job closes it. -/
+theorem step_keeps (L : Nat) (s : State ι) (e : Event ι) {j : Nat} (hj : j ∈ s.ids)
+    (hc : e ≠ .cancel j) (hd : ∀ a, e ≠ .complete j a) : j ∈ (step L s e).ids := by
   cases e with
-  | submit sp => exact absurd rfl (he sp)
-  | cancel j => exact doCancel_ids h j
-  | join nd => exact evict_ids s _
-  | leave n => exact evict_ids s _
-  | renew n r =>
-    have e : (s.alloc.map (renewAlloc n r (s.clock + L))).map (·.spec.id)
-        = s.alloc.map (·.spec.id) := by
-      rw [List.map_map]; apply List.map_congr_left; intro a _
-      simp [renewAlloc_spec]
-    show (s.queue.map (·.id) ++ (s.alloc.map (renewAlloc n r (s.clock + L))).map (·.spec.id) ++ s.done).Perm _
-    rw [e]; exact List.Perm.refl _
-  | place j sp => exact doPlace_ids L s j sp
-  | complete j a => exact doComplete_ids s j a
-  | fail j a => exact evict_ids s _
+  | submit sp =>
+    simp only [step, doSubmit]; split
+    · exact hj
+    · simp only [State.ids, List.map_append, List.mem_append] at hj ⊢; grind
+  | cancel k => exact (doCancel_ids s k j).mpr ⟨hj, fun e => hc (e ▸ rfl)⟩
+  | join nd => exact (evict_ids s _).symm.subset hj
+  | leave n => exact (evict_ids s _).symm.subset hj
+  | renew n r => exact (doRenew_ids L s n r).symm ▸ hj
+  | place k sp => exact (doPlace_ids L s k sp).symm.subset hj
+  | complete k a => exact ((doComplete_ids s k a).2 j hj).resolve_right fun e => hd a (e ▸ rfl)
+  | fail k a => exact (evict_ids s _).symm.subset hj
   | tick t =>
-    show (doTick s t).ids.Perm s.ids
-    unfold doTick; split
-    · exact List.Perm.refl _
-    · exact evict_ids { s with clock := t } _
+    simp only [step, doTick]; split
+    · exact hj
+    · exact (evict_ids { s with clock := t } _).symm.subset hj
+
+/-- **A closed job never comes back,** and nothing appears that was not submitted. -/
+theorem step_closed (L : Nat) (s : State ι) (e : Event ι) {j : Nat} (hn : j < s.next) (hj : j ∉ s.ids) :
+    j < (step L s e).next ∧ j ∉ (step L s e).ids := by
+  cases e with
+  | submit sp =>
+    simp only [step, doSubmit]; split
+    · exact ⟨hn, hj⟩
+    · simp only [State.ids, List.map_append, List.mem_append, List.map_cons, List.map_nil,
+        List.mem_singleton] at hj ⊢
+      refine ⟨by omega, ?_⟩
+      rintro ((h | h) | h)
+      · exact hj (.inl h)
+      · omega
+      · exact hj (.inr h)
+  | cancel k => exact ⟨hn, fun h => hj ((doCancel_ids s k j).mp h).1⟩
+  | join nd => exact ⟨hn, fun h => hj ((evict_ids s _).subset h)⟩
+  | leave n => exact ⟨hn, fun h => hj ((evict_ids s _).subset h)⟩
+  | renew n r => exact ⟨hn, fun h => hj (doRenew_ids L s n r ▸ h)⟩
+  | place k sp =>
+    refine ⟨?_, fun h => hj ((doPlace_ids L s k sp).subset h)⟩
+    simp only [step, doPlace]; split
+    · exact hn
+    · split <;> exact hn
+  | complete k a =>
+    refine ⟨?_, fun h => hj ((doComplete_ids s k a).1.subset h)⟩
+    simp only [step, doComplete]; split <;> exact hn
+  | fail k a => exact ⟨hn, fun h => hj ((evict_ids s _).subset h)⟩
+  | tick t =>
+    simp only [step, doTick]; split
+    · exact ⟨hn, hj⟩
+    · exact ⟨hn, fun h => hj ((evict_ids { s with clock := t } _).subset h)⟩
 
 /-! ## What that buys -/
 
@@ -676,47 +695,14 @@ theorem never_on_node_lacking {s : State ι} (h : Inv s) {nd : Node ι} (hnd : n
   rw [heq] at h2 h3
   omega
 
-/-- A closed job is never waiting or running again. -/
-theorem closed_never_runs {s : State ι} (h : Inv s) {j : Nat} (hj : j ∈ s.done) :
-    j ∉ s.queue.map (·.id) ∧ j ∉ s.alloc.map (·.spec.id) := by
-  have hi := h.ids
-  unfold State.ids at hi
-  rw [List.nodup_append] at hi
-  exact ⟨fun hm => hi.2.2 j (List.mem_append_left _ hm) j hj rfl,
-         fun hm => hi.2.2 j (List.mem_append_right _ hm) j hj rfl⟩
-
-theorem done_forever (L : Nat) (s : State ι) (e : Event ι) : ∀ j ∈ s.done, j ∈ (step L s e).done := by
-  intro j hj
-  cases e with
-  | submit sp => simp only [step, doSubmit]; split <;> exact hj
-  | cancel k => simp only [step, doCancel]; split <;> simp [hj]
-  | place k sp =>
-    simp only [step, doPlace]; split
-    · exact hj
-    · split <;> exact hj
-  | complete k a => simp only [step, doComplete]; split <;> simp [hj]
-  | tick t => simp only [step, doTick]; split <;> exact hj
-  | join _ | leave _ | renew _ _ | fail _ _ => exact hj
-
-/-- Cancelling closes the job wherever it was. -/
-theorem cancel_closes {s : State ι} {j : Nat} (hj : j ∈ s.ids) : j ∈ (doCancel s j).done := by
-  unfold doCancel
-  split
-  · simp
-  · rename_i hn
-    unfold State.ids at hj
-    rcases List.mem_append.mp hj with h | h
-    · exact absurd h hn
-    · exact h
-
 /-! ### Fencing -/
 
 theorem alloc_unique {s : State ι} (h : Inv s) {a b : Alloc ι} (ha : a ∈ s.alloc) (hb : b ∈ s.alloc)
     (e : a.spec.id = b.spec.id) : a = b := by
   have hi := h.ids
   unfold State.ids at hi
-  rw [List.nodup_append, List.nodup_append] at hi
-  exact inj_of_nodup_map (fun x : Alloc ι => x.spec.id) hi.1.2.1 ha hb e
+  rw [List.nodup_append] at hi
+  exact inj_of_nodup_map (fun x : Alloc ι => x.spec.id) hi.2.1 ha hb e
 
 theorem isAttempt_false {s : State ι} (h : Inv s) {a₀ : Alloc ι} (ha₀ : a₀ ∈ s.alloc) {att : Nat}
     (hatt : att ≠ a₀.spec.attempts) : ∀ a ∈ s.alloc, isAttempt a₀.spec.id att a = false := by
@@ -747,20 +733,23 @@ theorem fail_stale {s : State ι} (h : Inv s) {a₀ : Alloc ι} (ha₀ : a₀ �
 /-- Delivering a completion twice is the same as once. -/
 theorem complete_idem {s : State ι} (h : Inv s) (jid att : Nat) :
     doComplete (doComplete s jid att) jid att = doComplete s jid att := by
-  have h' := doComplete_inv h jid att
-  by_cases hT : takeBy (isAttempt jid att) s.alloc = none
-  · have e : doComplete s jid att = s := by unfold doComplete; rw [hT]
+  cases hT : takeBy (isAttempt jid att) s.alloc with
+  | none =>
+    have e : doComplete s jid att = s := by unfold doComplete; rw [hT]
     rw [e, e]
-  · have hdone : jid ∈ (doComplete s jid att).done := by
-      unfold doComplete; split
-      · contradiction
-      · simp
-    have hnot := (closed_never_runs h' hdone).2
-    generalize doComplete s jid att = t at *
+  | some x =>
+    obtain ⟨hx, hperm, _⟩ := takeBy_some _ _ _ _ hT
+    have e : doComplete s jid att = { s with alloc := x.2 } := by unfold doComplete; rw [hT]
+    rw [e]
     unfold doComplete
     rw [(takeBy_none _ _).mpr]
     intro a ha
-    have : a.spec.id ≠ jid := fun e => hnot (List.mem_map.mpr ⟨a, ha, e⟩)
+    have hi := h.ids
+    unfold State.ids at hi
+    rw [List.nodup_append] at hi
+    have := List.nodup_cons.mp ((hperm.map (fun a : Alloc ι => a.spec.id)).nodup_iff.mp hi.2.1)
+    have hx : x.1.spec.id = jid := by simp [isAttempt] at hx; exact hx.1
+    have : a.spec.id ≠ jid := fun e => this.1 (List.mem_map.mpr ⟨a, ha, e.trans hx.symm⟩)
     simp [isAttempt, this]
 
 /-! ### Recovery -/
@@ -818,8 +807,8 @@ theorem queue_unique {s : State ι} (h : Inv s) {a b : Spec ι} (ha : a ∈ s.qu
     (e : a.id = b.id) : a = b := by
   have hi := h.ids
   unfold State.ids at hi
-  rw [List.nodup_append, List.nodup_append] at hi
-  exact inj_of_nodup_map (fun x : Spec ι => x.id) hi.1.1 ha hb e
+  rw [List.nodup_append] at hi
+  exact inj_of_nodup_map (fun x : Spec ι => x.id) hi.1 ha hb e
 
 theorem doPlace_mono (L : Nat) (s : State ι) (j : Nat) (sp : List (Nat × Res ι)) :
     (doPlace L s j sp).nodes = s.nodes ∧ (doPlace L s j sp).queue.Sublist s.queue ∧
@@ -887,8 +876,8 @@ theorem placeOn_accepts (L : Nat) {s : State ι} (h : Inv s) {q : Spec ι} (hq :
       have hnd' := (hperm.map (fun x : Spec ι => x.id)).nodup_iff.mp (by
         have hi := h.ids
         unfold State.ids at hi
-        rw [List.nodup_append, List.nodup_append] at hi
-        exact hi.1.1)
+        rw [List.nodup_append] at hi
+        exact hi.1)
       rw [List.map_cons, List.nodup_cons] at hnd'
       exact hnd'.1
 

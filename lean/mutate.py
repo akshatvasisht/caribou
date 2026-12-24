@@ -4,7 +4,7 @@ import os, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-K, P, O, D, C = "Kernel.lean", "Perf.lean", "Order.lean", "Closed.lean", "Config.lean"
+K, P, O, C = "Kernel.lean", "Perf.lean", "Order.lean", "Config.lean"
 MUTATIONS = [
     ("over-commit a machine", K, "(∀ nd ∈ s.nodes, Res.le (load (a :: s.alloc) nd.id) nd.cap)", "True"),
     ("place on a machine that is not up", K, "nd.id = p.node ∧ nd.mode = Mode.up)", "nd.id = p.node)"),
@@ -16,9 +16,10 @@ MUTATIONS = [
     ("requeue without a new token", K, "attempts := a.spec.attempts + 1 }", "attempts := a.spec.attempts }"),
     ("leases never expire", K, "a.parts.any (fun p => decide (p.deadline ≤ now))", "false"),
     ("only expire when every part is silent", K, "a.parts.any (fun p => decide (p.deadline ≤ now))", "a.parts.all (fun p => decide (p.deadline ≤ now))"),
-    ("accept a duplicate job id", K, "if sp.id ∈ s.ids then s", "if False then s"),
-    ("cancel leaves the job running", K, "alloc := s.alloc.filter (fun a => a.spec.id != jid)\n", "alloc := s.alloc\n"),
-    ("cancel forgets the job", K, "             done := jid :: s.done }\n  else s", "             done := s.done }\n  else s"),
+    ("accept a duplicate job id", K, "if sp.id < s.next then s", "if False then s"),
+    ("cancel leaves the job running", K, "alloc := s.alloc.filter (fun a => a.spec.id != jid) }", "alloc := s.alloc }"),
+    ("completing takes the job off the queue only", K, "{ s with alloc := rest }", "s"),
+    ("forget the highest job number", K, "else { s with queue := s.queue ++ [{ sp with attempts := 0 }], next := sp.id + 1 }", "else { s with queue := s.queue ++ [{ sp with attempts := 0 }] }"),
     ("filling gives up after the first machine", K, "then tryJob L j ns s else", "then s else"),
     ("one submitter goes first every time", O, "turns (a.who :: placed) rest", "turns placed rest"),
     ("whoever just had a job closed goes first", O, "x.2.since ≤ y.2.since", "y.2.since ≤ x.2.since"),
@@ -42,6 +43,7 @@ MUTATIONS = [
     ("use a machine whose owner is there", O, "nd.mode == .up && answers f nd", "answers f nd"),
     ("promise a machine that has gone quiet", O, "ready f nd && couldRun a q nd\n    let", "couldRun a q nd\n    let"),
     ("no job is ever overdue", O, "decide (a.submitted + f.patience ≤ f.now)", "false"),
+    ("give up one failure early", O, "f.tooMany ≤ failed.length ∨", "f.tooMany ≤ failed.length + 1 ∨"),
     ("fail for ever", O, "f.tooMany ≤ failed.length ∨ ", ""),
     ("be lost for ever", O, " ∨ f.mostLost ≤ lost.length", ""),
     ("count losses as failures", O, "f.tooMany ≤ failed.length", "f.tooMany ≤ a.failures.length"),
@@ -77,12 +79,11 @@ MUTATIONS = [
     ("a job with no past is about to end", O, "if g.runs.isEmpty then none", "if g.runs.isEmpty then some 0"),
     ("count on room nobody gives back", O, "g.job == al.spec.id && ", ""),
     ("say every waiting job is too big", O, "s.nodes.all fun nd => !couldRun a q nd", "s.nodes.any fun nd => !couldRun a q nd"),
-    ("a used job number counts as new", D, "decide (next ≤ sp.id)", "decide (next ≤ sp.id + 1)"),
-    ("forget the highest job number", D, "max next (sp.id + 1)", "next"),
     ("prefer the slower option", P, "if f o * (100 + m) ≤ f best * 100 then o else best", "if f best * 100 ≤ f o * (100 + m) then o else best"),
     ("skip the last layer count when splitting", P, "(List.range (n + 1))", "(List.range n)"),
     ("lease margin reversed", P, "L * M * b + σ * a * b ≤ (L + δ) * M * a", "(L + δ) * M * a ≤ L * M * b + σ * a * b"),
     ("no wait before handing a job on", C, "extraWait : Nat := 2 * 60 * 1000", "extraWait : Nat := 0"),
+    ("a margin smaller than the error", C, "margin : Nat := 21", "margin : Nat := 20"),
     ("heartbeat slower than the lease", C, "heartbeat : Nat := 30 * 1000", "heartbeat : Nat := 30 * 60 * 1000"),
     ("a proof left as sorry", K, "theorem empty_inv : Inv (State.empty : State ι) := by\n  constructor <;> simp [State.empty, State.ids]", "theorem empty_inv : Inv (State.empty : State ι) := sorry"),
     ("a new axiom", P, "namespace Plan\n", "namespace Plan\naxiom cheat : False\ntheorem free : 1 = 2 := cheat.elim\n"),

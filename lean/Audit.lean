@@ -3,7 +3,6 @@ import Kernel
 import Perf
 import Config
 import Order
-import Closed
 
 /-! # Build gate: approved axioms only, and scenarios showing the theorems are about something -/
 
@@ -11,7 +10,7 @@ import Closed
 open Lean Elab Command in
 #eval show CommandElabM Unit from do
   let env ← getEnv
-  let ours := [`Kernel, `Perf, `Order, `Closed, `Config]
+  let ours := [`Kernel, `Perf, `Order, `Config]
   let ok := [``propext, ``Classical.choice, ``Quot.sound]
   let mut n := 0
   for (m, d) in env.header.moduleNames.zip env.header.moduleData do
@@ -61,8 +60,9 @@ example : running (run [rented 1 9, job 7 8 0, .place 7 [(1, r 8 0)]]) = [(7, [1
 -- Failure requeues, cancel closes, and neither can be undone by a late completion.
 example : waiting (run [owned 1 4, job 7 4 1, .place 7 [(1, r 4 1)], .fail 7 0, .complete 7 0])
     = [(7, 1)] := by decide
-example : (run [owned 1 4, job 7 4 1, .place 7 [(1, r 4 1)], .cancel 7, .complete 7 0, job 7 4 1]).done
-    = [7] := by decide
+-- A closed job's number is not taken again.
+example : (run [owned 1 4, job 7 4 1, .place 7 [(1, r 4 1)], .cancel 7, .complete 7 0, job 7 4 1, job 3 4 1]).ids
+    = [] := by decide
 
 /-! Filling. Three kinds here: cores, GPU memory, `local`. -/
 def c (cores gpu : Nat) : Res (Fin 3) := fun i => if i = 0 then cores else if i = 1 then gpu else 0
@@ -150,10 +150,10 @@ def only2 := [(2, [10])]
 #guard placed (past [] [4]) (two ++ [work 1 1]) = [(1, [1])]
 #guard placed (past [] []) (two ++ [work 1 1]) = [(1, [2])]
 
--- Job 9 fills machine 1, which is twice as fast. Job 1 waits for it only if it should end in time.
+-- Job 0 fills machine 1, which is twice as fast. Job 1 waits for it only if it should end in time.
 def behind (ran : Nat) (usual : List Nat) (asks := [ask 1 (runs := [(1, [1000]), (2, [2000])])]) :=
-  (fill 100 (facts asks (going := [⟨9, 0, 1000 - ran, usual⟩]))
-    (after (two ++ [work 9 4, .place 9 [(1, c 4 0)], work 1 1, work 2 1]))).2.map fun w => (w.job, w.node)
+  (fill 100 (facts asks (going := [⟨0, 0, 1000 - ran, usual⟩]))
+    (after (two ++ [work 0 4, .place 0 [(1, c 4 0)], work 1 1, work 2 1]))).2.map fun w => (w.job, w.node)
 #guard behind 0 [600] = [(1, 1)]
 #guard behind 0 [700] = []
 #guard behind 900 [100, 1500, 9000] = []
@@ -163,9 +163,9 @@ def behind (ran : Nat) (usual : List Nat) (asks := [ask 1 (runs := [(1, [1000]),
 #guard behind 700 [100] = []
 #guard behind 0 [] = []
 -- A job about to end on another machine gives back no room on this one.
-#guard (fill 100 (facts [ask 1 (runs := [(1, [1000]), (2, [2000])])]
-    (going := [⟨9, 0, 1000, [5000]⟩, ⟨8, 0, 1000, [10]⟩]))
-    (after (two ++ [work 9 4, .place 9 [(1, c 4 0)], work 8 1, .place 8 [(2, c 1 0)], work 1 1]))).2.isEmpty
+#guard (fill 100 (facts [ask 2 (runs := [(1, [1000]), (2, [2000])])]
+    (going := [⟨0, 0, 1000, [5000]⟩, ⟨1, 0, 1000, [10]⟩]))
+    (after (two ++ [work 0 4, .place 0 [(1, c 4 0)], work 1 1, .place 1 [(2, c 1 0)], work 2 1]))).2.isEmpty
 -- Those waiting already count, and so does being overdue or never having run on the free machine.
 def fast (j : Nat) := ask j (runs := [(1, [100]), (2, [300])])
 #guard behind 0 [100] [fast 1, fast 2] = [(1, 1)]
@@ -179,7 +179,7 @@ def fast (j : Nat) := ask j (runs := [(1, [100]), (2, [300])])
 -- to give. With nowhere else to go it runs where it failed.
 def failedOn (l : List Nat) (now := 1000) := facts [ask 1 (failed := l)] (now := now)
 #guard placed (failedOn [2]) (two ++ [work 1 1]) = [(1, [1])]
-#guard placed (failedOn [2]) ([machine 1 4 0, work 9 4, .place 9 [(1, c 4 0)], machine 2 4 0, work 1 1]) = [(9, [1])]
+#guard placed (failedOn [2]) ([machine 1 4 0, work 0 4, .place 0 [(1, c 4 0)], machine 2 4 0, work 1 1]) = [(0, [1])]
 #guard placed (facts [ask 1 (failed := [2])] [⟨1, 0, 0, none, some 0⟩, idle 2]) (two ++ [work 1 1]) = [(1, [2])]
 #guard placed (failedOn [2, 1]) (two ++ [work 1 1]) = [(1, [2])]
 #guard placed (failedOn [2]) [machine 2 4 0, work 1 1] = [(1, [2])]
@@ -191,12 +191,8 @@ def failedOn (l : List Nat) (now := 1000) := facts [ask 1 (failed := l)] (now :=
 #guard placed (failedOn [2] 110) (two ++ [work 1 1]) = [(1, [1])]
 #guard placed (failedOn [2, 2] 119) (two ++ [work 1 1]) = []
 #guard placed (failedOn (.replicate 50 2) 740) (two ++ [work 1 1]) = [(1, [1])]
--- A job is closed after 3 failures, or once 5 machines were lost with it, and then holds nothing.
+-- A job given up holds nothing.
 def strict (asks : List Ask) := { facts asks with tooMany := 3 }
-def closed (n : Nat) (lost := false) :=
-  (fill 100 (strict [ask 1 (failed := .replicate n 1) (lost := lost)]) (after [machine 1 4 0, work 1 1])).1.done
-#guard closed 2 = [] ∧ closed 3 = [1]
-#guard closed 4 (lost := true) = [] ∧ closed 5 (lost := true) = [1]
 #guard placed (strict [ask 1 (submitted := 300) (failed := [1, 1, 1]), ask 2]) [machine 1 4 0, work 1 1, work 2 1]
     = [(2, [1])]
 -- No machine is promised that has gone quiet.
@@ -214,8 +210,6 @@ def bad (jobs now : Nat) :=
 #guard placed (bad 2 1499) (two ++ [work 1 1]) = [(1, [2])]
 #guard placed (bad 3 1499) [machine 2 4 0, work 1 1] = [(1, [2])]
 
--- A 21% margin covers 10% error and 20% does not.
-example : 11 * 11 * 100 ≤ 10 * 10 * (100 + 21) ∧ ¬ 11 * 11 * 100 ≤ 10 * 10 * (100 + 20) := by decide
 -- A 15% win does not justify leaving the default, a 30% win does, and no options means wait.
 example : Plan.pick 21 id [100, 85] = some 100 := by decide
 example : Plan.pick 21 id [100, 85, 70] = some 70 := by decide

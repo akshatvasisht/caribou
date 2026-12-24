@@ -44,4 +44,15 @@ theorem handover_safe :
 /-- Live: a healthy machine is not evicted (`Renew.renew_live`). -/
 theorem heartbeat_in_time : Renew.RenewOK workerLease heartbeat heartbeatDelay := by decide
 
+/-- How far, in percent, a job's past run time may be from what it would take now. -/
+def timeError : Nat := 10
+/-- Going to a busier machine, or waiting for one, must save this many percent. -/
+def margin : Nat := 21
+
+/-- Past runs never send a job to a machine that is truly slower than the default. -/
+theorem margin_covers {α : Type} {f t : α → Nat} {x b : α} {xs : List α}
+    (h : Plan.pick margin f (x :: xs) = some b) (hlo : 100 * t b ≤ (100 + timeError) * f b)
+    (hhi : 100 * f x ≤ (100 + timeError) * t x) : t b ≤ t x :=
+  Plan.pick_never_worse (by decide) h (by decide) hlo hhi
+
 end Config

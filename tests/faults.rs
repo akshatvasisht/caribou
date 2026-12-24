@@ -115,7 +115,7 @@ impl Pool {
         let settings = json!({"listen": format!("127.0.0.1:{port}"), "kernel": KERNEL, "data": "data",
             "keep_days": 30, "give_up_after": 3, "give_up_after_lost": 10, "retry_after_seconds": 60, "machine_rest_minutes": 10, "clock_error_seconds": 60,
             "hold_after_minutes": 2, "ram_reserve_mb": 0, "disk_reserve_mb": 0, "load_step_percent": 10, "owner_gone_after_minutes": 1,
-            "recent_runs": 5, "spare_memory_percent": 30, "time_margin_percent": 21, "machines": machines, "suspect_after_heartbeats": 4, "hang_seconds": 80,
+            "recent_runs": 5, "spare_memory_percent": 30, "machines": machines, "suspect_after_heartbeats": 4, "hang_seconds": 80,
             "forget_copy_after_days": 30, "largest_result_mb": 1,
             "default_job": {"cores": 1, "ram_mb": 64, "vram_mb": 0}, "time_scale": scale});
         std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();

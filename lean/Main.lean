@@ -1,7 +1,6 @@
 import Lean.Data.Json
 import Config
 import Order
-import Closed
 
 /-!
 # The kernel as a program
@@ -55,17 +54,11 @@ instance : FromJson (Wish Kind) := ⟨fun j => do
   let given : List (Option Nat) ← get j "given"
   return ⟨fun i => given.getD i none, ← get j "least", ← get j "learned", ← get j "each", ← get j "only"⟩⟩
 
-/-- What is saved between events: every job number below `next` was used, and the closed jobs are
-left out, which `Closed.lean` proves safe. -/
-structure Saved where
-  state : State Kind := .empty
-  next : Nat := 0
-
-instance : ToJson Saved := ⟨fun ⟨s, next⟩ => .mkObj
+instance : ToJson (State Kind) := ⟨fun s => .mkObj
   [("nodes", toJson s.nodes), ("queue", toJson s.queue), ("alloc", toJson s.alloc),
-   ("next", toJson next), ("clock", toJson s.clock)]⟩
-instance : FromJson Saved := ⟨fun j => do
-  return ⟨⟨← get j "nodes", ← get j "queue", ← get j "alloc", [], ← get j "clock"⟩, ← get j "next"⟩⟩
+   ("next", toJson s.next), ("clock", toJson s.clock)]⟩
+instance : FromJson (State Kind) := ⟨fun j => do
+  return ⟨← get j "nodes", ← get j "queue", ← get j "alloc", ← get j "next", ← get j "clock"⟩⟩
 
 instance : FromJson Failure := ⟨fun j => do return ⟨← get j "node", ← get j "time", ← get j "lost"⟩⟩
 instance : FromJson Ask := ⟨fun j => do
@@ -79,7 +72,7 @@ instance : FromJson (Facts Kind) := ⟨fun j => do
   return {
     asks := ← get j "asks", going := ← get j "going", seen := ← get j "seen"
     trouble := ← get j "trouble", cores := Config.cores, gpu := Config.vram, ram := Config.ram
-    now := ← get j "now", step := ← get j "step", margin := ← get j "margin"
+    now := ← get j "now", step := ← get j "step", margin := Config.margin
     silence := ← get j "silence", leastDisk := ← get j "leastDisk", patience := ← get j "patience"
     pause := ← get j "pause", tooMany := ← get j "tooMany", mostLost := ← get j "mostLost"
     rest := ← get j "rest" }⟩
@@ -89,18 +82,18 @@ instance : ToJson Why := ⟨fun
   | .next n => .arr #["next", toJson n] | .behind n => .arr #["behind", toJson n]⟩
 
 /-- Every request advances the clock first, so an expired lease can never be renewed. -/
-def apply (now : Nat) (saved : Saved) (j : Json) : Except String (Saved × List (String × Json)) := do
-  let s := step coordinatorLease saved.state (.tick now)
-  let run (e : Event Kind) : Except String (Saved × List (String × Json)) := do
-    unless isNew saved.next e do throw s!"job numbers must go up, and {saved.next} is next"
-    return (⟨step coordinatorLease s e, nextAfter saved.next e⟩, [])
+def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind × List (String × Json)) := do
+  let s := step coordinatorLease s (.tick now)
+  let run (e : Event Kind) := pure (step coordinatorLease s e, [])
   match ← (get j "type" : Except String String) with
   | "submit" =>
     let wish : Wish Kind ← get j "wish"
     let demand := book Config.ram Config.cores wish s.nodes
     if demand Config.cores = 0 ∨ demand Config.ram = 0 then
       throw "a job needs at least 1 core and 1 MB of memory"
-    run (.submit ⟨← get j "job", demand, wish.each, 0⟩)
+    let job ← get j "job"
+    if job < s.next then throw s!"job numbers must go up, and {s.next} is next"
+    run (.submit ⟨job, demand, wish.each, 0⟩)
   | "cancel" => run (.cancel (← get j "job"))
   | "join" => run (.join (← get j "node"))
   | "leave" => run (.leave (← get j "node"))
@@ -111,7 +104,7 @@ def apply (now : Nat) (saved : Saved) (j : Json) : Except String (Saved × List 
   | "fill" =>
     let f : Facts Kind ← get j "facts"
     let (s, waiting) := fill coordinatorLease f s
-    return ({ saved with state := s }, [
+    return (s, [
       ("waiting", toJson (reasons f s waiting)),
       ("resting", toJson ((s.nodes.map (·.id)).filter (resting f))),
       ("silent", toJson ((s.nodes.filter (!answers f ·)).map (·.id)))])
@@ -145,11 +138,12 @@ def handle (j : Json) : Except String Json := do
     let r := split (← get p "layers") (← ms.mapM (get · "perLayer")) (← ms.mapM (get · "fixed"))
       (← ms.mapM (get · "maxLayers")) (← get p "stream")
     return .mkObj [("layers", toJson (r.map (·.1))), ("cost", toJson (r.map (·.2)))]
-  let saved : Saved ← match j.getObjVal? "state" with
-    | .ok .null | .error _ => pure {}
+  let before : State Kind ← match j.getObjVal? "state" with
+    | .ok .null | .error _ => pure .empty
     | .ok v => fromJson? v
-  let (now, told) ← apply (← get j "now") saved (← j.getObjVal? "event")
-  return .mkObj ([("state", toJson now), ("closed", toJson now.state.done)] ++ told)
+  let (now, told) ← apply (← get j "now") before (← j.getObjVal? "event")
+  let closed := before.ids.filter (!now.ids.contains ·)
+  return .mkObj ([("state", toJson now), ("closed", toJson closed)] ++ told)
 
 partial def loop (i o : IO.FS.Stream) : IO Unit := do
   let line ← i.getLine

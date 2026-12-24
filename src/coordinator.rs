@@ -434,7 +434,7 @@ impl Coordinator {
         Ok(
             json!({"asks": asks, "going": going, "seen": seen, "trouble": self.machines_in_trouble()?,
             "now": self.clock()?, "step": num("load_step_percent")?.max(1),
-            "margin": num("time_margin_percent")?, "silence": num("suspect_after_heartbeats")? * beat,
+            "silence": num("suspect_after_heartbeats")? * beat,
             "leastDisk": num("disk_reserve_mb")?, "patience": num("hold_after_minutes")? * 60 * 1000,
             "pause": num("retry_after_seconds")? * 1000, "tooMany": num("give_up_after")?,
             "mostLost": num("give_up_after_lost")?, "rest": num("machine_rest_minutes")? * 60 * 1000}),

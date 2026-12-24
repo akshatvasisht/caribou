@@ -18,7 +18,6 @@
   "load_step_percent": 10,
   "recent_runs": 5,
   "spare_memory_percent": 30,
-  "time_margin_percent": 21,
   "default_job": { "cores": 1, "ram_mb": 1024, "vram_mb": 0 },
   "owner_gone_after_minutes": 10,
   "machines": {},

@@ -315,13 +315,6 @@ def nicer (f : Facts ι) (s : State ι) (q : Spec ι) (x y : Node ι) : Bool :=
 def ranked (f : Facts ι) (s : State ι) (q : Spec ι) (nodes : List (Node ι)) : List (Node ι) :=
   nodes.mergeSort (nicer f s q)
 
-omit [DecidableRel (@Res.le ι)] in
-theorem ranked_sorted (f : Facts ι) (s : State ι) (q : Spec ι) (nodes : List (Node ι)) :
-    (ranked f s q nodes).Pairwise (nicer f s q · ·) := by
-  apply List.pairwise_mergeSort
-  · intro a b c; simp only [nicer, decide_eq_true_eq]; omega
-  · intro a b; simp only [nicer, Bool.or_eq_true, decide_eq_true_eq]; omega
-
 /-- Times are sorted, so this is the median. -/
 def median (times : List Nat) : Nat := times.getD (times.length / 2) 0
 
@@ -535,38 +528,63 @@ theorem fill_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (f : Facts ι
     Inv (fill L f s).1 := serveAll_inv L hL _ _ _ _ _ (giveUp_inv _ s h)
 
 omit [DecidableRel (@Res.le ι)] in
-theorem doCancel_mono (s : State ι) (j : Nat) :
-    (doCancel s j).nodes = s.nodes ∧ (doCancel s j).queue.Sublist s.queue := by
-  unfold doCancel; split
-  · exact ⟨rfl, List.filter_sublist⟩
-  · exact ⟨rfl, .refl _⟩
-
-omit [DecidableRel (@Res.le ι)] in
 theorem giveUp_mono : ∀ (asks : List Ask) (s : State ι),
     (giveUp s asks).nodes = s.nodes ∧ (giveUp s asks).queue.Sublist s.queue
   | [], _ => ⟨rfl, .refl _⟩
   | a :: rest, s => by
-    have h1 := doCancel_mono s a.job
-    have h2 := giveUp_mono rest (doCancel s a.job)
-    exact ⟨h2.1.trans h1.1, h2.2.trans h1.2⟩
+    have h := giveUp_mono rest (doCancel s a.job)
+    exact ⟨h.1, h.2.trans List.filter_sublist⟩
 
 omit [DecidableRel (@Res.le ι)] in
-theorem giveUp_closes : ∀ (asks : List Ask) (s : State ι), ∀ a ∈ asks,
-    ∀ q ∈ (giveUp s asks).queue, q.id ≠ a.job
-  | b :: rest, s, a, ha, q, hq => by
-    rcases List.mem_cons.mp ha with rfl | ha
-    · have hm := (giveUp_mono rest (doCancel s a.job)).2.subset hq
-      unfold doCancel at hm
-      split at hm
-      · simpa using (List.mem_filter.mp hm).2
-      · rename_i hn
-        exact fun e => hn (List.mem_append_left _ (List.mem_map.mpr ⟨q, hm, e⟩))
-    · exact giveUp_closes rest _ a ha q hq
+theorem giveUp_ids (j : Nat) : ∀ (asks : List Ask) (s : State ι),
+    j ∈ (giveUp s asks).ids ↔ j ∈ s.ids ∧ ∀ a ∈ asks, a.job ≠ j
+  | [], _ => by simp [giveUp]
+  | a :: rest, s => by
+    have := (giveUp_ids j rest (doCancel s a.job)).trans (and_congr_left' (doCancel_ids s a.job j))
+    simp only [List.forall_mem_cons]
+    grind [giveUp]
 
-/-- **No job is tried for ever.** One that failed or was lost too often is closed, not left waiting. -/
-theorem fill_gives_up (L : Nat) (f : Facts ι) (s : State ι) {a : Ask} (ha : a ∈ f.asks)
-    (hg : gaveUp f a = true) : ∀ q ∈ (fill L f s).1.queue, q.id ≠ a.job := fun q hq =>
-  giveUp_closes _ s a (List.mem_filter.mpr ⟨ha, hg⟩) q ((serveAll_mono L _ _ _ _ _).2.1.subset hq)
+theorem tryJob_ids (L j : Nat) : ∀ (ns : List Nat) (s : State ι), (tryJob L j ns s).ids.Perm s.ids
+  | [], _ => .refl _
+  | n :: ns, s => by
+    simp only [tryJob]; split
+    · exact tryJob_ids L j ns s
+    · unfold placeOn; split
+      · exact .refl _
+      · exact doPlace_ids ..
+
+theorem serveAll_ids (L : Nat) (f : Facts ι) (k : Option (Nat × Nat)) :
+    ∀ (asks : List Ask) (ahead : List Wait) (s : State ι),
+      (serveAll L f k asks ahead s).1.ids.Perm s.ids
+  | [], _, _ => .refl _
+  | a :: rest, ahead, s => by
+    unfold serveAll; split
+    · exact serveAll_ids L f k rest _ s
+    · refine (serveAll_ids L f k rest ahead _).trans ?_
+      unfold serve; split
+      · exact .refl _
+      · exact tryJob_ids ..
+
+omit [DecidableRel (@Res.le ι)] in
+theorem gaveUp_false {f : Facts ι} {a : Ask} : gaveUp f a = false ↔
+    (a.failures.filter (!·.lost)).length < f.tooMany ∧ (a.failures.filter (·.lost)).length < f.mostLost := by
+  have e : (not ∘ fun x : Failure => x.lost) = fun x => !x.lost := rfl
+  simp only [gaveUp, List.partition_eq_filter_filter, decide_eq_false_iff_not, e]
+  omega
+
+/-- **Filling closes exactly the jobs that failed or were lost too often.** One under both limits is
+never dropped, and one at either limit is never tried again. -/
+theorem fill_closes (L : Nat) (f : Facts ι) (s : State ι) (j : Nat) :
+    j ∈ (fill L f s).1.ids ↔ j ∈ s.ids ∧ ∀ a ∈ f.asks, a.job = j →
+      (a.failures.filter (!·.lost)).length < f.tooMany ∧ (a.failures.filter (·.lost)).length < f.mostLost := by
+  have h1 : j ∈ (fill L f s).1.ids ↔ j ∈ (onlyTried f s).ids := (serveAll_ids L _ _ _ _ _).mem_iff
+  rw [h1, onlyTried, giveUp_ids]
+  refine and_congr_right fun _ => ⟨fun h a ha e => ?_, fun h a ha e => ?_⟩
+  · exact gaveUp_false.mp (by cases hg : gaveUp f a with
+      | false => rfl
+      | true => exact absurd e (h a (List.mem_filter.mpr ⟨ha, hg⟩)))
+  · obtain ⟨ha, hg⟩ := List.mem_filter.mp ha
+    simp [gaveUp_false.mpr (h a ha e)] at hg
 
 /-- At some point while filling, the job was better off waiting. -/
 def ChoseToWait (f : Facts ι) (k : Option (Nat × Nat)) (s : State ι) (a : Ask) : Prop :=
@@ -629,7 +647,11 @@ theorem fill_idle_only_to_finish_sooner {s : State ι} (h : Inv s) (L : Nat) (hL
   have hg : gaveUp f a = false := by
     cases hg : gaveUp f a with
     | false => rfl
-    | true => exact absurd hqa (fill_gives_up L f s ha hg q hq)
+    | true =>
+      have hq := (serveAll_mono L _ _ _ _ _).2.1.subset hq
+      have := ((giveUp_ids q.id _ s).mp (List.mem_append_left _ (List.mem_map_of_mem hq))).2 a
+        (List.mem_filter.mpr ⟨ha, hg⟩)
+      exact absurd hqa.symm this
   have ht : a ∈ (inTurn (trying f)).map (·.2) :=
     (inTurn_perm (trying f)).symm.subset (List.mem_filter.mpr ⟨ha, by simp [hg]⟩)
   rcases serveAll_idle L hL (trying f) (kept f s) _ [] _ (giveUp_inv _ s h) a ht q hq hqa nd

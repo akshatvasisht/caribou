@@ -50,25 +50,6 @@ theorem lease_safe (M a b L δ σ : Nat) (ha : 0 < a) (hb : 0 < b)
   have := hW y key
   omega
 
-/-- A larger margin never hurts. -/
-theorem MarginOK.mono {M a b L δ δ' σ : Nat} (h : MarginOK M a b L δ σ) (hδ : δ ≤ δ') :
-    MarginOK M a b L δ' σ := by
-  unfold MarginOK at *
-  have : (L + δ) * M * a ≤ (L + δ') * M * a :=
-    Nat.mul_le_mul_right a (Nat.mul_le_mul_right M (Nat.add_le_add_left hδ L))
-  omega
-
-/-! ### The margin is required: drop it and the conclusion fails
-
-Perfect clocks, `L = 10`, `δ = 0`, `σ = 5`: all hypotheses of `lease_safe` hold except `MarginOK`,
-and the old attempt is still running 5 time units after it was re-queued. -/
-theorem margin_is_necessary :
-    ¬ MarginOK 1 1 1 10 0 5 ∧
-    (∀ e, 10 * 1 ≤ e * 1 → 15 ≤ 0 + e + 5) ∧
-    (10 + 0) * 1 ≤ (10 - 0) * 1 ∧ ¬ (15 ≤ 10) := by
-  refine ⟨by decide, ?_, by decide, by decide⟩
-  intro e he; omega
-
 end Lease
 
 /-! ## Heartbeat timing: a healthy machine is not evicted -/
@@ -83,63 +64,6 @@ theorem renew_live {L R ρ t0 now : Nat} (h : RenewOK L R ρ) (hnow : now ≤ t0
     now < t0 + L := by unfold RenewOK at h; omega
 
 end Renew
-
-/-! ## Checkpoint interval
-
-First-order model: a checkpoint costs `C`, failures arrive every `μ` on average and lose half an
-interval. Overhead per unit time is `C/T + T/(2μ)`. The best interval is `√(2Cμ)`. -/
-namespace Ckpt
-
-/-- AM-GM, in the cross-multiplied form used below. -/
-theorem amgm (T Ts : Nat) : 2 * (Ts * Ts) * T ≤ (Ts * Ts + T * T) * Ts := by
-  rcases Nat.le_total T Ts with h | h
-  · obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le h
-    grind
-  · obtain ⟨d, rfl⟩ := Nat.exists_eq_add_of_le h
-    grind
-
-/-- **Optimal checkpoint interval (first order).**  `K = 2·C·μ` and `Ts·Ts = K`.
-Overhead(Ts) ≤ Overhead(T) for every `T > 0`, where Overhead(T) = (K + T·T) / T (scaled by 2μ).
-Cross-multiplied: `(K + Ts·Ts)·T ≤ (K + T·T)·Ts`. -/
-theorem young_daly_first_order (K Ts T : Nat) (hK : Ts * Ts = K) :
-    (K + Ts * Ts) * T ≤ (K + T * T) * Ts := by
-  subst hK
-  have := amgm T Ts
-  calc (Ts * Ts + Ts * Ts) * T = 2 * (Ts * Ts) * T := by rw [← Nat.two_mul]
-    _ ≤ (Ts * Ts + T * T) * Ts := this
-
-end Ckpt
-
-/-! ## Bandwidth as a resource kind
-
-Under linear sharing, keeping total bandwidth demand within a machine's budget means no modelled
-slowdown. The kernel's capacity check already keeps it there. -/
-namespace Cont
-
-/-- Linear memory-bandwidth sharing on one node. `B` = the node's sustained bandwidth budget;
-`ds` = bandwidth demands of the jobs on it (so `ds.sum` is exactly the bandwidth coordinate of the
-kernel's `load`); `d` = one job's demand. Within budget, served in full; over budget, a share. -/
-def served (B : Nat) (ds : List Nat) (d : Nat) : Nat :=
-  if ds.sum ≤ B then d else d * B / ds.sum
-
-/-- **No modeled slowdown under budget.** If total bandwidth demand stays within the node's budget
--- exactly the bandwidth coordinate of `CapOK`, which `step_inv` preserves -- every job runs at its
-full isolated rate, so keeping total demand within the budget prevents modeled contention. -/
-theorem served_full {B : Nat} {ds : List Nat} {d : Nat} (h : ds.sum ≤ B) : served B ds d = d := by
-  simp [served, h]
-
-/-- A job is never credited more bandwidth than it demanded (so `served` is a genuine throttle). -/
-theorem served_le {B : Nat} {ds : List Nat} {d : Nat} : served B ds d ≤ d := by
-  unfold served
-  split
-  · exact Nat.le_refl _
-  · rename_i h
-    have hpos : 0 < ds.sum := Nat.lt_of_le_of_lt (Nat.zero_le B) (Nat.lt_of_not_le h)
-    calc d * B / ds.sum ≤ d * ds.sum / ds.sum :=
-          Nat.div_le_div_right (Nat.mul_le_mul_left _ (Nat.le_of_lt (Nat.lt_of_not_le h)))
-      _ = d := Nat.mul_div_cancel _ hpos
-
-end Cont
 
 /-! ## Choosing
 
@@ -245,20 +169,8 @@ theorem pick_beats_default {m : Nat} {f : α → Nat} {x b : α} {xs : List α}
     · have e : better m f x y = x := by unfold better; rw [ite_eq_right hc]
       rw [e]; exact ih
 
-/-- **What measurement error costs.** If measured cost `f` and true cost `t` agree within a factor
-`p/q` on every option, the option actually chosen has a true cost within `(p/q)² · (1 + m%)` of
-every other option's true cost. -/
-theorem pick_robust {m p q : Nat} {f t : α → Nat} {l : List α} {b : α}
-    (h : pick m f l = some b) (hlo : ∀ x ∈ l, q * t x ≤ p * f x) (hhi : ∀ x ∈ l, q * f x ≤ p * t x) :
-    ∀ o ∈ l, q * q * 100 * t b ≤ p * p * (100 + m) * t o := by
-  intro o ho
-  have h1 := Nat.mul_le_mul_left (q * 100) (hlo b (pick_mem h))
-  have h2 := Nat.mul_le_mul_left (q * p) (pick_near_best h o ho)
-  have h3 := Nat.mul_le_mul_left (p * (100 + m)) (hhi o ho)
-  grind
-
 /-- **A margin that covers the error never makes things worse.** With `100·p² ≤ (100+m)·q²`, the
-choice is truly no slower than the default. For 10% error that needs a margin of 21. -/
+choice is truly no slower than the default. -/
 theorem pick_never_worse {m p q : Nat} (hq : 0 < q) {f t : α → Nat} {x b : α} {xs : List α}
     (h : pick m f (x :: xs) = some b) (hcover : p * p * 100 ≤ q * q * (100 + m))
     (hlo : q * t b ≤ p * f b) (hhi : q * f x ≤ p * t x) : t b ≤ t x := by
@@ -298,52 +210,43 @@ theorem mem_splits : ∀ (k n : Nat) (xs : List Nat), xs ∈ splits k n ↔ xs.l
         simp at h1 h2
         exact ⟨a, by omega, ys, (mem_splits k (n - a) ys).mpr ⟨h1, by omega⟩, rfl⟩
 
-/-- **Another machine never hurts the best split**, provided an unused machine costs nothing. -/
-theorem more_machines_no_worse {k n : Nat} {f : List Nat → Nat} {b b' : List Nat}
-    (hz : ∀ xs, f (0 :: xs) ≤ f xs)
-    (h : pick 0 f (splits k n) = some b) (h' : pick 0 f (splits (k + 1) n) = some b') :
-    f b' ≤ f b := by
-  obtain ⟨h1, h2⟩ := (mem_splits k n b).mp (pick_mem h)
-  have := pick_near_best h' (0 :: b) ((mem_splits (k + 1) n _).mpr (by simp [h1, h2]))
-  have := hz b
-  omega
-
 end Plan
 
 /-! ## Quality score
 
-A schedule is one list per machine of `(time taken here, best time on any machine)`. The bound works
-for mixed job types because it only adds times. It assumes each machine runs its jobs one after
-another, so it applies to one-at-a-time, single-machine schedules. -/
+A schedule is, for each machine, its speed and the time each job took there with the work it held. The
+bound assumes a machine runs its jobs one after another. `compare.py` scores against it. -/
 namespace Sched
 
-def makespan : List (List (Nat × Nat)) → Nat
-  | [] => 0
-  | m :: t => max (m.map (·.1)).sum (makespan t)
+abbrev Machine := Nat × List (Nat × Nat)
 
-def bestTotal : List (List (Nat × Nat)) → Nat
+def makespan : List Machine → Nat
   | [] => 0
-  | m :: t => (m.map (·.2)).sum + bestTotal t
+  | m :: t => max (m.2.map (·.1)).sum (makespan t)
 
-theorem sum_best_le : ∀ (m : List (Nat × Nat)), (∀ j ∈ m, j.2 ≤ j.1) →
-    (m.map (·.2)).sum ≤ (m.map (·.1)).sum
+def work : List Machine → Nat
+  | [] => 0
+  | m :: t => (m.2.map (·.2)).sum + work t
+
+theorem work_le (speed : Nat) : ∀ l : List (Nat × Nat), (∀ j ∈ l, j.2 ≤ speed * j.1) →
+    (l.map (·.2)).sum ≤ speed * (l.map (·.1)).sum
   | [], _ => by simp
   | j :: t, h => by
     have h1 := h j (by simp)
-    have h2 := sum_best_le t (fun x hx => h x (by simp [hx]))
-    simp only [List.map_cons, List.sum_cons]; omega
+    have h2 := work_le speed t (fun x hx => h x (by simp [hx]))
+    simp only [List.map_cons, List.sum_cons, Nat.mul_add]; omega
 
-/-- **No schedule beats this.** Total best time ÷ number of machines is a floor on finish time, so
-finish time ÷ floor says how far a run could possibly be from optimal. -/
-theorem finish_floor : ∀ (ms : List (List (Nat × Nat))), (∀ m ∈ ms, ∀ j ∈ m, j.2 ≤ j.1) →
-    bestTotal ms ≤ ms.length * makespan ms
-  | [], _ => by simp [bestTotal]
+/-- **No schedule beats this.** If no job goes faster than its machine's speed, all the work divided by
+all the speed is a floor on the finish time, however unequal the machines are. -/
+theorem finish_floor : ∀ (ms : List Machine), (∀ m ∈ ms, ∀ j ∈ m.2, j.2 ≤ m.1 * j.1) →
+    work ms ≤ (ms.map (·.1)).sum * makespan ms
+  | [], _ => by simp [work]
   | m :: t, h => by
-    have h1 := sum_best_le m (h m (by simp))
+    have h1 := work_le m.1 m.2 (h m (by simp))
     have h2 := finish_floor t (fun x hx => h x (by simp [hx]))
-    have h3 : t.length * makespan t ≤ t.length * max (m.map (·.1)).sum (makespan t) :=
-      Nat.mul_le_mul_left _ (Nat.le_max_right _ _)
-    simp only [bestTotal, makespan, List.length_cons, Nat.add_mul, Nat.one_mul]
+    have h3 := Nat.mul_le_mul_left m.1 (Nat.le_max_left (m.2.map (·.1)).sum (makespan t))
+    have h4 := Nat.mul_le_mul_left (t.map (·.1)).sum (Nat.le_max_right (m.2.map (·.1)).sum (makespan t))
+    simp only [work, makespan, List.map_cons, List.sum_cons, Nat.add_mul]
     omega
 
 end Sched
