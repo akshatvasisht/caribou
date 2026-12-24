@@ -771,8 +771,8 @@ fn a_job_starts_while_a_large_output_is_still_being_sent() {
 
 #[test]
 fn finished_jobs_do_not_slow_requests() {
-    let pool = Pool::coordinator(&[], 30);
-    let quickest = || {
+    let mut pool = Pool::coordinator(&[], 30);
+    let quickest = |pool: &Pool| {
         let time = |_| {
             let begun = Instant::now();
             pool.submit(&["--", "true"]);
@@ -780,12 +780,14 @@ fn finished_jobs_do_not_slow_requests() {
         };
         (0..5).map(time).min().unwrap()
     };
-    let before = quickest();
+    let before = quickest(&pool);
+    pool.kill_coordinator();
     let many = "WITH RECURSIVE n(i) AS (SELECT 1000 UNION ALL SELECT i + 1 FROM n WHERE i < 300000)
         INSERT INTO jobs (id, request, submitter, project, command, submitted, outcome, closed)
         SELECT i, 'old' || i, (SELECT submitter FROM jobs), 'p', '[\"true\"]', i, 'completed', i FROM n";
     pool.db().execute_batch(many).unwrap();
-    let after = quickest();
+    pool.restart_with(json!({}));
+    let after = quickest(&pool);
     let allowed = before * 3 + Duration::from_millis(20);
     assert!(after < allowed, "{before:?} then {after:?}");
 }
