@@ -1,5 +1,6 @@
+use crate::folder;
 use crate::machine::{disk_free_mb, largest_gpu_mb, machine_time, memory_mb, owner_is_here};
-use crate::service::{self, still_alive, systemctl, tell_systemd};
+use crate::service::{self, running_units, still_alive, systemctl, tell_systemd};
 use crate::wire::{self, OUTPUT_BYTES, Refused, Res, SECOND_MS, Settings, Stamp};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::sleep;
+use std::thread::{JoinHandle, sleep};
 use std::time::{Duration, Instant, SystemTime};
 
 type Attempt = (u64, u64);
@@ -19,6 +20,7 @@ const POLL: Duration = Duration::from_millis(100);
 const OWNER_POLL: Duration = Duration::from_secs(1);
 const MAX_CPU_WEIGHT: u64 = 10_000;
 const KILLED: i64 = -1;
+const LAST_OUTPUT: Duration = Duration::from_secs(1);
 
 struct Worker {
     name: String,
@@ -30,6 +32,7 @@ struct Worker {
     last_beat: Option<Stamp>,
     ready: HashMap<Attempt, Value>,
     running: HashMap<Attempt, (Child, PathBuf)>,
+    writing: HashMap<Attempt, JoinHandle<()>>,
     news: Arc<AtomicBool>,
     load: Value,
     measured: Option<(Stamp, (u64, u64))>,
@@ -82,11 +85,6 @@ fn older_than(path: &Path, days: u64, scale: u64) -> bool {
     age.is_ok_and(|age| age.as_millis() as u64 * scale >= days * wire::DAY_MS)
 }
 
-fn entries(folder: &Path) -> Res<Vec<PathBuf>> {
-    let list = std::fs::read_dir(folder)?;
-    list.map(|e| Ok(e?.path())).collect()
-}
-
 fn first_look(settings: &Settings, name: &str) -> Res<Option<(bool, Instant)>> {
     match settings.machines.get(name) {
         Some(own) if own.yields_to_owner => Ok(Some((owner_is_here(settings)?, Instant::now()))),
@@ -123,20 +121,6 @@ impl Worker {
     }
     fn log(&self, attempt: Attempt) -> PathBuf {
         self.file(attempt, "log")
-    }
-    fn units(patterns: &[String]) -> Res<Vec<String>> {
-        let mut args = vec![
-            "list-units",
-            "--state=active,activating,deactivating",
-            "--plain",
-            "--no-legend",
-        ];
-        args.extend(patterns.iter().map(String::as_str));
-        Ok(systemctl(&args)?
-            .lines()
-            .filter_map(|l| l.split_whitespace().next())
-            .map(String::from)
-            .collect())
     }
     fn setting(&self, key: &str) -> Res<u64> {
         self.config[key]
@@ -176,7 +160,7 @@ impl Worker {
     /// A job so new that it has no unit yet is killed, and then looked for again.
     fn stop_units(patterns: &[String], mut starting: Vec<Child>) -> Res<()> {
         loop {
-            let units = Worker::units(patterns)?;
+            let units = running_units(patterns)?;
             if units.is_empty() && starting.is_empty() {
                 return Ok(());
             }
@@ -197,7 +181,9 @@ impl Worker {
         }
         let names: Vec<String> = attempts.iter().map(|a| self.unit(*a)).collect();
         let mut stopping = Vec::new();
+        let mut writing = Vec::new();
         for attempt in attempts {
+            writing.extend(self.writing.remove(&attempt));
             self.ended.insert(attempt);
             if let Some((mut child, _)) = self.running.remove(&attempt) {
                 let how = if matches!(child.try_wait(), Ok(Some(_))) {
@@ -209,20 +195,28 @@ impl Worker {
                 stopping.push(child);
             }
         }
-        Worker::stop_units(&names, stopping)
+        Worker::stop_units(&names, stopping)?;
+        let begun = Instant::now();
+        while !writing.iter().all(JoinHandle::is_finished) && begun.elapsed() < LAST_OUTPUT {
+            sleep(POLL);
+        }
+        Ok(())
+    }
+
+    fn trash(&self) -> PathBuf {
+        self.dir.join("trash")
     }
 
     /// Deleting can take minutes, so the main loop only moves the folder out of the way.
     fn throw_away(&self, path: Option<&Path>) -> Res<()> {
-        let trash = self.dir.join("trash");
+        let trash = self.trash();
         std::fs::create_dir_all(&trash)?;
         if let Some(path) = path {
-            let age = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
-            std::fs::rename(path, trash.join(age.as_nanos().to_string()))?;
+            folder::move_into(path, &trash)?;
         }
         std::thread::spawn(move || {
-            for old in entries(&trash).unwrap_or_default() {
-                let _ = std::fs::remove_dir_all(old);
+            for old in folder::entries(&trash).unwrap_or_default() {
+                let _ = folder::delete(&old);
             }
         });
         Ok(())
@@ -233,7 +227,7 @@ impl Worker {
         std::fs::create_dir_all(&root)?;
         let unused_days = self.settings.keep_unused_copies_days;
         let mut best: Option<(SystemTime, PathBuf)> = None;
-        for copy in entries(&root)? {
+        for copy in folder::entries(&root)? {
             if self.running.values().any(|(_, used)| *used == copy) {
                 continue;
             }
@@ -261,7 +255,7 @@ impl Worker {
     fn kept(&self, (job, attempt): Attempt) -> Res<PathBuf> {
         let root = self.dir.join("kept");
         std::fs::create_dir_all(&root)?;
-        for old in entries(&root)? {
+        for old in folder::entries(&root)? {
             if older_than(&old, self.settings.keep_results_days, self.scale) {
                 self.throw_away(Some(&old))?;
             }
@@ -270,7 +264,7 @@ impl Worker {
     }
 
     fn start(&mut self, attempt: Attempt, job: &Value) -> Res<()> {
-        let log = File::options()
+        let mut log = File::options()
             .create(true)
             .append(true)
             .open(self.log(attempt))?;
@@ -281,6 +275,7 @@ impl Worker {
         )?;
         let mut order = job.clone();
         order["machine"] = self.name.clone().into();
+        order["trash"] = self.trash().display().to_string().into();
         order["copy"] = copy.display().to_string().into();
         order["kept"] = self.kept(attempt)?.display().to_string().into();
         std::fs::write(self.file(attempt, "order"), order.to_string())?;
@@ -290,6 +285,7 @@ impl Worker {
                 .ok_or(format!("coordinator sent no {kind}"))
         };
         let owner = worker_unit(&self.name);
+        let (mut output, input) = std::io::pipe()?;
         let child = Command::new("systemd-run")
             .args(["--user", "--scope", "--quiet", "--collect"])
             .args([
@@ -316,12 +312,19 @@ impl Worker {
             .env("DHOLE_JOB", attempt.0.to_string())
             .env("DHOLE_ATTEMPT", attempt.1.to_string())
             .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log)
+            .stdout(input.try_clone()?)
+            .stderr(input)
             .process_group(0)
             .spawn()?;
         println!("job {} attempt {}: started", attempt.0, attempt.1);
         self.running.insert(attempt, (child, copy));
+        let writing = std::thread::spawn(move || {
+            if let Err(e) = std::io::copy(&mut output, &mut log) {
+                println!("job {} attempt {}: output lost: {e}", attempt.0, attempt.1);
+                let _ = std::io::copy(&mut output, &mut std::io::sink());
+            }
+        });
+        self.writing.insert(attempt, writing);
         Ok(())
     }
 
@@ -648,6 +651,7 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
         last_beat: None,
         ready: HashMap::new(),
         running: HashMap::new(),
+        writing: HashMap::new(),
         news: Arc::new(AtomicBool::new(false)),
         owner,
         joined_with_owner: false,

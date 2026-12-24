@@ -7,6 +7,8 @@ Put `dhole run --` before the command. It sends the current code, uncommitted ch
 output. Run quick commands, and ones that change this machine or need its running services, directly instead.
 
 - **Ignored files are not sent.** Whatever the command needs from them must come from the project's setup script.
+- **Environment variables are not sent.** Put them in the command: `dhole run -- env NAME=value COMMAND`.
+- **Errors and output come back together,** both on standard output.
 - **Nothing comes back unless named:** `--out PATH` for each file or folder it makes.
 - **Exit code 125 is not the command's.** The code may be fine: read the reason Dhole printed. If it was memory,
   run again with a higher `--ram-mb`.

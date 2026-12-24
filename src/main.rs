@@ -4,6 +4,7 @@ mod access;
 mod code;
 mod coordinator;
 mod database;
+mod folder;
 mod machine;
 mod progress;
 mod runner;
@@ -12,8 +13,8 @@ mod wire;
 mod worker;
 
 use serde_json::{Value, json};
+use std::ffi::OsString;
 use std::io::Write;
-use std::path::Path;
 use wire::{NOT_THE_COMMAND, Res, Settings, call};
 
 const USAGE: &str = "usage:
@@ -103,15 +104,14 @@ fn bring_back(settings: &Settings, job: &Value) -> Res<()> {
             )
             .into());
         }
-        top = here;
+        top = code::top(&here)?;
     }
-    code::bring_back(settings, &top, commit)?;
+    let named = job["source"]["out"].as_array().into_iter().flatten();
+    let named: Vec<&str> = named.filter_map(Value::as_str).collect();
+    let brought = code::bring_back(settings, &top, commit, &named)?;
     insist(settings, &json!({"do": "delivered", "job": job["job"]}))?;
-    for path in job["source"]["out"].as_array().into_iter().flatten() {
-        eprintln!(
-            "dhole: brought back {}",
-            Path::new(&top).join(text(path)).display()
-        );
+    for path in brought {
+        eprintln!("dhole: brought back {}", top.join(path).display());
     }
     Ok(())
 }
@@ -153,6 +153,7 @@ fn attach(settings: &Settings, job: &Value, key: Value) -> Res<i32> {
 }
 
 fn status(settings: &Settings, args: &[String]) -> Res<()> {
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     let (json, args): (Vec<_>, Vec<_>) = args.iter().partition(|a| *a == "--json");
     let job = match args[..] {
         [] => Value::Null,
@@ -165,7 +166,7 @@ fn status(settings: &Settings, args: &[String]) -> Res<()> {
         return Err("no such job".into());
     }
     if !json.is_empty() {
-        println!("{reply}");
+        writeln!(out, "{reply}")?;
         return Ok(());
     }
     if job.is_null() {
@@ -181,7 +182,8 @@ fn status(settings: &Settings, args: &[String]) -> Res<()> {
                     load["busy_percent"], load["ram_free_mb"], load["disk_free_mb"]
                 ),
             };
-            println!(
+            writeln!(
+                out,
                 "machine {:<12} {:<10} {heard}{load}{}",
                 text(&node["name"]),
                 text(&node["mode"]),
@@ -190,7 +192,7 @@ fn status(settings: &Settings, args: &[String]) -> Res<()> {
                 } else {
                     ""
                 }
-            );
+            )?;
         }
     }
     for j in jobs {
@@ -200,12 +202,13 @@ fn status(settings: &Settings, args: &[String]) -> Res<()> {
             .flatten()
             .map(text)
             .collect();
-        println!(
+        writeln!(
+            out,
             "job {:<5} {:<24} {}",
             j["job"].to_string(),
             text(&j["state"]),
             words.join(" ")
-        );
+        )?;
         if !job.is_null() {
             for key in [
                 "submitter",
@@ -221,15 +224,15 @@ fn status(settings: &Settings, args: &[String]) -> Res<()> {
                 "tail",
             ] {
                 if !j[key].is_null() {
-                    println!("  {key}: {}", text(&j[key]).trim_end());
+                    writeln!(out, "  {key}: {}", text(&j[key]).trim_end())?;
                 }
             }
         }
     }
     for note in reply["notes"].as_array().into_iter().flatten() {
-        println!("{}", text(note));
+        writeln!(out, "{}", text(note))?;
     }
-    Ok(())
+    Ok(out.flush()?)
 }
 
 fn text(v: &Value) -> String {
@@ -237,7 +240,11 @@ fn text(v: &Value) -> String {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = std::env::args_os().skip(1).map(OsString::into_string);
+    let Ok(args) = args.collect::<Result<Vec<String>, _>>() else {
+        eprintln!("dhole: an argument is not valid text");
+        std::process::exit(NOT_THE_COMMAND);
+    };
     if matches!(
         args.first().map(String::as_str),
         None | Some("help" | "--help")

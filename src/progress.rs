@@ -1,3 +1,4 @@
+use crate::folder::delete;
 use crate::machine::{disk_free_mb, measure};
 use crate::wire::{self, MB, Res, STALLED, Settings};
 use serde_json::{Value, json};
@@ -23,17 +24,6 @@ fn copy_all(from: impl Read, mut to: impl Write, bytes: u64) -> Res<()> {
     Ok(())
 }
 
-fn remove(path: &Path) -> Res<()> {
-    let gone = match path.symlink_metadata() {
-        Ok(found) if found.is_dir() => std::fs::remove_dir_all(path),
-        _ => std::fs::remove_file(path),
-    };
-    match gone {
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
-    }
-}
-
 pub struct Progress {
     pub settings: Settings,
     pub code: PathBuf,
@@ -47,7 +37,7 @@ impl Progress {
     pub fn clear(&self) -> Res<()> {
         self.paths
             .iter()
-            .try_for_each(|p| remove(&self.code.join(p)))
+            .try_for_each(|p| delete(&self.code.join(p)))
     }
 
     pub fn restore(&self) -> Res<bool> {
@@ -65,7 +55,7 @@ impl Progress {
             self.clear()?;
             self.tar(&["--extract"], &[])?;
         }
-        remove(&self.packed)?;
+        delete(&self.packed)?;
         Ok(found)
     }
 
@@ -150,7 +140,7 @@ impl Progress {
                 Ok(false) => {}
                 Err(e) => wire::say_once(&mut failed, &format!("progress not saved yet: {e}")),
             }
-            let _ = remove(&self.packed);
+            let _ = delete(&self.packed);
             let rest = begun.elapsed() * (100 - percent) / percent;
             std::thread::sleep(rest.max(self.settings.pause()));
         }

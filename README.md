@@ -21,7 +21,8 @@ The name is from the [dhole](https://en.wikipedia.org/wiki/Dhole), the Indian wi
 ## What it does
 
 - **Survives failures.** If a machine crashes or drops off the network, the job runs again on another.
-- **Books resources.** Each job has cores, memory and GPU memory set aside. Dhole learns the amounts from past runs.
+- **Books resources.** Each job has cores, memory and GPU memory set aside. Dhole learns
+  cores and memory from past runs, but not GPU memory.
 - **Picks the faster machine,** from how long the same command took on each.
 - **Continues long jobs** from their last saved progress, with `--resume`.
 - **Needs no keys.** Machines talk over your own [Tailscale](https://tailscale.com) network, and only your devices are
@@ -67,7 +68,7 @@ Every machine needs Linux with systemd, and Git. To build, you also need [Rust](
    ```
 
    With Tailscale, `NAME` is the machine's Tailscale name without dashes. Run `loginctl enable-linger` once on each
-   machine to keep Dhole running while you are logged out.
+   machine to keep Dhole running while you are logged out. After a reboot, run the same commands again.
 
 4. To tell Claude Code about Dhole in all your projects, link the skill:
 
@@ -89,10 +90,13 @@ Every machine needs Linux with systemd, and Git. To build, you also need [Rust](
 `dhole help` lists everything.
 
 - **Files Git ignores are not sent.** If the project has a `t3.json` with a setup script, it runs once in each new copy.
+- **`--out` brings back the whole path,** including what earlier jobs of the project left in it. Have the command
+  empty it first if that matters.
 - **Exit code 125** means the command did not run to its own end, for the reason shown. Any other code is the
   command's own.
 
-> **Warning:** jobs run as you and can reach your files. Run only code you trust.
+> **Warning:** jobs run as you and can reach your files. Run only code you trust. If `listen` is a local address such
+> as `127.0.0.1`, every user of that machine can run jobs as you.
 
 ## Develop
 

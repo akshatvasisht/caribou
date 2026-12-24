@@ -1,8 +1,11 @@
 use crate::wire::{self, Refused, Res, SETTINGS_VARIABLE, STALLED, Settings};
 use serde_json::{Value, json};
-use std::fs::File;
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::fs::{File, Metadata};
 use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -10,18 +13,6 @@ use std::process::{Command, Stdio};
 const TRIES: usize = 12;
 
 const SUBMODULE: &str = "160000 ";
-
-/// Large files travel with the code, so that no machine has to reach the server they are kept on.
-const WITHOUT_LFS: [&str; 8] = [
-    "-c",
-    "filter.lfs.process=",
-    "-c",
-    "filter.lfs.clean=",
-    "-c",
-    "filter.lfs.smudge=",
-    "-c",
-    "filter.lfs.required=false",
-];
 
 pub struct Git<'a> {
     pub folder: &'a Path,
@@ -33,7 +24,7 @@ impl Git<'_> {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new("git");
         command.arg("-C").arg(self.folder);
-        command.args(WITHOUT_LFS).args(args);
+        command.args(args);
         for who in ["AUTHOR", "COMMITTER"] {
             command.env(format!("GIT_{who}_NAME"), "dhole");
             command.env(format!("GIT_{who}_EMAIL"), "dhole");
@@ -47,12 +38,16 @@ impl Git<'_> {
         command
     }
     pub fn run(&self, args: &[&str]) -> Res<String> {
+        Ok(String::from_utf8(self.bytes(args)?)?.trim_end().into())
+    }
+    /// The name of a file need not be valid text.
+    fn bytes(&self, args: &[&str]) -> Res<Vec<u8>> {
         let out = self.command(args).stdin(Stdio::null()).output()?;
         if !out.status.success() {
             let said = String::from_utf8_lossy(&out.stderr);
             return Err(format!("git {}: {}", args[0], said.trim()).into());
         }
-        Ok(String::from_utf8(out.stdout)?.trim_end().into())
+        Ok(out.stdout)
     }
     /// Runs a transfer with the store, waiting for as long as the coordinator does not answer.
     fn transfer(&self, settings: &Settings, args: &[&str]) -> Res<()> {
@@ -165,8 +160,30 @@ fn whole(top: &Path) -> Res<(String, String)> {
     let _ = std::fs::remove_file(&copy);
     let _ = std::fs::remove_file(&list);
     let (tree, mut objects) = tree?;
-    objects.push(place("objects")?);
+    let quoted = place("objects")?.replace('\\', r"\\").replace('"', "\\\"");
+    objects.push(format!("\"{quoted}\""));
     Ok((tree, objects.join(":")))
+}
+
+/// Settings that turn every filter off, and what finds the files that have one. Files travel as they are here,
+/// since the machine that runs the job may not have the filter or the server its large files are kept on.
+fn filters(git: &Git) -> (Vec<String>, Vec<String>) {
+    let every = r"^filter\..*\.(clean|smudge|process|required)$";
+    let keys = git.run(&["config", "--name-only", "--get-regexp", every]);
+    let keys = keys.unwrap_or_default();
+    let names: HashSet<&str> = keys
+        .lines()
+        .filter_map(|key| Some(key.strip_prefix("filter.")?.rsplit_once('.')?.0))
+        .collect();
+    (
+        keys.lines()
+            .flat_map(|key| ["-c".into(), format!("{key}=")])
+            .collect(),
+        names
+            .iter()
+            .map(|name| format!(":(attr:filter={name})"))
+            .collect(),
+    )
 }
 
 fn write_tree(top: &Path, index: &Path, list: &Path) -> Res<(String, Vec<String>)> {
@@ -175,16 +192,24 @@ fn write_tree(top: &Path, index: &Path, list: &Path) -> Res<(String, Vec<String>
         index: Some(index),
         borrowed: "",
     };
-    git.run(&["add", "--all"])?;
-    let large = git.run(&["ls-files", "-z", "--", ":(attr:filter=lfs)"])?;
-    if !large.is_empty() {
-        std::fs::write(list, large)?;
+    let (off, filtered) = filters(&git);
+    let off: Vec<&str> = off.iter().map(String::as_str).collect();
+    let filtered: Vec<&str> = filtered.iter().map(String::as_str).collect();
+    git.run(&[&off[..], &["add", "--all"]].concat())?;
+    let changed_by_filters = if filtered.is_empty() {
+        Vec::new()
+    } else {
+        git.bytes(&[&["ls-files", "-z", "--"], &filtered[..]].concat())?
+    };
+    if !changed_by_filters.is_empty() {
+        std::fs::write(list, changed_by_filters)?;
         let from = format!("--pathspec-from-file={}", list.display());
         let args = ["--literal-pathspecs", "add", "--renormalize"];
-        git.run(&[&args[..], &[&from, "--pathspec-file-nul"]].concat())?;
+        git.run(&[&off[..], &args[..], &[&from, "--pathspec-file-nul"]].concat())?;
     }
     let mut objects = Vec::new();
-    for entry in git.run(&["ls-files", "-z", "--stage"])?.split('\0') {
+    let listed = git.bytes(&["ls-files", "-z", "--stage"])?;
+    for entry in String::from_utf8_lossy(&listed).split('\0') {
         let Some((_, path)) = entry
             .split_once('\t')
             .filter(|_| entry.starts_with(SUBMODULE))
@@ -235,7 +260,10 @@ pub fn snapshot(
     };
     let mut args = vec!["commit-tree", &tree, "-m", "dhole"];
     let head = git.run(&["rev-parse", "--quiet", "--verify", "HEAD"]);
-    if let Ok(head) = &head {
+    let shallow = git.run(&["rev-parse", "--is-shallow-repository"])? == "true";
+    if let Ok(head) = &head
+        && !shallow
+    {
         args.extend(["-p", head]);
     }
     let commit = git.run(&args)?;
@@ -251,7 +279,10 @@ pub fn check_out(settings: &Settings, folder: &Path, commit: &str) -> Res<()> {
     let git = at(folder);
     git.run(&["init", "--quiet"])?;
     git.fetch(settings, commit, "code")?;
-    git.run(&["checkout", "--quiet", "--force", "--detach", commit])?;
+    let (off, _) = filters(&git);
+    let off: Vec<&str> = off.iter().map(String::as_str).collect();
+    let args = ["checkout", "--quiet", "--force", "--detach", commit];
+    git.run(&[&off[..], &args].concat())?;
     git.run(&["clean", "-ffd", "--quiet"])?;
     Ok(())
 }
@@ -260,7 +291,8 @@ pub fn check_out(settings: &Settings, folder: &Path, commit: &str) -> Res<()> {
 fn exact(git: &Git, args: &[&str]) -> Res<String> {
     let empty = git.run(&["hash-object", "-w", "-t", "tree", "/dev/null"])?;
     let source = format!("--attr-source={empty}");
-    git.run(&[&[&source, "-c", "core.autocrlf=false"], args].concat())
+    let how = [&source, "--literal-pathspecs", "-c", "core.autocrlf=false"];
+    git.run(&[&how[..], args].concat())
 }
 
 pub fn send_results(settings: &Settings, folder: &Path, paths: &[&str]) -> Res<String> {
@@ -272,13 +304,52 @@ pub fn send_results(settings: &Settings, folder: &Path, paths: &[&str]) -> Res<S
         borrowed: "",
     };
     exact(&git, &[&["add", "--force", "--"], paths].concat())?;
+    let added = git.bytes(&["ls-files", "--stage"])?;
+    let mut added = added.split(|b| *b == b'\n');
+    if added.any(|entry| entry.starts_with(SUBMODULE.as_bytes())) {
+        return Err("they hold a Git repository of their own".into());
+    }
     let tree = git.run(&["write-tree"])?;
     let commit = git.run(&["commit-tree", &tree, "-m", "dhole"])?;
     git.send(settings, &commit, "results")?;
     Ok(commit)
 }
 
-pub fn bring_back(settings: &Settings, top: &Path, commit: &str) -> Res<()> {
+/// A command that replaced a folder or a link must not do so here, where it may hold other work.
+fn check_nothing_is_replaced(git: &Git) -> Res<()> {
+    let mut seen = HashSet::new();
+    for name in git.bytes(&["ls-files", "-z"])?.split(|b| *b == 0) {
+        let path = Path::new(OsStr::from_bytes(name));
+        for (depth, part) in path.ancestors().enumerate() {
+            if part.as_os_str().is_empty() || !seen.insert(part.to_path_buf()) {
+                break;
+            }
+            let here = git.folder.join(part);
+            let differs = |found: Metadata| found.is_dir() != (depth > 0);
+            if here.symlink_metadata().is_ok_and(differs) {
+                let here = here.display();
+                return Err(format!(
+                    "{here} is in the way of the results: move it, then attach again"
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn top(folder: &Path) -> Res<PathBuf> {
+    let top = at(folder).run(&["rev-parse", "--show-toplevel"])?;
+    Ok(top.into())
+}
+
+/// Says which of the paths were in the results.
+pub fn bring_back<'a>(
+    settings: &Settings,
+    top: &Path,
+    commit: &str,
+    paths: &[&'a str],
+) -> Res<Vec<&'a str>> {
     let args = [
         "rev-parse",
         "--path-format=absolute",
@@ -294,9 +365,15 @@ pub fn bring_back(settings: &Settings, top: &Path, commit: &str) -> Res<()> {
     git.fetch(settings, commit, "results")?;
     let done = git
         .run(&["read-tree", commit])
+        .and_then(|_| check_nothing_is_replaced(&git))
         .and_then(|_| exact(&git, &["checkout-index", "--all", "--force"]));
     let _ = std::fs::remove_file(&index);
-    done.map(|_| ())
+    done?;
+    let there = |path: &&str| {
+        let args = ["--literal-pathspecs", "ls-tree", commit, "--", path];
+        git.bytes(&args).is_ok_and(|found| !found.is_empty())
+    };
+    Ok(paths.iter().copied().filter(there).collect())
 }
 
 pub fn open_store(store: &Path) -> Res<()> {

@@ -763,6 +763,208 @@ fn run_sends_the_code_as_it_is_and_brings_results_back() {
 }
 
 #[test]
+fn ordinary_projects_of_every_shape_arrive() {
+    use std::os::unix::ffi::OsStrExt;
+    let pool = Pool::start();
+    let folder = pool.project();
+    let odd = std::ffi::OsStr::from_bytes(b"caf\xe9");
+    std::fs::write(folder.join(odd), "").unwrap();
+    std::fs::write(folder.join(".gitattributes"), "secret filter=shift\n").unwrap();
+    std::fs::write(folder.join("secret"), "hello\n").unwrap();
+    git(&folder, &["config", "filter.shift.clean", "tr a-y b-z"]);
+    git(&folder, &["config", "filter.shift.smudge", "tr b-z a-y"]);
+    git(&folder, &["add", "--all"]);
+    git(&folder, &["commit", "--quiet", "-m", "second"]);
+    let (code, shown, said) = pool.run_in(&folder, &["--", "cat", "secret"]);
+    assert_eq!((code, shown.as_str()), (0, "hello\n"), "{said}");
+
+    std::fs::remove_file(folder.join("cache")).unwrap();
+    std::fs::create_dir(folder.join("cache")).unwrap();
+    let ignored = folder.join("cache");
+    let (code, shown, said) = pool.run_in(&ignored, &["--", "echo", "here"]);
+    assert_eq!((code, shown.as_str()), (0, "here\n"), "{said}");
+
+    let shallow = pool.dir.join("a:shallow");
+    let from = format!("file://{}", folder.display());
+    let to = shallow.display().to_string();
+    git(&pool.dir, &["clone", "--quiet", "--depth=1", &from, &to]);
+    let (code, shown, said) = pool.run_in(&shallow, &["--", "cat", "part/file"]);
+    assert_eq!((code, shown.as_str()), (0, "new\n"), "{said}");
+    let allow = ["-c", "protocol.file.allow=always", "submodule", "--quiet"];
+    git(&shallow, &[&allow[..], &["add", &from, "lib"]].concat());
+    std::fs::write(shallow.join("lib/part/file"), "newer\n").unwrap();
+    let (code, shown, said) = pool.run_in(&shallow, &["--", "cat", "lib/part/file"]);
+    assert_eq!((code, shown.as_str()), (0, "newer\n"), "{said}");
+
+    let refused = pool.command(&["status"]).arg(odd).output().unwrap();
+    assert_eq!(refused.status.code(), Some(125));
+}
+
+#[test]
+fn a_command_that_reopens_its_output_loses_none() {
+    let pool = Pool::start();
+    let script =
+        "echo one; sleep 1; echo two > /dev/stderr; echo three | tee /dev/stderr; echo four";
+    let (code, shown, said) = pool.run_in(&pool.dir, &["--", "sh", "-c", script]);
+    assert_eq!(
+        (code, shown.as_str()),
+        (0, "one\ntwo\nthree\nthree\nfour\n"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_copy_that_cannot_be_cleaned_does_not_stop_the_next_job() {
+    let pool = Pool::start();
+    let folder = pool.project();
+    let lock = "mkdir -p left/deep; echo > left/deep/file; chmod 555 left/deep left .";
+    let empty = pool.dir.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    for place in [&folder, &empty] {
+        assert_eq!(pool.run_in(place, &["--", "sh", "-c", lock]).0, 0);
+        let (code, shown, said) = pool.run_in(place, &["--", "sh", "-c", "ls -d left"]);
+        assert_eq!((code, shown.contains("left\n")), (2, false), "{said}");
+    }
+    assert_eq!(pool.run_in(&folder, &["--", "touch", "cache"]).0, 0);
+    let args = ["--resume", "cache/save", "--", "echo", "fine"];
+    assert_eq!(pool.run_in(&folder, &args).0, 0);
+    let trash = pool.dir.join("data").join(pool.name(0)).join("trash");
+    pool.wait("trash to be deleted", |_| {
+        std::fs::read_dir(&trash).is_ok_and(|mut d| d.next().is_none())
+    });
+}
+
+#[test]
+fn a_command_whose_results_cannot_be_sent_is_still_finished() {
+    let pool = Pool::start();
+    let folder = pool.project();
+    let ran = pool.dir.join("ran");
+    let count = format!("echo >> {}; ", ran.display());
+    for (path, script, says) in [
+        (
+            "link/x",
+            "mkdir real; echo > real/x; ln -s real link; exit 3",
+            "stays on",
+        ),
+        ("lib", "git init -q lib; echo > lib/a; exit 3", "stays on"),
+        (
+            "lib",
+            "git init -q lib; cd lib; git -c user.name=a -c user.email=a commit -q --allow-empty -m a; echo > a; exit 3",
+            "stays on",
+        ),
+        ("none", "mkdir none; exit 3", "empty"),
+    ] {
+        std::fs::write(&ran, "").unwrap();
+        let script = count.clone() + script;
+        let (code, shown, said) = pool.run_in(&folder, &["--out", path, "--", "sh", "-c", &script]);
+        assert_eq!((code, lines(&ran)), (3, 1), "{path}: {shown}{said}");
+        assert!(shown.contains(says), "{path}: {shown}");
+        assert!(!said.contains("brought back"), "{path}: {said}");
+    }
+}
+
+#[test]
+fn results_never_replace_a_link_or_a_folder_with_something_else() {
+    let pool = Pool::start();
+    let folder = pool.project();
+    let far = pool.dir.join("far");
+    std::fs::create_dir(&far).unwrap();
+    std::os::unix::fs::symlink(&far, folder.join("made")).unwrap();
+    let args = [
+        "--out",
+        "made/new",
+        "--",
+        "sh",
+        "-c",
+        "mkdir -p made; echo > made/new",
+    ];
+    let (code, _, said) = pool.run_in(&folder, &args);
+    assert_eq!(code, 125, "{said}");
+    assert!(folder.join("made").is_symlink());
+
+    std::fs::remove_file(folder.join("cache")).unwrap();
+    std::fs::create_dir(folder.join("cache")).unwrap();
+    std::fs::write(folder.join("cache/notes"), "").unwrap();
+    let args = [
+        "--out",
+        "cache",
+        "--",
+        "sh",
+        "-c",
+        "rm -rf cache; echo > cache",
+    ];
+    let (code, _, said) = pool.run_in(&folder, &args);
+    assert_eq!(code, 125, "{said}");
+    assert!(folder.join("cache/notes").exists());
+
+    std::fs::remove_dir_all(folder.join("cache")).unwrap();
+    let (code, _, said) = {
+        let out = pool
+            .command(&["attach", "2"])
+            .current_dir(&folder)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            (),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    assert_eq!(code, Some(0), "{said}");
+    assert!(folder.join("cache").is_file());
+}
+
+#[test]
+fn results_of_a_deleted_worktree_arrive_at_the_top_of_another() {
+    let pool = Pool::start();
+    let folder = pool.project();
+    let gone = pool.dir.join("gone");
+    git(
+        &folder,
+        &["worktree", "add", "--quiet", &gone.display().to_string()],
+    );
+    let submit = ["submit", "--out", "made", "--", "sh", "-c", "echo > made"];
+    let out = pool.command(&submit).current_dir(&gone).output().unwrap();
+    assert!(out.status.success());
+    pool.wait_for("1", "completed");
+    std::fs::remove_dir_all(&gone).unwrap();
+    let mut attach = pool.command(&["attach", "1"]);
+    let attached = attach.current_dir(folder.join("part")).status().unwrap();
+    assert!(attached.success());
+    assert!(folder.join("made").exists());
+}
+
+#[test]
+fn a_worker_that_cannot_see_its_jobs_stops_them_all() {
+    let mut pool = Pool::coordinator(&[json!({})], 30);
+    let (tools, broken) = (pool.dir.join("tools"), pool.dir.join("broken"));
+    std::fs::create_dir(&tools).unwrap();
+    let script = format!(
+        "#!/bin/sh\n[ -e {} ] && exit 1\nPATH=${{PATH#*:}} exec systemctl \"$@\"\n",
+        broken.display()
+    );
+    std::fs::write(tools.join("systemctl"), script).unwrap();
+    let all = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(tools.join("systemctl"), all).unwrap();
+    let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap());
+    let mut start = pool.command(&["worker", &pool.name(0)]);
+    assert!(start.env("PATH", path).output().unwrap().status.success());
+    pool.wait("worker", |p| p.is_up(0));
+    let beats = pool.dir.join("beats");
+    let script = format!("while sleep 0.1; do echo >> {}; done", beats.display());
+    let job = pool.submit(&["--", "sh", "-c", &script]);
+    pool.wait("the job", |_| lines(&beats) > 2);
+    std::fs::write(&broken, "").unwrap();
+    pool.run(&["cancel", &job]);
+    std::thread::sleep(Duration::from_secs(3));
+    let before = lines(&beats);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(lines(&beats), before, "it still runs");
+    std::fs::remove_file(&broken).unwrap();
+    pool.children.truncate(1);
+}
+
+#[test]
 fn submodules_and_large_files_arrive_whole() {
     let pool = Pool::start();
     let library = pool.project();

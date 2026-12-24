@@ -857,7 +857,7 @@ impl Coordinator {
         let cutoff =
             wire::now_ms(self.scale).saturating_sub(self.settings.keep_results_days * DAY_MS);
         self.db.execute(
-            "DELETE FROM events WHERE now < ?1 AND json_extract(event, '$.type') = 'renew'",
+            "DELETE FROM events WHERE now < ?1 AND json_extract(event, '$.type') IN ('renew', 'fill')",
             [cutoff as i64],
         )?;
         for (job, _, path) in self.outputs()? {

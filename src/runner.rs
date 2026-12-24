@@ -1,4 +1,5 @@
 use crate::code;
+use crate::folder;
 use crate::machine::{disk_free_mb, gpu_answers, machine_time, measure};
 use crate::progress::Progress;
 use crate::wire::{MB, NOT_THE_COMMAND, Res, Settings};
@@ -51,15 +52,23 @@ impl Runner {
             .ok_or(format!("the job has no {key}").into())
     }
 
+    fn empty(&self) -> Res<()> {
+        if self.code.exists() {
+            let old = folder::move_into(&self.code, self.text("trash")?.as_ref())?;
+            let _ = folder::delete(&old);
+        }
+        Ok(())
+    }
+
     fn fetch(&self) -> Res<()> {
         let Some(commit) = self.job["source"]["commit"].as_str() else {
-            let _ = std::fs::remove_dir_all(&self.code);
+            self.empty()?;
             return Ok(std::fs::create_dir_all(&self.code)?);
         };
         if let Err(e) = code::check_out(&self.settings, &self.code, commit) {
             eprintln!("dhole: starting this copy afresh: {e}");
             let _ = std::fs::remove_file(self.copy.join("ready"));
-            std::fs::remove_dir_all(&self.code)?;
+            self.empty()?;
             code::check_out(&self.settings, &self.code, commit)?;
         }
         Ok(())
@@ -136,19 +145,24 @@ impl Runner {
         }
         let mut total = 0;
         for path in &paths {
-            let (bytes, changed) = measure(&self.code.join(path));
+            let full = self.code.join(path);
+            if full.is_dir() && folder::entries(&full).is_ok_and(|e| e.is_empty()) {
+                eprintln!("dhole: --out {path}: an empty folder, which is not brought back");
+            }
+            let (bytes, changed) = measure(&full);
             total += bytes;
             if changed + SAMPLE < begun {
                 eprintln!("dhole: --out {path}: the command left it as an earlier job made it");
             }
         }
-        if total / MB < self.settings.largest_result_mb {
-            return Ok(Some(code::send_results(
-                &self.settings,
-                &self.code,
-                &paths,
-            )?));
-        }
+        let why = if total / MB < self.settings.largest_result_mb {
+            match code::send_results(&self.settings, &self.code, &paths) {
+                Ok(commit) => return Ok(Some(commit)),
+                Err(e) => format!("the results could not be sent ({e})"),
+            }
+        } else {
+            format!("{} MB is too large to send", total / MB)
+        };
         let kept = Path::new(self.text("kept")?);
         for path in &paths {
             let to = kept.join(path);
@@ -156,9 +170,8 @@ impl Runner {
             std::fs::rename(self.code.join(path), to)?;
         }
         let machine = self.text("machine")?;
-        let mb = total / MB;
         eprintln!(
-            "dhole: {mb} MB is too large to send, so it stays on {machine} in {}",
+            "dhole: {why}, so it stays on {machine} in {}",
             kept.display()
         );
         Ok(None)
@@ -208,6 +221,7 @@ impl Runner {
             .filter_map(Value::as_str)
             .collect();
 
+        std::fs::create_dir_all(&folder)?;
         let resumed = progress.as_ref().map_or(Ok(false), Progress::restore)?;
         if resumed {
             eprintln!("dhole: continuing from the progress saved by an earlier attempt");
@@ -230,7 +244,10 @@ impl Runner {
         {
             return Ok(blame);
         }
-        let result = self.save_results(started)?;
+        let result = self.save_results(started).unwrap_or_else(|e| {
+            eprintln!("dhole: the results are lost: {e}");
+            None
+        });
         Ok(
             json!({"exit": status.code(), "out_of_memory": self.note_memory(killed),
             "result": result, "run_ms": (!resumed).then_some(run_ms), "cpu_ms": cpu_ms,

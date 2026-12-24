@@ -10,6 +10,22 @@ pub fn systemctl(args: &[&str]) -> Res<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Fails when systemd does not answer, since that is not the same as nothing running.
+pub fn running_units(patterns: &[String]) -> Res<Vec<String>> {
+    let out = Command::new("systemctl")
+        .args(["--user", "list-units", "--plain", "--no-legend"])
+        .arg("--state=active,activating,deactivating")
+        .args(patterns)
+        .output()?;
+    if !out.status.success() {
+        let said = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("systemctl: {}", said.trim()).into());
+    }
+    let text = String::from_utf8(out.stdout)?;
+    let names = text.lines().filter_map(|l| l.split_whitespace().next());
+    Ok(names.map(String::from).collect())
+}
+
 /// Does nothing when systemd did not start this program.
 pub fn tell_systemd(message: &str) -> Res<()> {
     if let Ok(socket) = std::env::var("NOTIFY_SOCKET") {
