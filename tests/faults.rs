@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
@@ -1126,8 +1127,8 @@ fn every_attempt_is_measured_and_logged() {
 #[test]
 fn an_attempt_that_cannot_start_does_not_end_the_worker() {
     let pool = Pool::with(json!({"cores": 2}));
-    let running = pool.submit(&["--", "sleep", "3"]);
-    pool.wait_for_start();
+    let running = pool.submit_script("echo started; sleep 3");
+    pool.wait("start", |p| p.status(running).contains("tail: started"));
     let (copies, aside) = (pool.kept(0, "copies"), pool.kept(0, "aside"));
     std::fs::rename(&copies, &aside).unwrap();
     write(&copies, "");
@@ -1676,6 +1677,19 @@ fn a_job_that_failed_on_one_machine_goes_to_another() {
 }
 
 #[test]
+fn a_job_that_finished_while_the_coordinator_was_away_is_not_run_again() {
+    let mut pool = Pool::coordinator(&[], 1000);
+    pool.pretend(0, 4);
+    pool.pretend(1, 4);
+    let job = pool.submit(&["--on", &pool.name(0), "--", "true"]);
+    pool.kill_coordinator();
+    sleep(2500);
+    pool.restart_with(json!({}));
+    pool.beat(1, json!([]));
+    pool.finish(0, job, 0, 1000);
+}
+
+#[test]
 fn code_that_went_wrong_on_one_machine_is_tried_on_another() {
     let pool = Pool::coordinator(&[], 1);
     pool.pretend(0, 4);
@@ -1700,6 +1714,25 @@ fn code_that_went_wrong_on_one_machine_is_tried_on_another() {
     }
     assert!(pool.run(&["status"]).1.contains("avoided"));
     assert_eq!(run("d", 0), 1, "a machine that breaks commands was used");
+}
+
+#[test]
+fn many_jobs_that_leave_something_behind_can_end_together() {
+    let pool = Pool::with(json!({"cores": 16, "local": 16, "ram_mb": 8000}));
+    let go = pool.dir.join("go");
+    let script = format!(
+        "(trap '' TERM; exec sleep 600) & until test -e {}; do sleep 0.05; done",
+        go.display()
+    );
+    let jobs = [(); 14].map(|()| pool.submit_script(&script));
+    pool.wait("start", |p| {
+        p.units().matches("running").count() == jobs.len()
+    });
+    sleep(500);
+    write(&go, "");
+    for job in jobs {
+        assert!(pool.wait_for(job, "completed").contains("attempt: 0"));
+    }
 }
 
 #[test]
@@ -1779,6 +1812,7 @@ struct Script {
     pool: Pool,
     listener: TcpListener,
     mark: PathBuf,
+    jobs: RefCell<Value>,
 }
 
 const LEASE: Duration = Duration::from_millis(2500);
@@ -1794,6 +1828,7 @@ impl Script {
             pool,
             listener,
             mark,
+            jobs: json!({"jobs": []}).into(),
         };
         let config = json!({"workerLease": LEASE.as_millis() as u64, "coordinatorLease": 1000000,
             "stopTime": 1000, "heartbeat": 300, "kinds": []});
@@ -1821,6 +1856,7 @@ impl Script {
             let answer = match request["do"].as_str().unwrap() {
                 asked if asked == kind => reply(&request),
                 "news" => continue,
+                "renew" => self.jobs.borrow().clone(),
                 _ => json!({"accepted": true}),
             };
             if !answer.is_null() {
@@ -1841,6 +1877,7 @@ impl Script {
         };
         let jobs: Vec<Value> = scripts.iter().enumerate().map(job).collect();
         let jobs = json!({"jobs": jobs});
+        self.jobs.replace(jobs.clone());
         self.answer("renew", |_| jobs.clone());
         let second = self.answer("renew", |_| {
             sleep(300);
@@ -1918,7 +1955,7 @@ fn a_refused_report_does_not_stop_heartbeats() {
         let report = script.answer("complete", |_| json!({"error": "broken on purpose"}));
         assert_eq!(report["job"], 1);
         let beat = script.answer("renew", |_| jobs.clone());
-        assert_eq!(beat["running"], json!([[2, 0]]));
+        assert_eq!(beat["running"], json!([[2, 0], [1, 0]]), "its lease ends");
     }
     assert!(script.running());
 }

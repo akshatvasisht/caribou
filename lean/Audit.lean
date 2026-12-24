@@ -41,6 +41,9 @@ example : (run [owned 1 4, owned 2 4, job 7 4 1, .place 7 [(1, r 4 1)], .leave 1
     = [1] := by decide
 -- A lease that has not run out keeps its job.
 example : waiting (run [owned 1 4, job 7 4 1, .place 7 [(1, r 4 1)], .tick 99]) = [] := by decide
+-- Time in which the coordinator was away does not count, and the rest of the lease does.
+example : let s := run [owned 1 4, job 7 4 1, .place 7 [(1, r 4 1)], .tick 50, .away 500]
+    waiting (doTick s 549) = [] ∧ waiting (doTick s 550) = [(7, 1)] := by decide
 -- Failure requeues, cancel closes, and neither can be undone by a late completion.
 example : waiting (run [owned 1 4, job 7 4 1, .place 7 [(1, r 4 1)], .fail 7 0, .complete 7 0])
     = [(7, 1)] := by decide

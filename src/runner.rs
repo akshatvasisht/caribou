@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 
 const NOT_FOUND: i32 = 127;
 const NOT_RUNNABLE: i32 = 126;
+/// SIGHUP, SIGINT, SIGKILL and SIGTERM. A program that ends by any other signal crashed by itself.
+const FROM_OUTSIDE: [i32; 4] = [1, 2, 9, 15];
+const CRASHED: i32 = 128;
 const SAMPLE: Duration = Duration::from_millis(100);
 
 struct Scope(PathBuf);
@@ -85,6 +88,13 @@ impl Outcome {
         }
         Outcome::Finished(report)
     }
+}
+
+/// As a shell counts it. Nothing if the command was killed.
+fn exit_code(status: ExitStatus) -> Option<i64> {
+    let crash = status.signal().filter(|s| !FROM_OUTSIDE.contains(s));
+    let code = status.code().or(crash.map(|signal| CRASHED + signal));
+    code.map(i64::from)
 }
 
 struct Runner {
@@ -257,7 +267,7 @@ impl Runner {
                 return Ok(blame);
             }
             return Ok(Outcome::of(Report {
-                exit: status.code().map(i64::from),
+                exit: exit_code(status),
                 out_of_memory: self.note_memory(killed),
                 ..Report::default()
             }));
@@ -300,7 +310,7 @@ impl Runner {
             None
         });
         Ok(Outcome::of(Report {
-            exit: status.code().map(i64::from),
+            exit: exit_code(status),
             out_of_memory: self.note_memory(killed),
             result,
             measured,

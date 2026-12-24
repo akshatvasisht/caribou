@@ -35,7 +35,8 @@ Send(n, kind, list, num, mode) ==
   /\ ask' = [ask EXCEPT ![n] =
        [kind |-> kind, list |-> list, num |-> num, mode |-> mode, left |-> WorkerLease]]
   /\ UNCHANGED <<mach, boot, open, phase, loc, tok, dl, run, wl, reps, ans, ready, joins>>
-SendRenew(n) == ~boot[n] /\ Send(n, "renew", Running(n) \cup ready[n], 0, "up")
+SendRenew(n) == ~boot[n] /\ Send(n, "renew",
+  Running(n) \cup ready[n] \cup {<<j, tok[j]>> : j \in Unreported(n)}, 0, "up")
 \* A refused join tells the worker the current number, so it can send this at any time.
 SendJoin(n) == boot[n] /\ Send(n, "join", {}, joins[n], mach[n])
 GiveUp(n) ==

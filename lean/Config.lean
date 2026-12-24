@@ -32,6 +32,10 @@ def heartbeatDelay : Nat := 30 * 1000
 /-- Clocks may run this many parts per million fast or slow. -/
 def drift : Nat := 10000
 
+/-- The coordinator asks for something at every heartbeat, so if this passed without, it was away. A shorter
+absence leaves every lease enough time. -/
+def away : Nat := workerLease / 2
+
 /-- What the kernel uses. Nothing else should pass a lease length to `Caribou.step`. -/
 def coordinatorLease : Nat := workerLease + extraWait
 

@@ -34,11 +34,6 @@ WorkerAsleep ==
   /\ UNCHANGED <<mach, boot, open, phase, loc, tok, run, wl, reps>>
 SpecWorkerAsleep == Init /\ [][(Step \/ WorkerAsleep) /\ Track]_vars
 
-\* The coordinator's clock was set back, so it stands still while the workers' clocks run.
-ClockSetBack ==
-  /\ wl'  = [j \in Jobs |-> [n \in Nodes |-> Down(wl[j][n])]]
-  /\ run' = [j \in Jobs |-> [n \in Nodes |-> IF wl[j][n] <= 1 THEN None ELSE run[j][n]]]
-  /\ UNCHANGED <<mach, boot, open, phase, loc, tok, dl, reps>>
-FairClockSetBack == Init /\ [][(Step \/ ClockSetBack) /\ Track]_vars
-                    /\ WF_vars(ClockSetBack /\ Track) /\ \A j \in Jobs : WF_vars(Expire(j) /\ Track)
+\* Time stops for the coordinator, as when its clock was set back.
+FairNoTime == Spec /\ WF_vars(Away /\ Track) /\ \A j \in Jobs : WF_vars(Expire(j) /\ Track)
 =============================================================================

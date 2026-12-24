@@ -56,6 +56,7 @@ TakeBack(S) ==     \* requeue the jobs in S with a new token
   /\ dl'    = [j \in Jobs |-> IF j \in S THEN Zero(Nodes) ELSE dl[j]]
 
 On(n) == {j \in Jobs : n \in loc[j]}
+Unreported(n) == {j \in On(n) : ended[j][n] /\ [j |-> j, t |-> tok[j]] \in reps}
 Current(j, n) == phase[j] = "running" /\ n \in loc[j] /\ run[j][n] = tok[j]
 
 \* Part of every step. A new token is a new attempt, which has not ended anywhere.
@@ -97,7 +98,7 @@ Leave(n) ==
 (* ---- worker and coordinator exchange ---- *)
 \* The reply lists what this machine should run. The worker stops everything else first,
 \* then starts what is missing, except an attempt that has already ended here. Leases restart only
-\* for what the worker actually has.
+\* for what the worker actually has: what it runs, and what finished there and waits to be reported.
 Heartbeat(n) ==
   /\ mach[n] = "up" /\ ~boot[n] /\ open[n]
   /\ \E Crashed \in SUBSET {j \in On(n) : ~Current(j, n)} :   \* not running, and it stays that way
@@ -105,7 +106,7 @@ Heartbeat(n) ==
        /\ LET has == On(n) \ Crashed IN
           /\ run' = [j \in Jobs |-> [run[j] EXCEPT ![n] = IF j \in has THEN tok[j] ELSE None]]
           /\ wl'  = [j \in Jobs |-> [wl[j]  EXCEPT ![n] = IF j \in has THEN WorkerLease ELSE 0]]
-          /\ dl'  = [j \in Jobs |-> [dl[j]  EXCEPT ![n] = IF j \in has THEN CoordLease ELSE @]]
+          /\ dl'  = [j \in Jobs |-> [dl[j]  EXCEPT ![n] = IF j \in has \cup Unreported(n) THEN CoordLease ELSE @]]
   /\ UNCHANGED <<mach, boot, open, phase, loc, tok, reps>>
 
 Unknown(n) ==      \* the reply says the machine is not in the pool, so the worker stops all and joins
@@ -142,12 +143,15 @@ Finish(j, n) ==
   /\ UNCHANGED <<mach, boot, open, phase, loc, tok, dl>>
 
 Down(x) == IF x = 0 THEN 0 ELSE x - 1
-Tick ==            \* time passes for everyone; a worker whose own lease runs out stops itself
-  /\ \E j \in Jobs, n \in Nodes : dl[j][n] > 0 \/ wl[j][n] > 0
-  /\ dl'  = [j \in Jobs |-> [n \in Nodes |-> Down(dl[j][n])]]
+WorkersTick ==     \* a worker whose own lease runs out stops itself
   /\ wl'  = [j \in Jobs |-> [n \in Nodes |-> Down(wl[j][n])]]
   /\ run' = [j \in Jobs |-> [n \in Nodes |-> IF wl[j][n] <= 1 THEN None ELSE run[j][n]]]
   /\ UNCHANGED <<mach, boot, open, phase, loc, tok, reps>>
+Tick ==            \* time passes for everyone
+  /\ \E j \in Jobs, n \in Nodes : dl[j][n] > 0 \/ wl[j][n] > 0
+  /\ dl' = [j \in Jobs |-> [n \in Nodes |-> Down(dl[j][n])]] /\ WorkersTick
+Away ==            \* time passes while the coordinator is away, which counts against no lease of its own
+  UNCHANGED dl /\ WorkersTick
 
 Step ==
   \/ \E j \in Jobs, S \in SUBSET Nodes : Place(j, S)
@@ -156,7 +160,7 @@ Step ==
   \/ \E n \in Nodes : \/ Heartbeat(n) \/ Unknown(n) \/ Join(n) \/ Leave(n)
                       \/ OwnerReturns(n) \/ OwnerLeaves(n) \/ Crash(n) \/ Boot(n)
   \/ \E j \in Jobs, n \in Nodes : ProcessDies(j, n) \/ Finish(j, n)
-  \/ Tick
+  \/ Tick \/ Away
 Next == Step /\ Track
 
 Spec == Init /\ [][Next]_vars
@@ -184,9 +188,10 @@ StartOnce == \A j \in Jobs, n \in Nodes : ended[j][n] => run[j][n] # tok[j]
 Safety == TypeOK /\ OwnerFirst /\ NoOverload /\ OnlyWherePlaced /\ NoDoubleRun /\ StartOnce
 
 (* ------------------------------ must happen ------------------------------ *)
-\* Assumes only that time passes and that the coordinator keeps checking leases. It does not
-\* assume that anything reboots, reports or sends heartbeats.
-Fair == Spec /\ WF_vars(Tick /\ Track) /\ \A j \in Jobs : WF_vars(Expire(j) /\ Track)
+\* Assumes only that time passes, that the coordinator keeps checking leases, and that a report arrives in
+\* the end if its worker keeps sending it. It does not assume that anything finishes, reboots or sends heartbeats.
+Fair == /\ Spec /\ WF_vars(Tick /\ Track) /\ \A j \in Jobs : WF_vars(Expire(j) /\ Track)
+        /\ \A r \in [j : Jobs, t : Tok] : WF_vars(Deliver(r) /\ Track)
 \* A part that is not executing gets executed or the job is taken back. It is never stranded.
 NeverStranded == \A j \in Jobs, n \in Nodes, t \in 0..(MaxTok - 1) :
   (phase[j] = "running" /\ tok[j] = t /\ n \in loc[j] /\ run[j][n] = None)

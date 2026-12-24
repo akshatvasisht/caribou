@@ -411,8 +411,8 @@ impl Worker {
                 finished.push(*attempt);
             }
         }
+        self.stop(finished.clone())?;
         for attempt in finished {
-            self.stop(vec![attempt])?;
             let left = std::fs::read_to_string(self.file(attempt, "report"));
             let left = left.ok().and_then(|text| serde_json::from_str(&text).ok());
             self.ended(attempt, left.unwrap_or_else(|| Outcome::failed("killed")));
@@ -430,11 +430,28 @@ impl Worker {
         Ok(())
     }
 
+    /// Joining takes back everything on this machine, and with it what finished but was not reported.
+    fn send_last_reports(&mut self) -> Res<()> {
+        while !self.reports.is_empty() && self.lease.elapsed(self.scale)? < self.config.worker_lease
+        {
+            still_alive()?;
+            self.refused = false;
+            match self.send_reports() {
+                Ok(()) if !self.refused => {}
+                Ok(()) | Err(Trouble::NoAnswer) => self.wait_to_retry(),
+                Err(Trouble::Rejoin) => return Ok(()),
+                Err(Trouble::Broken(e)) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     /// Forgets every earlier attempt: they are taken back, and a new database reuses their numbers.
     fn join(&mut self) -> Res<()> {
         self.stop(self.running.keys().copied().collect())?;
         let all = format!("caribou-{}-*.scope", self.name);
         Worker::stop_units(&[all], Vec::new())?;
+        self.send_last_reports()?;
         self.reports.clear();
         self.ready.clear();
         self.ended.clear();
@@ -489,7 +506,9 @@ impl Worker {
         Ok(())
     }
 
+    /// The heartbeat goes first when it is due, as output may be too much for a slow link.
     fn talk(&mut self) -> Result<(), Trouble> {
+        self.heartbeat()?;
         for attempt in self.running.keys().copied().collect::<Vec<_>>() {
             if !self.refused {
                 self.send_output(attempt)?;
@@ -557,10 +576,11 @@ impl Worker {
         self.last_beat = Some(sent);
         self.refused = false;
         self.news.store(false, Ordering::Relaxed);
-        let running = self.running.keys().chain(self.ready.keys());
+        let waiting = self.reports.iter().map(|(attempt, _)| attempt);
+        let held = self.running.keys().chain(self.ready.keys()).chain(waiting);
         let renew = Renew {
             worker: self.name.clone(),
-            running: running.copied().collect(),
+            running: held.copied().collect(),
             load: self.load.clone(),
         };
         let assigned = self.ask(&renew)?;

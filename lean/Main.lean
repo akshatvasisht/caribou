@@ -70,6 +70,7 @@ instance : ToJson Why := ⟨fun
 
 /-- Every request advances the clock first, so an expired lease can never be renewed. -/
 def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind × List (String × Json)) := do
+  let s := if s.clock + Config.away < now then step coordinatorLease s (.away now) else s
   let s := step coordinatorLease s (.tick now)
   let run (e : Event Kind) := pure (step coordinatorLease s e, [])
   match ← (get j "type" : Except String String) with

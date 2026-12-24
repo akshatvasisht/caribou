@@ -56,12 +56,13 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
 3. **Clock:** `now` is Unix time in milliseconds. Do not start until the clock has been synchronised since boot. If
    `now` is well behind the saved clock, leases stop expiring: do not carry on, tell the owner. A sped-up test clock
    multiplies Unix time, so that a restart never sends it backwards.
-4. **Filling:** send `fill` at least once per heartbeat interval, since any event expires leases.
+4. **Filling:** send `fill` at least once per heartbeat interval. The kernel takes a long silence for an absence of
+   the coordinator, which counts against no lease: a machine may have finished its job and found nobody to tell.
 5. **Refusals:** a refused event returns the state unchanged. Check the state; do not assume success.
-6. **Finished or retried:** a command that exits by itself is finished, whatever its exit code: send `complete` and
-   keep the code. Attempts lost to a machine, a kill or a returning owner are retried, up to a limit in the
-   settings. One stopped for using too much memory is finished: say what it booked, and let the submitter run it
-   again with more. The kernel fixes a job's needs when it is submitted.
+6. **Finished or retried:** a command that exits or crashes by itself is finished, whatever its exit code: send
+   `complete` and keep the code. Attempts lost to a machine, a kill or a returning owner are retried, up to a limit
+   in the settings. One stopped for using too much memory is finished: say what it booked, and let the submitter run
+   it again with more. The kernel fixes a job's needs when it is submitted.
 7. **Lost database:** afterwards job numbers start again from the last backup or from 1, so nothing kept outside the
    database may be found by job number alone after a `join`.
 8. **Queries:** a request may only look at open jobs. Finished ones are kept for good, so any query over all of them
@@ -74,18 +75,18 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
    that workers sharing a machine never stop each other's jobs. Joins are numbered and the coordinator accepts only
    the next one: a join delayed by the network would otherwise take back jobs that are running. Any new message that
    takes jobs back needs the same.
-2. **Heartbeat:** send `renew` listing `[job, attempt]` for what is running or about to start. The reply lists what
-   this machine should have. First stop everything not in the reply. Then start what is missing, but only once a
-   heartbeat that listed it has been answered.
-3. **Only instruction:** there are no separate start or stop messages. The heartbeat reply is all.
+2. **Heartbeat:** send `renew` listing `[job, attempt]` for what is running, about to start, or ended and not yet
+   reported. The reply lists what this machine should have, and is the only instruction there is. First stop
+   everything not in it. Then start what is missing, but only once a heartbeat that listed it has been answered.
+3. **Heartbeat before output,** which may be too much for a slow link.
 4. **Lease:** time it from when the answered heartbeat was sent, on a clock that does not jump and keeps counting
    while the machine sleeps. Check the wall clock too, and believe whichever says more time has passed. If
    `Config.workerLease` passes without a newer answer, stop all jobs.
-5. **Attempt ended, for any reason:** send `complete` or `fail` and get the answer before the next heartbeat. Never
-   start that attempt again, even if a reply still lists it.
+5. **Attempt ended, for any reason:** send `complete` or `fail` until it is answered. Never start that attempt again,
+   even if a reply still lists it.
 6. **Owner returned** (only where the settings say `yields_to_owner`): stop jobs locally at once without waiting for
-   the network. Send no heartbeat while stopping. Only after they have stopped, send `join` with mode `ownerBusy`.
-   When the owner leaves, send `join` with mode `up`. There are no separate owner messages.
+   the network. Send no heartbeat while stopping. Only after they have stopped, and what had finished is reported,
+   send `join` with mode `ownerBusy`. When the owner leaves, send `join` with mode `up`.
 7. **Stopping** must finish within `Config.stopTime`, by force if needed. That includes a request already timing out
    when the lease ends, so stop sending after the first one that fails.
 8. **One message at a time:** send it and wait for the answer before the next. Retrying is safe.
@@ -101,7 +102,7 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
     lasting copy.
 13. **Tell me when something changes:** a request held open until there is news, so that an idle worker starts fast.
     The answer only means "send a heartbeat now" or "look for these paths". It starts and stops nothing, so losing,
-    delaying or repeating it is harmless and rule 3 still holds.
+    delaying or repeating it is harmless.
 14. **Job runner:** everything slow for one job runs inside that job's limits, never in the worker's main loop,
     which must keep sending heartbeats. The runner fetches the code, runs setup, runs the command, saves results and
     measures run time and peak memory. Results carry the attempt number, and only those of the attempt reported
@@ -141,8 +142,8 @@ machine, a machine before the pool. Say what failed in `caribou status`.
   lease ends. A broken or missing database is replaced by the last daily backup, or an empty one. Only history is
   restored: jobs that were open are closed, not run again, since they may have finished after the backup, and every
   worker must join again.
-- **A nearly full disk** on the coordinator's host: code, output and results wait, so that the database can still
-  save. Nothing is dropped, and a finished job is reported once its output fits.
+- **A nearly full disk** on the coordinator's host: code, output, results and with them the reports of finished jobs
+  wait, so that the database can still save.
 - **The worker** tells "refused" from "no answer". A refused report is kept and sent again later, and heartbeats go
   on. Failing to measure or to read output never stops a job. Failing to stop one ends the worker, because systemd
   then stops them all.
@@ -197,5 +198,4 @@ Use the cheapest tool that can show the fault, before writing the code:
 A test earns its place by failing when a rule is removed and nothing cheaper does. Remove the rule and look before
 adding a test or deleting one.
 
-The proofs do not cover the worker, network, database, `Main.lean`, or whether measured costs are right. The TLA+
-checks cover small numbers of machines and jobs. Rust tests cover the rest.
+The proofs do not cover the worker, network, database, `Main.lean`, or whether measured costs are right.

@@ -123,14 +123,20 @@ def doJoin (s : State ι) (nd : Node ι) : State ι :=
   let s₁ := doLeave s nd.id
   { s₁ with nodes := nd :: s₁.nodes }
 
-def renewAlloc (nid : Nat) (running : List (Nat × Nat)) (d : Nat) (a : Alloc ι) : Alloc ι :=
-  if (a.spec.id, a.spec.attempts) ∈ running then
-    { a with parts := a.parts.map fun p => if p.node = nid then { p with deadline := d } else p }
-  else a
+def redate (s : State ι) (now : Nat) (due : Alloc ι → Part ι → Nat) : State ι :=
+  { s with
+    clock := now
+    alloc := s.alloc.map fun a => { a with parts := a.parts.map fun p => { p with deadline := due a p } } }
 
-/-- Heartbeat. It names the attempts it is running as `(job, attempt)`, and only those are renewed. -/
-def doRenew (L : Nat) (s : State ι) (nid : Nat) (running : List (Nat × Nat)) : State ι :=
-  { s with alloc := s.alloc.map (renewAlloc nid running (s.clock + L)) }
+/-- Heartbeat. It names the attempts it has as `(job, attempt)`, and only those are renewed. -/
+def doRenew (L : Nat) (s : State ι) (nid : Nat) (held : List (Nat × Nat)) : State ι :=
+  redate s s.clock fun a p =>
+    if (a.spec.id, a.spec.attempts) ∈ held ∧ p.node = nid then s.clock + L else p.deadline
+
+/-- The time the coordinator was away counts against no lease. No machine could reach it, and one may have finished
+its job meanwhile. -/
+def doAway (s : State ι) (now : Nat) : State ι :=
+  redate s (s.clock + (now - s.clock)) fun _ p => p.deadline + (now - s.clock)
 
 /-- The admission check for a proposed allocation. -/
 def Admissible (s : State ι) (a : Alloc ι) : Prop :=
@@ -181,6 +187,7 @@ inductive Event (ι : Type)
   | complete (jid att : Nat)
   | fail (jid att : Nat)
   | tick (now : Nat)
+  | away (now : Nat)
 
 def step [DecidableRel (@Res.le ι)] (L : Nat) (s : State ι) : Event ι → State ι
   | .submit sp => doSubmit s sp
@@ -192,6 +199,7 @@ def step [DecidableRel (@Res.le ι)] (L : Nat) (s : State ι) : Event ι → Sta
   | .complete j a => doComplete s j a
   | .fail j a => doFail s j a
   | .tick t => doTick s t
+  | .away t => doAway s t
 
 /-! ## Invariants -/
 
@@ -258,23 +266,16 @@ theorem load_sublist (n : Nat) {l₁ l₂ : List (Alloc ι)} (h : l₁.Sublist l
   | cons_cons a _ ih =>
     simp only [load, List.flatMap_cons, sum_append]; exact Res.add_le_add (Res.le_refl _) ih
 
-theorem sum_renew (on : Nat → Bool) (nid : Nat) (r : List (Nat × Nat)) (d : Nat) (a : Alloc ι) :
-    sum on (renewAlloc nid r d a).parts = sum on a.parts := by
-  unfold renewAlloc; split
-  · induction a.parts with grind [sum]
-  · rfl
+theorem redate_sum (on : Nat → Bool) (due : Part ι → Nat) (l : List (Part ι)) :
+    sum on (l.map fun p => { p with deadline := due p }) = sum on l := by
+  induction l with grind [sum]
 
-theorem renewAlloc_spec (nid : Nat) (r : List (Nat × Nat)) (d : Nat) (a : Alloc ι) :
-    (renewAlloc nid r d a).spec = a.spec := by unfold renewAlloc; split <;> rfl
-
-theorem load_renew (nid : Nat) (r : List (Nat × Nat)) (d n : Nat) (l : List (Alloc ι)) :
-    load (l.map (renewAlloc nid r d)) n = load l n := by
-  induction l with grind [load, sum_append, sum_renew]
-
-theorem renew_part {nid : Nat} {r : List (Nat × Nat)} {d : Nat} {a : Alloc ι} {p : Part ι}
-    (hp : p ∈ (renewAlloc nid r d a).parts) :
-    ∃ p' ∈ a.parts, p'.node = p.node ∧ p'.demand = p.demand ∧
-      (p.deadline = p'.deadline ∨ p.deadline = d) := by grind [renewAlloc]
+theorem redate_load (s : State ι) (now n : Nat) (due : Alloc ι → Part ι → Nat) :
+    load (redate s now due).alloc n = load s.alloc n := by
+  simp only [redate, load]
+  induction s.alloc with
+  | nil => rfl
+  | cons a t ih => simp only [List.map_cons, List.flatMap_cons, sum_append, redate_sum, ih]
 
 theorem evict_ids (s : State ι) (pred : Alloc ι → Bool) : (evict s pred).ids.Perm s.ids := by
   have hp := (List.filter_append_perm pred s.alloc).map (fun a : Alloc ι => a.spec.id)
@@ -328,39 +329,26 @@ theorem doSubmit_inv {s : State ι} (h : Inv s) (sp : Spec ι) : Inv (doSubmit s
     · have := h.fresh j
       simp [State.ids] at *; grind
 
-theorem doRenew_ids (L : Nat) (s : State ι) (nid : Nat) (r : List (Nat × Nat)) :
-    (doRenew L s nid r).ids = s.ids := by
-  simp [doRenew, State.ids, Function.comp_def, renewAlloc_spec]
+theorem redate_ids (s : State ι) (now : Nat) (due : Alloc ι → Part ι → Nat) :
+    (redate s now due).ids = s.ids := by simp [redate, State.ids, Function.comp_def]
 
-theorem doRenew_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (nid : Nat)
-    (r : List (Nat × Nat)) : Inv (doRenew L s nid r) := {
-    cap := fun nd hnd => by
-      show Res.le (load (s.alloc.map _) nd.id) nd.cap
-      rw [load_renew]; exact h.cap nd hnd
-    ids := (doRenew_ids L s nid r).symm ▸ h.ids
-    fresh := fun j hj => h.fresh j (doRenew_ids L s nid r ▸ hj)
-    ref := fun a ha p hp => by
-      obtain ⟨b, hb, rfl⟩ := List.mem_map.mp ha
-      obtain ⟨p', hp', hn, _, _⟩ := renew_part hp
-      rw [← hn]; exact h.ref b hb p' hp'
-    lease := fun a ha p hp => by
-      obtain ⟨b, hb, rfl⟩ := List.mem_map.mp ha
-      obtain ⟨p', hp', _, _, hd⟩ := renew_part hp
-      show s.clock < p.deadline
-      have := h.lease b hb p' hp'
-      rcases hd with hd | hd <;> omega
+/-- New deadlines are safe while none has passed. -/
+theorem redate_inv {s : State ι} (h : Inv s) {now : Nat} {due : Alloc ι → Part ι → Nat}
+    (hd : ∀ a ∈ s.alloc, ∀ p ∈ a.parts, now < due a p) : Inv (redate s now due) := by
+  have part {a p} (ha : a ∈ (redate s now due).alloc) (hp : p ∈ a.parts) :
+      ∃ b ∈ s.alloc, ∃ q ∈ b.parts, q.node = p.node ∧ p.deadline = due b q := by grind [redate]
+  exact {
+    cap := fun nd hnd => redate_load s now nd.id due ▸ h.cap nd hnd
+    ids := redate_ids s now due ▸ h.ids
+    fresh := redate_ids s now due ▸ h.fresh
+    ref := fun a ha p hp => by obtain ⟨b, hb, q, hq, hn, _⟩ := part ha hp; exact hn ▸ h.ref b hb q hq
+    lease := fun a ha p hp => by obtain ⟨b, hb, q, hq, _, e⟩ := part ha hp; exact e ▸ hd b hb q hq
     nodes := h.nodes
     granted := fun a ha => by
       obtain ⟨b, hb, rfl⟩ := List.mem_map.mp ha
-      obtain ⟨g1, g2, g3⟩ := h.granted b hb
-      refine ⟨?_, ?_, ?_⟩
-      · unfold renewAlloc; split
-        · simpa using g1
-        · exact g1
-      · rw [renewAlloc_spec, total, sum_renew]; exact g2
-      · intro p hp
-        obtain ⟨p', hp', _, hd, _⟩ := renew_part hp
-        rw [renewAlloc_spec, ← hd]; exact g3 p' hp' }
+      have := h.granted b hb
+      refine ⟨by simpa using this.1, ?_, by simpa using this.2.2⟩
+      rw [total, redate_sum]; exact this.2.1 }
 
 theorem doTick_inv {s : State ι} (h : Inv s) (now : Nat) : Inv (doTick s now) := by
   unfold doTick; split
@@ -425,11 +413,12 @@ theorem step_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (e : Event ι
     simp only [step]; split
     · exact h
     · exact doLeave_inv h n
-  | renew n r => exact doRenew_inv h L hL n r
+  | renew n r => exact redate_inv h fun a ha p hp => by have := h.lease a ha p hp; split <;> omega
   | place j sp => exact doPlace_inv h L hL j sp
   | complete j a => exact doComplete_inv h j a
   | fail j a => exact evict_inv h _
   | tick t => exact doTick_inv h t
+  | away t => exact redate_inv h fun a ha p hp => by have := h.lease a ha p hp; omega
 
 theorem empty_inv : Inv (State.empty : State ι) := by
   constructor <;> simp [State.empty, State.ids]
@@ -438,13 +427,13 @@ theorem empty_inv : Inv (State.empty : State ι) := by
 theorem step_keeps (L : Nat) (s : State ι) (e : Event ι) {j : Nat} (hj : j ∈ s.ids)
     (hc : e ≠ .cancel j) (hd : ∀ a, e ≠ .complete j a) : j ∈ (step L s e).ids := by
   cases e <;> grind [step, doSubmit, doJoin, doLeave, doFail, doTick, State.ids, doCancel_ids, evict_ids,
-    doRenew_ids, doPlace_ids, doComplete_ids]
+    doRenew, doAway, redate_ids, doPlace_ids, doComplete_ids]
 
 /-- **A closed job never comes back,** and nothing appears that was not submitted. -/
 theorem step_closed (L : Nat) (s : State ι) (e : Event ι) {j : Nat} (hn : j < s.next) (hj : j ∉ s.ids) :
     j < (step L s e).next ∧ j ∉ (step L s e).ids := by
   cases e <;> grind [step, doSubmit, doCancel, doJoin, doLeave, doRenew, doPlace, doComplete, doFail, doTick,
-    evict, State.ids, doCancel_ids, evict_ids, doRenew_ids, doPlace_ids, doComplete_ids]
+    doAway, redate, evict, State.ids, doCancel_ids, evict_ids, redate_ids, doPlace_ids, doComplete_ids]
 
 /-! ## What that buys -/
 
@@ -501,7 +490,11 @@ theorem unlisted_job_recovered (L : Nat) {a : Alloc ι} {p : Part ι} (hp : p �
     (hb : ∀ b ∈ beats, (a.spec.id, a.spec.attempts) ∉ b.2) {now : Nat} (hc : s.clock < now)
     (hd : p.deadline ≤ now) :
     requeue a ∈ (doTick (beats.foldl (fun s b => doRenew L s b.1 b.2) s) now).queue := by
-  induction beats generalizing s with grind [doTick, evict_requeues, expired, doRenew, renewAlloc]
+  induction beats generalizing s with
+  | nil => grind [doTick, evict_requeues, expired]
+  | cons b t ih =>
+    refine ih (List.mem_map.mpr ⟨a, ha, ?_⟩) (fun c hc => hb c (by simp [hc])) hc
+    simp [hb b (by simp)]
 
 /-- **A reboot strands nothing.** When a machine joins, every job with a part on it is requeued. -/
 theorem join_requeues (s : State ι) (nd : Node ι) {a : Alloc ι} (ha : a ∈ s.alloc)

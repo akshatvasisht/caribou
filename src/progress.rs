@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime};
 
+const CHANGING: &str = "it never stops changing. Name only what the command continues from";
+/// A save that is being written settles sooner than this.
+const TRIES_BEFORE_WORD: u32 = 10;
+
 fn check_room(folder: &Path, reserve_mb: u64, bytes: u64) -> Res<()> {
     if disk_free_mb(folder)? < reserve_mb + (bytes / MB) {
         return Err("the disk is nearly full".into());
@@ -124,13 +128,16 @@ impl Progress {
         let fresh = |t: SystemTime| t.elapsed().is_ok_and(|age| age < self.settings.pause());
         let there = |p: &&String| self.code.join(p).symlink_metadata().is_ok();
         let paths: Vec<_> = self.paths.iter().filter(there).collect();
-        if now == *last || fresh(now.1) || paths.is_empty() {
+        if now == *last || paths.is_empty() {
             return Ok(false);
+        }
+        if fresh(now.1) {
+            return Err(CHANGING.into());
         }
         check_room(&self.code, self.settings.disk_reserve_mb, now.0)?;
         let packed = self.tar(&["--create"], &paths);
         if self.state() != now {
-            return Ok(false);
+            return Err(CHANGING.into());
         }
         packed?;
         self.send()?;
@@ -141,13 +148,22 @@ impl Progress {
     pub fn keep_saving(&self) -> Res<()> {
         let percent = self.settings.most_time_saving_percent.get();
         let mut last = self.state();
-        let (mut saved, mut failed) = (false, false);
+        let (mut saved, mut failed) = (false, 0);
         loop {
             let begun = Instant::now();
             match self.save(&mut last) {
-                Ok(true) => wire::say_once(&mut saved, "progress saved"),
-                Ok(false) => {}
-                Err(e) => wire::say_once(&mut failed, &format!("progress not saved yet: {e}")),
+                Ok(new) => {
+                    failed = 0;
+                    if new {
+                        wire::say_once(&mut saved, "progress saved");
+                    }
+                }
+                Err(e) => {
+                    failed += 1;
+                    if failed == TRIES_BEFORE_WORD {
+                        eprintln!("caribou: progress not saved: {e}");
+                    }
+                }
             }
             let _ = delete(&self.packed);
             let rest = begun.elapsed() * (100 - percent) / percent;
