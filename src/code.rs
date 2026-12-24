@@ -36,8 +36,8 @@ impl Git<'_> {
         command.arg("-C").arg(self.folder);
         command.args(WITHOUT_LFS).args(args);
         for who in ["AUTHOR", "COMMITTER"] {
-            command.env(format!("GIT_{who}_NAME"), "pool");
-            command.env(format!("GIT_{who}_EMAIL"), "pool");
+            command.env(format!("GIT_{who}_NAME"), "dhole");
+            command.env(format!("GIT_{who}_EMAIL"), "dhole");
         }
         if let Some(index) = self.index {
             command.env("GIT_INDEX_FILE", index);
@@ -63,7 +63,7 @@ impl Git<'_> {
             let out = self
                 .command(&["-c", "protocol.ext.allow=always"])
                 .args(args)
-                .env("POOL_SETTINGS", settings.file())
+                .env("DHOLE_SETTINGS", settings.file())
                 .stdin(Stdio::null())
                 .output()?;
             if out.status.success() {
@@ -157,7 +157,7 @@ fn whole(top: &Path) -> Res<(String, String)> {
     let args = ["rev-parse", "--path-format=absolute", "--git-path"];
     let place = |name| at(top).run(&[&args[..], &[name]].concat());
     let index = PathBuf::from(place("index")?);
-    let copy = index.with_file_name(format!("pool-index-{}", std::process::id()));
+    let copy = index.with_file_name(format!("dhole-index-{}", std::process::id()));
     if index.exists() {
         std::fs::copy(&index, &copy)?;
         File::open(&copy)?.set_modified(index.metadata()?.modified()?)?;
@@ -236,7 +236,7 @@ pub fn snapshot(
         borrowed: &objects,
         ..at(top_path)
     };
-    let mut args = vec!["commit-tree", &tree, "-m", "pool"];
+    let mut args = vec!["commit-tree", &tree, "-m", "dhole"];
     let head = git.run(&["rev-parse", "--quiet", "--verify", "HEAD"]);
     if let Ok(head) = &head {
         args.extend(["-p", head]);
@@ -267,7 +267,7 @@ fn exact(git: &Git, args: &[&str]) -> Res<String> {
 }
 
 pub fn send_results(settings: &Settings, folder: &Path, paths: &[&str]) -> Res<String> {
-    let index = folder.join(".git/pool-index");
+    let index = folder.join(".git/dhole-index");
     let _ = std::fs::remove_file(&index);
     let git = Git {
         folder,
@@ -276,7 +276,7 @@ pub fn send_results(settings: &Settings, folder: &Path, paths: &[&str]) -> Res<S
     };
     exact(&git, &[&["add", "--force", "--"], paths].concat())?;
     let tree = git.run(&["write-tree"])?;
-    let commit = git.run(&["commit-tree", &tree, "-m", "pool"])?;
+    let commit = git.run(&["commit-tree", &tree, "-m", "dhole"])?;
     git.send(settings, &commit, "results")?;
     Ok(commit)
 }
@@ -286,7 +286,7 @@ pub fn bring_back(settings: &Settings, top: &Path, commit: &str) -> Res<()> {
         "rev-parse",
         "--path-format=absolute",
         "--git-path",
-        "pool-results",
+        "dhole-results",
     ];
     let index = PathBuf::from(format!("{}-{}", at(top).run(&args)?, std::process::id()));
     let git = Git {

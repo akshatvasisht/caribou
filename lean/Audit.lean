@@ -22,7 +22,7 @@ open Lean Elab Command in
   if n = 0 then throwError "audit found nothing to check"
 
 namespace Scenario
-open Pool
+open Dhole
 
 -- Two resource kinds here: memory, and `local`.
 def r (mem loc : Nat) : Res (Fin 2) := fun i => if i = 0 then mem else loc

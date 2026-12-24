@@ -27,7 +27,7 @@ const SCHEMA: &str = "
   CREATE INDEX IF NOT EXISTS jobs_turns ON jobs (submitter, closed);";
 
 pub const BROKEN: &str = "broken-database-";
-const BACKUP: &str = "pool-backup.db";
+const BACKUP: &str = "dhole-backup.db";
 
 /// A number that changes with the schema, so that a database from another version is noticed.
 fn schema_number() -> i32 {
@@ -41,7 +41,7 @@ fn use_database(path: &Path) -> Res<Connection> {
     let tables: i64 = db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
     if tables > 0 && made_by != schema_number() {
         let path = path.display();
-        return Err(format!("{path} is from another version of pool: move it away").into());
+        return Err(format!("{path} is from another version of dhole: move it away").into());
     }
     db.pragma_update(None, "user_version", schema_number())?;
     db.pragma_update(None, "journal_mode", "WAL")?;
@@ -95,8 +95,8 @@ fn restore(data: &Path, now: u64) -> Res<()> {
         return Ok(());
     };
     drop(db);
-    let copy = "pool-restored.db";
-    for name in files_of(copy).iter().chain(&files_of("pool.db")) {
+    let copy = "dhole-restored.db";
+    for name in files_of(copy).iter().chain(&files_of("dhole.db")) {
         let _ = std::fs::remove_file(data.join(name));
     }
     std::fs::copy(data.join(BACKUP), data.join(copy))?;
@@ -107,26 +107,26 @@ fn restore(data: &Path, now: u64) -> Res<()> {
     )?;
     db.execute_batch("DELETE FROM state; DELETE FROM events; PRAGMA journal_mode = DELETE")?;
     db.close().map_err(|(_, e)| e)?;
-    std::fs::rename(data.join(copy), data.join("pool.db"))?;
+    std::fs::rename(data.join(copy), data.join("dhole.db"))?;
     println!("history restored from {BACKUP}");
     Ok(())
 }
 
 pub fn open(data: &Path, now: u64) -> Res<Connection> {
-    if data.join("pool.db").exists()
-        && let Some(db) = open_or_set_aside(data, "pool.db")?
+    if data.join("dhole.db").exists()
+        && let Some(db) = open_or_set_aside(data, "dhole.db")?
     {
         return Ok(db);
     }
     restore(data, now)?;
-    use_database(&data.join("pool.db"))
+    use_database(&data.join("dhole.db"))
 }
 
 /// Saves a whole copy of the database, which replaces the last one only once it is on the disk.
 pub fn back_up(data: &Path) -> Res<()> {
-    let part = data.join("pool-backup.part");
+    let part = data.join("dhole-backup.part");
     let _ = std::fs::remove_file(&part);
-    let db = Connection::open(data.join("pool.db"))?;
+    let db = Connection::open(data.join("dhole.db"))?;
     db.execute("VACUUM INTO ?1", [part.to_str().ok_or("data folder name")?])?;
     File::open(&part)?.sync_all()?;
     Ok(std::fs::rename(part, data.join(BACKUP))?)

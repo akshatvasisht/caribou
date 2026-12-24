@@ -32,7 +32,7 @@ impl std::error::Error for Refused {}
 /// For a wait that repeats: says why the first time only.
 pub fn say_once(told: &mut bool, what: &str) {
     if !std::mem::replace(told, true) {
-        eprintln!("pool: {what}");
+        eprintln!("dhole: {what}");
     }
 }
 
@@ -51,8 +51,8 @@ pub struct Settings {
 
 impl Settings {
     pub fn load() -> Res<Settings> {
-        let path = std::env::var("POOL_SETTINGS").or_else(|_| {
-            std::env::var("HOME").map(|home| format!("{home}/.config/pool/settings.json"))
+        let path = std::env::var("DHOLE_SETTINGS").or_else(|_| {
+            std::env::var("HOME").map(|home| format!("{home}/.config/dhole/settings.json"))
         })?;
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
         let file = Path::new(&path).canonicalize()?;

@@ -10,7 +10,7 @@ returned state durably before acting on it, and passes it back next time. Every 
 `examples.jsonl`.
 -/
 
-open Lean Pool Config
+open Lean Dhole Config
 
 abbrev R := Res Kind
 

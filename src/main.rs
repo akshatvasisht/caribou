@@ -17,18 +17,18 @@ use std::path::Path;
 use wire::{Res, Settings, call};
 
 const USAGE: &str = "usage:
-  pool run [--cores N] [--ram-mb N] [--vram-mb N] [--out PATH] [--resume PATH] [--on MACHINE]
-           -- COMMAND [ARGS...]
-                            runs it, shows its output, exits with its code, brings back each --out
-                            --resume: what the command saves as it runs and can continue from. If its
-                            machine is lost, the next one gets the last whole save
-  pool attach JOB           follows a job again; stopping run or attach does not stop the job
-  pool submit ...           like run, but only prints the job number
-  pool status [JOB] [--json]
-  pool cancel JOB
-  pool forget MACHINE       takes a machine that is gone out of the pool; its worker can join again
-  pool coordinator          starts it in the background, and restarts it if it dies or hangs
-  pool worker NAME          the same, on each machine that runs jobs";
+  dhole run [--cores N] [--ram-mb N] [--vram-mb N] [--out PATH] [--resume PATH] [--on MACHINE]
+            -- COMMAND [ARGS...]
+                             runs it, shows its output, exits with its code, brings back each --out
+                             --resume: what the command saves as it runs and can continue from. If its
+                             machine is lost, the next one gets the last whole save
+  dhole attach JOB           follows a job again; stopping run or attach does not stop the job
+  dhole submit ...           like run, but only prints the job number
+  dhole status [JOB] [--json]
+  dhole cancel JOB
+  dhole forget MACHINE       takes a machine that is gone out of the pool; its worker can join again
+  dhole coordinator          starts it in the background, and restarts it if it dies or hangs
+  dhole worker NAME          the same, on each machine that runs jobs";
 
 const NEEDS: [(&str, &str); 3] = [
     ("--cores", "cores"),
@@ -78,7 +78,7 @@ fn submit(settings: &Settings, args: &[String]) -> Res<(Value, Value)> {
     let key = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
     let source = code::snapshot(settings, &here, &out, &resume)?;
     if source.is_null() {
-        eprintln!("pool: this folder is not in Git, so the command starts in an empty one");
+        eprintln!("dhole: this folder is not in Git, so the command starts in an empty one");
     }
     let request = json!({"do": "submit", "command": args[split + 1..], "needs": needs,
         "submitter": std::env::var("T3CODE_THREAD_ID").unwrap_or(project.clone()),
@@ -107,7 +107,7 @@ fn bring_back(settings: &Settings, job: &Value) -> Res<()> {
     insist(settings, &json!({"do": "delivered", "job": job["job"]}))?;
     for path in job["source"]["out"].as_array().into_iter().flatten() {
         eprintln!(
-            "pool: brought back {}",
+            "dhole: brought back {}",
             Path::new(&top).join(text(path)).display()
         );
     }
@@ -124,12 +124,12 @@ fn attach(settings: &Settings, job: &Value, key: Value) -> Res<i32> {
         }
         if seen["attempt"].is_u64() && news["attempt"] != seen["attempt"] {
             eprintln!(
-                "pool: the last attempt ended early ({}), so it starts again",
+                "dhole: the last attempt ended early ({}), so it starts again",
                 text(&news["last_attempt"])
             );
         }
         if news["state"] != seen["state"] && news["closed"] == false {
-            eprintln!("pool: job {job} {}", text(&news["state"]));
+            eprintln!("dhole: job {job} {}", text(&news["state"]));
         }
         let mut shown = std::io::stdout().lock();
         shown.write_all(&wire::text_to_bytes(news["text"].as_str().unwrap_or("")))?;
@@ -141,7 +141,7 @@ fn attach(settings: &Settings, job: &Value, key: Value) -> Res<i32> {
             bring_back(settings, &news)?;
             let state = text(&news["state"]);
             if state != "completed" {
-                eprintln!("pool: job {job} {state}");
+                eprintln!("dhole: job {job} {state}");
             }
             return Ok(match (state.as_str(), news["exit"].as_i64()) {
                 ("completed" | "failed", Some(code)) => code as i32,
@@ -247,7 +247,7 @@ fn main() {
     let result = Settings::load().and_then(|settings| match args.first().map(String::as_str) {
         Some("run") => {
             let (job, key) = submit(&settings, &args[1..])?;
-            eprintln!("pool: job {job}, to follow it again: pool attach {job}");
+            eprintln!("dhole: job {job}, to follow it again: dhole attach {job}");
             attach(&settings, &job, key)
         }
         Some("attach") => attach(&settings, &job_id(args.get(1))?.into(), Value::Null),

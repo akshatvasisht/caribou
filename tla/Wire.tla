@@ -1,6 +1,6 @@
 -------------------------------- MODULE Wire --------------------------------
 (***************************************************************************)
-(* Pool.tla with each exchange split into request, handling and reply. Any *)
+(* Dhole.tla with each exchange split into request, handling and reply. Any *)
 (* request may be lost, handled late, or handled again long after the      *)
 (* worker gave up on it. Any reply may be lost. A reply only ever answers  *)
 (* the request the worker is waiting on, since each has its own connection.*)
@@ -8,7 +8,7 @@
 (* for and joins again, saying which.                                      *)
 (* Rules holds the design rules in force. Removing one must break safety.  *)
 (***************************************************************************)
-EXTENDS Pool
+EXTENDS Dhole
 CONSTANTS MaxJoin, Rules, Faults,   \* Faults: which of "crash" and "owner" can happen
           Busy                      \* the machines these happen to; the others join once
 
@@ -82,7 +82,7 @@ ReceiveJoined(n) ==
   /\ ask' = [ask EXCEPT ![n] = NoAsk] /\ ans' = [ans EXCEPT ![n] = NoAns]
   /\ UNCHANGED <<mach, open, phase, loc, tok, dl, run, wl, reps, net, ready, joins>>
 
-(* ---- everything else, as in Pool ---- *)
+(* ---- everything else, as in Dhole ---- *)
 Forget(n) == /\ UNCHANGED <<net, joins>> /\ ready' = [ready EXCEPT ![n] = {}]
              /\ ask' = [ask EXCEPT ![n] = NoAsk] /\ ans' = [ans EXCEPT ![n] = NoAns]
 WCrash(n) == Crash(n) /\ Forget(n)

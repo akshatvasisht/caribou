@@ -1,6 +1,6 @@
 {
   "listen": "127.0.0.1:7171",
-  "kernel": "lean/.lake/build/bin/poolkernel",
+  "kernel": "lean/.lake/build/bin/dholekernel",
   "data": "data",
   "keep_days": 30,
   "forget_copy_after_days": 30,

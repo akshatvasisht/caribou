@@ -1,13 +1,13 @@
-name = "pool"
-defaultTargets = ["PoolLib", "poolkernel"]
+name = "dhole"
+defaultTargets = ["DholeLib", "dholekernel"]
 
 [leanOptions]
 warningAsError = true   # `sorry` is a warning, so this makes it fail the build
 
 [[lean_lib]]
-name = "PoolLib"
+name = "DholeLib"
 roots = ["Kernel", "Perf", "Order", "Config", "Audit"]
 
 [[lean_exe]]
-name = "poolkernel"
+name = "dholekernel"
 root = "Main"

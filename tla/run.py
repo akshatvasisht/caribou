@@ -55,7 +55,7 @@ MUST_FAIL = [
     ("an ended attempt started again", dict(spec="SpecStartAgain", check="INVARIANT StartOnce")),
     ("worker clock stops while the machine sleeps", dict(spec="SpecWorkerAsleep", check="INVARIANT NoDoubleRun")),
     ("coordinator clock set back", dict(spec="FairClockSetBack", check=LIVE, symm=False)),
-    ("coordinator does not wait longer than the worker", dict(module="Pool", check="INVARIANT NoDoubleRun", worker=2, coord=1)),
+    ("coordinator does not wait longer than the worker", dict(module="Dhole", check="INVARIANT NoDoubleRun", worker=2, coord=1)),
     ("late join accepted", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="numbered")),
     ("lease timed from the reply", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="from send")),
     ("started before a heartbeat listed it", dict(module="Wire", spec="WSpec", check="INVARIANT NoDoubleRun", without="listed")),
@@ -69,6 +69,6 @@ def right(case):
     print("ok   " if violated == expected else "WRONG", "fails as it should:" if expected else "holds:", name, "|", info, flush=True)
     return violated == expected
 
-cases = [(False, "Pool", *c) for c in MUST_HOLD] + [(True, "Broken", *c) for c in MUST_FAIL]
+cases = [(False, "Dhole", *c) for c in MUST_HOLD] + [(True, "Broken", *c) for c in MUST_FAIL]
 with ThreadPoolExecutor(max(1, os.cpu_count() // 2)) as pool:
     sys.exit(0 if all(list(pool.map(right, cases))) else 1)

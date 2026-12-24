@@ -42,7 +42,7 @@ pub fn start(settings: &Settings, unit: &str, args: &[&str]) -> Res<()> {
         .arg(format!("--unit={unit}"))
         .arg(format!("--setenv=PATH={}", std::env::var("PATH")?))
         .arg(format!(
-            "--setenv=POOL_SETTINGS={}",
+            "--setenv=DHOLE_SETTINGS={}",
             settings.file().display()
         ))
         .arg(std::env::current_exe()?)

@@ -1,5 +1,5 @@
 /-!
-# Pool kernel
+# Dhole kernel
 
 `step : State → Event → State` is the whole decision core. It is pure. Every event that would break
 an invariant is rejected or repaired, so callers cannot put it in a bad state.
@@ -11,7 +11,7 @@ Resource kinds are an arbitrary type `ι`, so adding a kind needs no new proof. 
 set_option autoImplicit false
 set_option linter.unusedSectionVars false
 
-namespace Pool
+namespace Dhole
 
 /-! ## Resource vectors -/
 
@@ -546,7 +546,7 @@ theorem empty_inv : Inv (State.empty : State ι) := by
 /-- States reachable from empty by any sequence of events. -/
 inductive Reachable (L : Nat) : State ι → Prop
   | init : Reachable L State.empty
-  | step {s : State ι} (e : Event ι) : Reachable L s → Reachable L (Pool.step L s e)
+  | step {s : State ι} (e : Event ι) : Reachable L s → Reachable L (Dhole.step L s e)
 
 theorem reachable_inv {L : Nat} (hL : 0 < L) {s : State ι} (h : Reachable L s) : Inv s := by
   induction h with
@@ -820,4 +820,4 @@ theorem tryJob_blocked (L : Nat) (q : Spec ι) {s : State ι} (h : Inv s) :
       exact absurd (List.mem_map.mpr ⟨q, hq, rfl⟩) hs
 
 end main
-end Pool
+end Dhole

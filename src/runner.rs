@@ -56,7 +56,7 @@ impl Runner {
             return Ok(std::fs::create_dir_all(&self.code)?);
         };
         if let Err(e) = code::check_out(&self.settings, &self.code, commit) {
-            eprintln!("pool: starting this copy afresh: {e}");
+            eprintln!("dhole: starting this copy afresh: {e}");
             let _ = std::fs::remove_file(self.copy.join("ready"));
             std::fs::remove_dir_all(&self.code)?;
             code::check_out(&self.settings, &self.code, commit)?;
@@ -87,7 +87,7 @@ impl Runner {
             .stdin(Stdio::null())
             .status();
         status.or_else(|e| {
-            eprintln!("pool: {program}: {e}");
+            eprintln!("dhole: {program}: {e}");
             let missing = e.kind() == std::io::ErrorKind::NotFound;
             Ok(ExitStatus::from_raw((if missing { 127 } else { 126 }) << 8))
         })
@@ -102,14 +102,14 @@ impl Runner {
         let script = match code::setup_script(&self.code) {
             Ok(script) => script,
             Err(e) => {
-                eprintln!("pool: {e}");
+                eprintln!("dhole: {e}");
                 return Ok(Some(ExitStatus::from_raw(1 << 8)));
             }
         };
         if let Some(script) = script {
             let status = self.command(&["sh", "-c", &script], &self.code)?;
             if !status.success() {
-                eprintln!("pool: the setup script in t3.json failed, so the command did not run");
+                eprintln!("dhole: the setup script in t3.json failed, so the command did not run");
                 return Ok(Some(status));
             }
         }
@@ -124,7 +124,7 @@ impl Runner {
         paths.retain(|path| {
             let made = self.code.join(path).symlink_metadata().is_ok();
             if !made {
-                eprintln!("pool: --out {path}: the command did not make it");
+                eprintln!("dhole: --out {path}: the command did not make it");
             }
             made
         });
@@ -136,7 +136,7 @@ impl Runner {
             let (bytes, changed) = measure(&self.code.join(path));
             total += bytes;
             if changed + SAMPLE < begun {
-                eprintln!("pool: --out {path}: the command left it as an earlier job made it");
+                eprintln!("dhole: --out {path}: the command left it as an earlier job made it");
             }
         }
         if total >> 20 < self.settings.num("largest_result_mb")? {
@@ -155,7 +155,7 @@ impl Runner {
         let machine = self.text("machine")?;
         let mb = total >> 20;
         eprintln!(
-            "pool: {mb} MB is too large to send, so it stays on {machine} in {}",
+            "dhole: {mb} MB is too large to send, so it stays on {machine} in {}",
             kept.display()
         );
         Ok(None)
@@ -172,7 +172,7 @@ impl Runner {
         } else {
             return Ok(None);
         };
-        eprintln!("pool: {why}, so this attempt does not count");
+        eprintln!("dhole: {why}, so this attempt does not count");
         Ok(Some(json!({"why": why})))
     }
 
@@ -208,7 +208,7 @@ impl Runner {
 
         let resumed = progress.as_ref().map_or(Ok(false), Progress::restore)?;
         if resumed {
-            eprintln!("pool: continuing from the progress saved by an earlier attempt");
+            eprintln!("dhole: continuing from the progress saved by an earlier attempt");
         }
         if let Some(progress) = progress {
             std::thread::spawn(move || progress.keep_saving());
@@ -240,7 +240,7 @@ impl Runner {
     fn note_memory(&self, killed: bool) -> bool {
         if killed {
             let booked = &self.job["booked"]["ram_mb"];
-            eprintln!("pool: stopped for using more memory than it booked ({booked} MB)");
+            eprintln!("dhole: stopped for using more memory than it booked ({booked} MB)");
         }
         killed
     }
@@ -258,7 +258,7 @@ pub fn run(settings: &Settings, order: &Path, report: &Path) -> Res<()> {
     };
     let done = runner
         .run()
-        .inspect_err(|_| eprintln!("pool: this attempt could not finish"))?;
+        .inspect_err(|_| eprintln!("dhole: this attempt could not finish"))?;
     let partial = report.with_extension("partial");
     std::fs::write(&partial, done.to_string())?;
     Ok(std::fs::rename(partial, report)?)

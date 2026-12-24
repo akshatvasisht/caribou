@@ -308,7 +308,7 @@ impl Coordinator {
         Ok(())
     }
 
-    /// What the owner should know, for `pool status`.
+    /// What the owner should know, for `dhole status`.
     fn notes(&self) -> Res<Vec<String>> {
         let mut notes = Vec::new();
         if !self.trouble.is_empty() {
@@ -323,7 +323,7 @@ impl Coordinator {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if name.starts_with(database::BROKEN) {
                 notes.push(format!(
-                    "the database broke, so the pool went back to its last backup, or to an empty one; \
+                    "the database broke, so dhole went back to its last backup, or to an empty one; \
                      delete {} to hide this",
                     path.display()
                 ));
@@ -977,7 +977,7 @@ fn clock_was_set() -> Res<bool> {
 
 pub fn start(settings: &Settings) -> Res<()> {
     let port = settings.text("listen")?.rsplit(':').next().unwrap_or("");
-    let unit = format!("poolcoordinator-{port}.service");
+    let unit = format!("dholecoordinator-{port}.service");
     service::start(settings, &unit, &["coordinator", "here"])
 }
 
