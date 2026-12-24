@@ -151,10 +151,13 @@ fn bring_back(settings: &Settings, job: &Job, before: &mut Brought) -> Res<()> {
     Ok(())
 }
 
+/// An agent's tools may keep only the start of a long output, so the first line says how to see the end.
 fn run(settings: &Settings, args: &[String]) -> Res<i32> {
     let jobs = submit(settings, args)?;
     for (job, _) in &jobs {
-        eprintln!("caribou: job {job}, to follow it again: caribou attach {job}");
+        eprintln!(
+            "caribou: job {job}. Its last lines: caribou status {job}. To follow it again: caribou attach {job}"
+        );
     }
     let (mut before, mut worst) = (Brought::new(), 0);
     let several = jobs.len() > 1;

@@ -891,6 +891,8 @@ fn run_sends_the_code_as_it_is_and_brings_results_back() {
     let (code, shown, said) = pool.run_in(&folder.join("part"), &args);
     let expected = "setting up\nnew\nfile\nuntracked\ncache\npart\nt3.json\n1\n";
     assert_eq!((code, shown.as_str()), (3, expected), "{said}");
+    let first = said.lines().next().unwrap_or_default();
+    assert!(first.contains("caribou status 1"), "{said}");
     let last = said.lines().last().unwrap_or_default();
     assert!(
         last.starts_with("caribou: job 1 failed in ") && last.ends_with(" s, exit code 3"),
