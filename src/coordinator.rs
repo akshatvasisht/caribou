@@ -23,7 +23,7 @@ const SCHEMA: &str = "
     joins INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, request TEXT UNIQUE NOT NULL,
     submitter TEXT NOT NULL, project TEXT NOT NULL, command TEXT NOT NULL, source TEXT, tree TEXT,
-    submitted INTEGER NOT NULL, fails INTEGER NOT NULL DEFAULT 0, outcome TEXT, closed INTEGER,
+    submitted INTEGER NOT NULL, placed INTEGER, fails INTEGER NOT NULL DEFAULT 0, outcome TEXT, closed INTEGER,
     machine TEXT, result TEXT, delivered INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS attempts (job INTEGER NOT NULL, attempt INTEGER NOT NULL,
     machine TEXT NOT NULL, ended INTEGER NOT NULL, how TEXT NOT NULL,
@@ -140,7 +140,7 @@ struct Coordinator {
     started: Instant,
     heard: HashMap<i64, Instant>,
     loads: HashMap<i64, Value>,
-    /// What the kernel last said about filling: `promise`, `tooBig`, `pausing` and `resting`.
+    /// What the kernel last said about filling: `promise`, `tooBig`, `waits`, `pausing` and `resting`.
     told: Value,
     /// Why jobs cannot be placed right now, or empty.
     trouble: String,
@@ -150,6 +150,7 @@ struct Coordinator {
 struct Open {
     machine: Option<String>,
     submitted: i64,
+    placed: i64,
     /// The same number for every open job of one submitter, whose last job closed at `since`.
     who: usize,
     since: i64,
@@ -355,6 +356,13 @@ impl Coordinator {
             (spec["id"].as_i64(), spec["attempts"].as_i64())
         };
         let still: HashSet<_> = items(&next["alloc"]).map(key).collect();
+        let before: HashSet<_> = items(&self.state["alloc"]).map(key).collect();
+        for (job, _) in still.difference(&before) {
+            tx.execute(
+                "UPDATE jobs SET placed = ?2 WHERE id = ?1",
+                params![job, now as i64],
+            )?;
+        }
         for ended in items(&self.state["alloc"]).filter(|a| !still.contains(&key(a))) {
             let (job, attempt) = key(ended);
             let node = &ended["parts"][0]["node"];
@@ -483,9 +491,16 @@ impl Coordinator {
                 "failed": failed, "erred": erred, "lastFailed": failures.iter().map(|f| f.1).max().unwrap_or(0),
                 "only": job.machine.as_ref().and_then(|name| ids.get(name))}));
         }
-        let placed: Vec<usize> = items(&self.state["alloc"])
-            .filter_map(|a| Some(open.get(&a["spec"]["id"].as_i64()?)?.who))
-            .collect();
+        let mut placed = Vec::new();
+        let mut going = Vec::new();
+        for alloc in items(&self.state["alloc"]) {
+            let id = alloc["spec"]["id"].as_i64().unwrap_or(0);
+            let job = open.get(&id).ok_or("a placed job is not in the database")?;
+            let machine = self.name(&alloc["parts"][0]["node"])?;
+            let runs = self.runs_like(id)?.remove(&machine).unwrap_or_default();
+            placed.push(job.who);
+            going.push(json!({"job": id, "placed": job.placed, "runs": runs}));
+        }
         let least_disk = self.settings.num("disk_reserve_mb")?;
         let mut seen = Vec::new();
         for node in items(&self.state["nodes"]) {
@@ -503,12 +518,14 @@ impl Coordinator {
                 .collect();
             seen.push(json!({"node": node["id"], "busy": load["busy_percent"], "free": free}));
         }
-        Ok(json!({"asks": asks, "placed": placed, "seen": seen,
+        Ok(
+            json!({"asks": asks, "placed": placed, "seen": seen, "going": going,
             "step": self.settings.num("load_step_percent")?.max(1),
             "margin": self.settings.num("time_margin_percent")?,
             "now": self.clock()?, "pause": self.settings.num("retry_after_seconds")? * 1000,
             "trouble": self.machines_in_trouble()?, "tooMany": self.settings.num("give_up_after")?,
-            "rest": self.settings.num("machine_rest_minutes")? * 60 * 1000}))
+            "rest": self.settings.num("machine_rest_minutes")? * 60 * 1000}),
+        )
     }
 
     /// Where and when a job's attempts failed or were lost.
@@ -564,8 +581,9 @@ impl Coordinator {
 
     fn open_jobs(&self) -> Res<HashMap<i64, Open>> {
         let mut query = self.db.prepare(
-            "WITH mine AS (SELECT id, submitter, machine, submitted FROM jobs WHERE closed IS NULL)
-             SELECT id, machine, submitted, dense_rank() OVER (ORDER BY mine.submitter), coalesce(last, 0)
+            "WITH mine AS (SELECT id, submitter, machine, submitted, placed FROM jobs WHERE closed IS NULL)
+             SELECT id, machine, submitted, dense_rank() OVER (ORDER BY mine.submitter), coalesce(last, 0),
+               coalesce(placed, 0)
              FROM mine LEFT JOIN (SELECT submitter, max(closed) AS last FROM jobs
                WHERE submitter IN (SELECT submitter FROM mine) GROUP BY submitter) AS theirs
              ON theirs.submitter = mine.submitter",
@@ -577,6 +595,7 @@ impl Coordinator {
                 submitted: r.get(2)?,
                 who: who as usize,
                 since: r.get(4)?,
+                placed: r.get(5)?,
             };
             Ok((r.get(0)?, job))
         })?;
@@ -1004,6 +1023,9 @@ impl Coordinator {
                     "waiting to try again".into()
                 } else if self.told["promise"][0] == id {
                     format!("next on {}", self.name(&self.told["promise"][1])?).into()
+                } else if let Some(wait) = items(&self.told["waits"]).find(|wait| wait[0] == id) {
+                    let name = self.name(&wait[1])?;
+                    format!("waiting for {name}, which should finish it sooner").into()
                 } else {
                     "waiting".into()
                 };

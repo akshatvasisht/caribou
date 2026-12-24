@@ -97,23 +97,26 @@ theorem tryJob_after (L j : Nat) (d : List Nat) : ∀ (ns : List Nat) (s : State
     · rfl
 
 theorem serveAll_after (L : Nat) (f : Facts ι) (k : Option (Nat × Nat)) (d : List Nat) :
-    ∀ (asks : List Ask) (s : State ι),
-      serveAll L f k asks (s.after d) = (serveAll L f k asks s).after d
-  | [], _ => rfl
-  | a :: rest, s => by
-    have : serve L f k (s.after d) a = (serve L f k s a).after d := by
+    ∀ (asks : List Ask) (ahead : List Wait) (s : State ι),
+      serveAll L f k asks ahead (s.after d) =
+        ((serveAll L f k asks ahead s).1.after d, (serveAll L f k asks ahead s).2)
+  | [], _, _ => rfl
+  | a :: rest, ahead, s => by
+    have hs : serve L f k (s.after d) a = (serve L f k s a).after d := by
       simp only [serve, show specOf (s.after d) a = specOf s a from rfl]
       cases specOf s a with
       | none => rfl
       | some q => exact tryJob_after L a.job d _ s
-    simp only [serveAll, this]
-    exact serveAll_after L f k d rest _
+    simp only [serveAll, show waits f k ahead (s.after d) a = waits f k ahead s a from rfl, hs]
+    split
+    · exact serveAll_after L f k d rest _ s
+    · exact serveAll_after L f k d rest ahead _
 
 /-- **Closed jobs can be left out when filling.** -/
 theorem fill_short (L : Nat) (f : Facts ι) (s : State ι) :
-    fill L f s = (fill L f s.open).after s.done := by
+    fill L f s = ((fill L f s.open).1.after s.done, (fill L f s.open).2) := by
   conv => lhs; rw [← open_after s]
-  exact serveAll_after L f _ s.done _ s.open
+  exact serveAll_after L f _ s.done _ _ s.open
 
 theorem tryJob_ids (L j : Nat) : ∀ (ns : List Nat) (s : State ι), (tryJob L j ns s).ids.Perm s.ids
   | [], _ => .refl _
@@ -125,15 +128,19 @@ theorem tryJob_ids (L j : Nat) : ∀ (ns : List Nat) (s : State ι), (tryJob L j
       · exact doPlace_ids ..
 
 theorem serveAll_ids (L : Nat) (f : Facts ι) (k : Option (Nat × Nat)) :
-    ∀ (asks : List Ask) (s : State ι), (serveAll L f k asks s).ids.Perm s.ids
-  | [], _ => .refl _
-  | a :: rest, s => (serveAll_ids L f k rest _).trans (by
+    ∀ (asks : List Ask) (ahead : List Wait) (s : State ι),
+      (serveAll L f k asks ahead s).1.ids.Perm s.ids
+  | [], _, _ => .refl _
+  | a :: rest, ahead, s => by
+    unfold serveAll; split
+    · exact serveAll_ids L f k rest _ s
+    · refine (serveAll_ids L f k rest ahead _).trans ?_
       unfold serve; split
       · exact .refl _
-      · exact tryJob_ids ..)
+      · exact tryJob_ids ..
 
 theorem fill_next (L : Nat) (f : Facts ι) {s : State ι} {next : Nat} (hs : ∀ j ∈ s.ids, j < next) :
-    ∀ j ∈ (fill L f s).ids, j < next :=
-  fun j hj => hs j ((serveAll_ids L f _ _ s).subset hj)
+    ∀ j ∈ (fill L f s).1.ids, j < next :=
+  fun j hj => hs j ((serveAll_ids L f _ _ _ s).subset hj)
 
 end Pool

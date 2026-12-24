@@ -68,19 +68,21 @@ instance : FromJson Ask := ⟨fun j => do
     ← get j "failed", ← get j "lastFailed", ← get j "erred", ← get j "runs"⟩⟩
 instance : FromJson (Seen Kind) := ⟨fun j => do
   return ⟨← get j "node", ← get j "busy", ← get j "free"⟩⟩
+instance : FromJson Going := ⟨fun j => do
+  return ⟨← get j "job", ← get j "placed", ← get j "runs"⟩⟩
 instance : FromJson (Facts Kind) := ⟨fun j => do
-  return ⟨← get j "asks", ← get j "placed", ← get j "seen", Config.cores, Config.vram,
+  return ⟨← get j "asks", ← get j "placed", ← get j "seen", ← get j "going", Config.cores, Config.vram,
     ← get j "step", ← get j "margin", ← get j "now", ← get j "pause", ← get j "trouble",
     ← get j "tooMany", ← get j "rest"⟩⟩
 
 /-- Every request advances the clock first, so an expired lease can never be renewed. -/
-def apply (now : Nat) (saved : Saved) (j : Json) : Except String Saved := do
+def apply (now : Nat) (saved : Saved) (j : Json) : Except String (Saved × List Wait) := do
   let s := step coordinatorLease saved.state (.tick now)
-  let run (e : Event Kind) : Except String Saved := do
+  let run (e : Event Kind) : Except String (Saved × List Wait) := do
     unless isNew saved.next e do throw s!"job numbers must go up, and {saved.next} is next"
-    return ⟨step coordinatorLease s e, nextAfter saved.next e⟩
+    return (⟨step coordinatorLease s e, nextAfter saved.next e⟩, [])
   match ← (get j "type" : Except String String) with
-  | "tick" => return { saved with state := s }
+  | "tick" => return ({ saved with state := s }, [])
   | "submit" => run (.submit (← get j "job"))
   | "cancel" => run (.cancel (← get j "job"))
   | "join" => run (.join (← get j "node"))
@@ -92,7 +94,9 @@ def apply (now : Nat) (saved : Saved) (j : Json) : Except String Saved := do
   | "place" => run (.place (← get j "job") (← get j "split"))
   | "complete" => run (.complete (← get j "job") (← get j "attempt"))
   | "fail" => run (.fail (← get j "job") (← get j "attempt"))
-  | "fill" => return { saved with state := fill coordinatorLease (← get j "facts") s }
+  | "fill" =>
+    let (s, waiting) := fill coordinatorLease (← get j "facts") s
+    return ({ saved with state := s }, waiting)
   | t => throw s!"unknown event {t}"
 
 /-- `pick` over a list of costs, returning the position of the winner. -/
@@ -127,9 +131,10 @@ def handle (j : Json) : Except String Json := do
     | .ok .null | .error _ => pure {}
     | .ok v => fromJson? v
   let event ← j.getObjVal? "event"
-  let now ← apply (← get j "now") saved event
+  let (now, waiting) ← apply (← get j "now") saved event
   let told ← match (get event "facts" : Except String (Facts Kind)) with
     | .ok f => pure [("promise", toJson (promise f now.state)), ("tooBig", toJson (tooBig f now.state)),
+        ("waits", toJson (waiting.map fun w => [w.job, w.node])),
         ("pausing", toJson ((f.asks.filter (pausing f)).map (·.job))),
         ("resting", toJson ((now.state.nodes.map (·.id)).filter (resting f)))]
     | .error _ => pure []

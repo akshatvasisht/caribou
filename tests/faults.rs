@@ -1152,6 +1152,67 @@ fn a_command_goes_where_it_finished_soonest_before() {
 }
 
 #[test]
+fn a_job_waits_for_a_faster_machine_that_is_nearly_free() {
+    let pool = Pool::coordinator(&[], 60);
+    let size = json!({"cores": 1, "ram_mb": 8000, "local": 1});
+    for worker in 0..2 {
+        pretend_machine(&pool, worker, size.clone(), Value::Null);
+    }
+    let name = |worker: usize| pool.name(worker);
+    let times = [[60_000, 600_000], [30_000, 30_000]];
+    for (command, times) in ["build", "short"].iter().zip(times) {
+        for (worker, ms) in times.into_iter().enumerate() {
+            let took = |_| json!({"exit": 0, "run_ms": ms});
+            finish_one(&pool, &["--on", &name(worker), "--", command], took);
+        }
+    }
+    let state = |job: &str| pool.run(&["status", job]).1;
+    let ahead = pool.submit(&["--on", &name(0), "--", "short"]);
+    let build = pool.submit(&["--", "build"]);
+    let shown = state(&build);
+    assert!(
+        shown.contains(&format!("waiting for {}", name(0))),
+        "{shown}"
+    );
+    let short = pool.submit(&["--", "short"]);
+    assert!(state(&short).contains(&format!("placed on {}", name(1))));
+    let ahead: u64 = ahead.parse().unwrap();
+    pool.send(
+        &json!({"do": "complete", "worker": name(0), "job": ahead, "attempt": 0, "exit": 0,
+        "run_ms": 30_000}),
+    );
+    assert!(state(&build).contains(&format!("placed on {}", name(0))));
+}
+
+#[test]
+fn a_job_stops_waiting_when_the_faster_machine_is_not_freed() {
+    let mut pool = Pool::coordinator(&[], 60);
+    pool.set("hold_after_minutes", 60.into());
+    pool.kill_coordinator();
+    pool.restart_coordinator();
+    pool.wait("coordinator", |p| p.run(&["status"]).0);
+    let size = json!({"cores": 1, "ram_mb": 8000, "local": 1});
+    for worker in 0..2 {
+        pretend_machine(&pool, worker, size.clone(), Value::Null);
+        let ms = [10_000, 60_000][worker];
+        let took = |_| json!({"exit": 0, "run_ms": ms});
+        finish_one(&pool, &["--on", &pool.name(worker), "--", "build"], took);
+    }
+    let first = pool.submit(&["--on", &pool.name(0), "--", "build"]);
+    let build = pool.submit(&["--", "build"]);
+    let state = || pool.run(&["status", &build]).1;
+    assert!(state().contains("should finish it sooner"), "{}", state());
+    let moved = format!("placed on {}", pool.name(1));
+    pool.wait("the free machine", |pool| {
+        for (worker, job) in [(0, &first), (1, &build)] {
+            let running = json!([[job.parse::<u64>().unwrap(), 0]]);
+            pool.send(&json!({"do": "renew", "worker": pool.name(worker), "running": running}));
+        }
+        state().contains(&moved)
+    });
+}
+
+#[test]
 fn a_repeated_command_books_what_it_used() {
     let pool = Pool::coordinator(&[], 1);
     let size = json!({"cores": 4, "ram_mb": 1000, "local": 4});

@@ -73,10 +73,10 @@ def ask (j : Nat) (who := 0) (since := 0) (overdue := false) (only : Option Nat 
     (runs : List (Nat × List Nat) := []) (failed erred : List Nat := []) : Ask :=
   ⟨j, who, since, overdue, only, failed, 100, erred, runs⟩
 def facts (asks : List Ask) (placed : List Nat := []) (seen : List (Seen (Fin 3)) := [])
-    (now := 1000) (trouble : List (Nat × Nat × Nat) := []) : Facts (Fin 3) :=
-  ⟨asks, placed, seen, 0, 1, 10, 21, now, 10, trouble, 3, 500⟩
+    (now := 1000) (going : List Going := []) (trouble : List (Nat × Nat × Nat) := []) : Facts (Fin 3) :=
+  ⟨asks, placed, seen, going, 0, 1, 10, 21, now, 10, trouble, 3, 500⟩
 def placed (f : Facts (Fin 3)) (es : List (Event (Fin 3))) :=
-  (fill 100 f (after es)).alloc.reverse.map fun a => (a.spec.id, a.parts.map (·.node))
+  (fill 100 f (after es)).1.alloc.reverse.map fun a => (a.spec.id, a.parts.map (·.node))
 def two := [machine 1 4 0, machine 2 4 0]
 
 -- One submitter with many jobs does not block another, and a tie goes to who has waited longest.
@@ -117,6 +117,31 @@ def only2 := [(2, [10])]
 #guard placed (facts [ask 1 (runs := only2)] [] [⟨1, 50, c 9 9⟩]) (two ++ [work 1 1]) = [(1, [2])]
 #guard placed (past [] [4]) (two ++ [work 1 1]) = [(1, [1])]
 #guard placed (past [] []) (two ++ [work 1 1]) = [(1, [2])]
+
+-- Job 9 fills machine 1, which is twice as fast. Job 1 waits for it only if it should end in time.
+def behind (ran : Nat) (usual : List Nat) (asks := [ask 1 (runs := [(1, [1000]), (2, [2000])])]) :=
+  (fill 100 (facts asks (going := [⟨9, 1000 - ran, usual⟩]))
+    (after (two ++ [work 9 4, .place 9 [(1, c 4 0)], work 1 1, work 2 1]))).2.map fun w => (w.job, w.node)
+#guard behind 0 [600] = [(1, 1)]
+#guard behind 0 [700] = []
+#guard behind 900 [100, 1500, 9000] = []
+#guard behind 900 [1400, 1500, 1600] = [(1, 1)]
+-- One that has outlasted every past run may take as long again. With no past runs nobody can say.
+#guard behind 600 [100] = [(1, 1)]
+#guard behind 700 [100] = []
+#guard behind 0 [] = []
+-- A job about to end on another machine gives back no room on this one.
+#guard (fill 100 (facts [ask 1 (runs := [(1, [1000]), (2, [2000])])]
+    (going := [⟨9, 1000, [5000]⟩, ⟨8, 1000, [10]⟩]))
+    (after (two ++ [work 9 4, .place 9 [(1, c 4 0)], work 8 1, .place 8 [(2, c 1 0)], work 1 1]))).2.isEmpty
+-- Those waiting already count, and so does being overdue or never having run on the free machine.
+def fast (j : Nat) := ask j (runs := [(1, [100]), (2, [300])])
+#guard behind 0 [100] [fast 1, fast 2] = [(1, 1)]
+#guard behind 0 [10] [fast 1, fast 2] = [(2, 1), (1, 1)]
+#guard behind 0 [10] [ask 1 (overdue := true) (runs := [(1, [100]), (2, [900])])] = []
+#guard behind 0 [10] [ask 1 (runs := [(1, [100])])] = []
+#guard behind 0 [10] [ask 1 (runs := [(1, []), (2, [900])])] = []
+#guard behind 0 [10] [ask 1 (only := some 2) (runs := [(1, [100]), (2, [900])])] = []
 
 -- A job goes elsewhere after a failure, waiting for room there, but not for a machine that has none
 -- to give. With nowhere else to go it runs where it failed.
