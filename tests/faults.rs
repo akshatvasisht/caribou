@@ -2428,6 +2428,25 @@ fn jobs_end_with_their_worker() {
 }
 
 #[test]
+fn output_of_many_jobs_does_not_hold_up_a_heartbeat() {
+    let script = Script::start();
+    let jobs = script.give(&["while echo said; do sleep 0.01; done"; 8]);
+    script.answer("renew", |_| jobs.clone());
+    let mut pieces = 0;
+    loop {
+        let (mut stream, request) = script.next_request();
+        match request["do"].as_str().unwrap() {
+            "renew" => break,
+            "output" => pieces += 1,
+            _ => continue,
+        }
+        sleep(200);
+        stream.write_all(b"{\"later\": false}\n").unwrap();
+    }
+    assert!((1..6).contains(&pieces), "{pieces} pieces came first");
+}
+
+#[test]
 fn what_finished_is_reported_even_if_its_worker_is_gone() {
     for stopped in [true, false] {
         let script = Script::start();

@@ -618,7 +618,7 @@ impl Worker {
         self.heartbeat()?;
         self.send_reports(false)?;
         for attempt in self.running.keys().copied().collect::<Vec<_>>() {
-            if !self.refused {
+            if !self.refused && !self.heartbeat_due()? {
                 self.send_output(attempt)?;
             }
         }
