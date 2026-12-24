@@ -1,8 +1,8 @@
-use crate::tool;
-use crate::wire::{Res, TIMEOUT};
+use crate::tool::{self, QUICK};
+use crate::wire::Res;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::os::unix::fs::MetadataExt;
 
 #[derive(Clone)]
@@ -18,6 +18,8 @@ pub enum Caller {
 
 #[derive(Deserialize)]
 struct Status {
+    #[serde(rename = "BackendState")]
+    state: String,
     #[serde(rename = "Self")]
     this: ThisDevice,
 }
@@ -49,14 +51,14 @@ pub struct Device {
 }
 
 impl Device {
-    /// The name this machine's worker must have, since a worker's name has no dashes.
+    /// The name this machine's worker must have. A worker's name has no dashes, and no machine's has a `_`.
     fn worker_name(&self) -> String {
-        self.name.split('.').next().unwrap_or("").replace('-', "")
+        self.name.split('.').next().unwrap_or("").replace('-', "_")
     }
 }
 
 fn tailscale<T: DeserializeOwned>(args: &[&str]) -> Res<T> {
-    let said = tool::ask("tailscale", args, TIMEOUT)?.ok_or("tailscale is not installed")?;
+    let said = tool::ask("tailscale", args, QUICK)?.ok_or("tailscale is not installed")?;
     Ok(serde_json::from_str(&said)?)
 }
 
@@ -94,14 +96,32 @@ impl Access {
             let owner = std::fs::metadata("/proc/self")?.uid();
             return Ok(Access::ThisMachine { owner });
         }
-        let Status { this } = tailscale(&["status", "--json", "--peers=false"])?;
-        if !this.addresses.contains(&address) {
-            return Err("listen must be this machine's own address, local or in Tailscale".into());
+        let Status { state, this } = tailscale(&["status", "--json", "--peers=false"])?;
+        if state != "Running" || !this.addresses.contains(&address) {
+            return Err(format!("{address} is not this machine's address in Tailscale").into());
         }
         if is_tagged(this.tags.as_ref()) {
-            return Err("the coordinator's machine has a Tailscale tag, so it has no owner".into());
+            return Err("this machine has a Tailscale tag, so it has no owner".into());
         }
         Ok(Access::Tailscale { owner: this.user })
+    }
+
+    /// Without Tailscale the coordinator's address can lead to anyone's machine, and a local one to a program of
+    /// another user. Whoever answers there would get the code and have commands run.
+    pub fn check_coordinator(stream: &TcpStream) -> Res<()> {
+        let (here, coordinator) = (stream.local_addr()?, stream.peer_addr()?);
+        let Access::ThisMachine { owner } = Access::on(here.ip())? else {
+            return Ok(());
+        };
+        let (list, anyone): (_, IpAddr) = match here {
+            SocketAddr::V4(_) => ("tcp", Ipv4Addr::UNSPECIFIED.into()),
+            SocketAddr::V6(_) => ("tcp6", Ipv6Addr::UNSPECIFIED.into()),
+        };
+        let list = std::fs::read_to_string(format!("/proc/net/{list}"))?;
+        if user_of(&list, coordinator, SocketAddr::new(anyone, 0)) != Some(owner) {
+            return Err("it belongs to another user".into());
+        }
+        Ok(())
     }
 
     /// Fails when nothing can say who the caller is, which is not a refusal.
@@ -191,8 +211,8 @@ mod tests {
                 answered,
                 "{device}"
             );
-            assert_eq!(access.refusal(&caller, Some("mypc")).is_none(), answered);
-            assert!(access.refusal(&caller, Some("other")).is_some());
+            assert_eq!(access.refusal(&caller, Some("my_pc")).is_none(), answered);
+            assert!(access.refusal(&caller, Some("mypc")).is_some());
         }
         Ok(())
     }

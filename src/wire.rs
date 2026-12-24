@@ -1,3 +1,4 @@
+use crate::access::Access;
 use crate::protocol::{Ask, Request};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -234,8 +235,9 @@ pub fn connect(settings: &Settings) -> Res<TcpStream> {
         .to_socket_addrs()?
         .next()
         .ok_or("bad listen address")?;
-    let stream = TcpStream::connect_timeout(&address, TIMEOUT)
-        .map_err(|e| Error::new(e.kind(), format!("coordinator at {listen}: {e}")))?;
+    let failed = |e: &dyn std::fmt::Display| Error::other(format!("coordinator at {listen}: {e}"));
+    let stream = TcpStream::connect_timeout(&address, TIMEOUT).map_err(|e| failed(&e))?;
+    Access::check_coordinator(&stream).map_err(|e| failed(&e))?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     Ok(stream)

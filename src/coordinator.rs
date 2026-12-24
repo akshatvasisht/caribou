@@ -1,6 +1,7 @@
 use crate::access::Access;
 use crate::code;
 use crate::database;
+use crate::folder;
 use crate::kernel::{
     Alloc, Event, Facts, Failure, Going, Kernel, Node, Part, Seen, State, Told, Vector, Waiting,
     Why, Wish,
@@ -15,7 +16,7 @@ use crate::protocol::{
 use crate::service::{self, still_alive, tell_systemd};
 use crate::tool;
 use crate::wire::{
-    self, Answer, DAY_MS, Fatal, MINUTE_MS, OUTPUT_BYTES, Res, SECOND_MS, Settings, TIMEOUT,
+    self, Answer, DAY_MS, Fatal, MB, MINUTE_MS, OUTPUT_BYTES, Res, SECOND_MS, Settings, TIMEOUT,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -37,7 +38,11 @@ struct Held {
     since: Instant,
 }
 
+/// Each request held open takes two. No system allows less than this.
+const OPEN_FILES: u32 = 4096;
+
 struct Coordinator {
+    _alone: File,
     db: Connection,
     data: PathBuf,
     disk_full: Arc<AtomicBool>,
@@ -147,7 +152,11 @@ fn amounts(kind: &str, from: &Amounts) -> u64 {
 impl Coordinator {
     fn open(settings: &Settings) -> Res<Coordinator> {
         let data = settings.data.clone();
-        std::fs::create_dir_all(&data)?;
+        folder::make_private(&data)?;
+        let alone = File::create(data.join("coordinator.lock"))?;
+        alone
+            .try_lock()
+            .map_err(|_| "another coordinator is using the data folder")?;
         let scale = settings.time_scale.get();
         let db = database::open(&data, wire::now_ms(scale))?;
         let saved: Option<String> = db
@@ -172,6 +181,7 @@ impl Coordinator {
         let mut kernel = Kernel::new(settings.kernel.clone());
         let config = kernel.config()?;
         let mut c = Coordinator {
+            _alone: alone,
             db,
             data,
             disk_full: Arc::new(AtomicBool::new(false)),
@@ -460,7 +470,7 @@ impl Coordinator {
     /// booking more than any of them has would leave the job waiting for ever.
     fn used_before(&self, request: &Submit) -> Res<(Amounts, Option<Vec<i64>>)> {
         let mut query = self.db.prepare(
-            "SELECT max(peak_mb), max((cpu_ms + run_ms - 1) / max(run_ms, 1)), json_group_array(DISTINCT machine) FROM
+            "SELECT max(peak_mb), CAST(max((cpu_ms + run_ms - 1) / max(run_ms, 1)) AS INTEGER), json_group_array(DISTINCT machine) FROM
                (SELECT id FROM jobs WHERE project = ?1 AND command = ?2 ORDER BY id DESC LIMIT ?3)
              JOIN attempts ON job = id",
         )?;
@@ -472,7 +482,9 @@ impl Coordinator {
             })?;
         let spare = 100 + self.settings.spare_memory_percent;
         let used = Amounts {
-            ram_mb: (peak.unwrap_or(0) as u64 * spare).div_ceil(100),
+            ram_mb: (peak.unwrap_or(0) as u64)
+                .saturating_mul(spare)
+                .div_ceil(100),
             cores: cores.unwrap_or(0) as u64,
             ..Amounts::default()
         };
@@ -674,12 +686,13 @@ impl Coordinator {
             return Ok(InPool::No { join: true });
         };
         let ours = self.has(node, (output.job, output.attempt))?;
-        let later = ours && self.disk_full.load(Ordering::Relaxed);
+        let mut later = ours && self.disk_full.load(Ordering::Relaxed);
         if ours
             && !later
             && let Err(e) = self.save_output(output)
         {
             println!("output not saved: {e}");
+            later = true;
         }
         Ok(InPool::Yes(Stored { later }))
     }
@@ -1036,6 +1049,9 @@ fn serve(
         .inspect_err(|e| {
             println!("a caller got no answer: {e}");
         })?;
+    if let Some(why) = access.refusal(&caller, None) {
+        return Answer::refusal(&why).send(&stream);
+    }
     let mut input = BufReader::new(stream.try_clone()?);
     let mut request = match wire::read_request(&mut input) {
         Ok(request) => request,
@@ -1050,7 +1066,9 @@ fn serve(
             if service == "receive-pack" && full.load(Ordering::Relaxed) {
                 return Err("the disk is nearly full".into());
             }
-            return code::serve(store, service, input);
+            let free = machine::disk_free_mb(store).unwrap_or(u64::MAX / MB);
+            let room = free.saturating_sub(shelf.reserve_mb) * MB;
+            return code::serve(store, service, room, input);
         }
         Request::Load(load) => return shelf.send(load, &stream),
         Request::Save(save) => {
@@ -1069,7 +1087,8 @@ fn serve(
 }
 
 fn is_fatal(e: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
-    e.is::<Fatal>() || e.is::<rusqlite::Error>()
+    let database = e.downcast_ref::<rusqlite::Error>();
+    e.is::<Fatal>() || database.is_some_and(|e| e.sqlite_error_code().is_some())
 }
 
 /// A broken database or clock ends the coordinator. Anything else is only this request's problem.
@@ -1103,7 +1122,8 @@ fn clock_was_set() -> bool {
 pub fn start(settings: &Settings) -> Res<()> {
     let port = settings.listen.rsplit(':').next().unwrap_or("");
     let unit = format!("cariboucoordinator-{port}.service");
-    service::start(settings, &unit, &["coordinator", "here"])
+    let files = format!("--property=LimitNOFILE={OPEN_FILES}");
+    service::start(settings, &unit, &["coordinator", "here"], &[&files])
 }
 
 pub fn run(settings: &Settings) -> Res<()> {

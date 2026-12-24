@@ -35,10 +35,19 @@ pub fn still_alive() -> Res<()> {
 
 /// systemd starts it again when it ends, and kills it first if it does not say often enough that it is
 /// still alive.
-pub fn start(settings: &Settings, unit: &str, args: &[&str]) -> Res<()> {
-    let state = systemctl(&["is-active", unit])?;
-    if ["active", "activating"].contains(&state.trim()) {
-        return Err(format!("{unit} is already running").into());
+pub fn start(settings: &Settings, unit: &str, args: &[&str], limits: &[&str]) -> Res<()> {
+    let where_to = format!("log: journalctl --user -u {unit}\nstop: systemctl --user stop {unit}");
+    let not_ready = || {
+        let last = ["--user", "--unit", unit, "--lines=3", "--output=cat"];
+        let last = Command::new("journalctl").args(last).output();
+        let last = last.map_or(Vec::new(), |out| out.stdout);
+        let last = String::from_utf8_lossy(&last);
+        Err(format!("not ready yet, and it keeps trying\n{last}{where_to}").into())
+    };
+    match systemctl(&["is-active", unit])?.trim() {
+        "active" => return Err(format!("{unit} is already running\n{where_to}").into()),
+        "activating" => return not_ready(),
+        _ => {}
     }
     let hang = settings.restart_after_silent_seconds * SECOND_MS / settings.time_scale.get();
     let ready = Command::new("systemd-run")
@@ -48,6 +57,7 @@ pub fn start(settings: &Settings, unit: &str, args: &[&str]) -> Res<()> {
             "--property=RestartSec=1",
             "--property=StartLimitIntervalSec=0",
         ])
+        .args(limits)
         .arg("--property=WatchdogSignal=SIGKILL")
         .arg(format!("--property=WatchdogSec={hang}ms"))
         .arg(format!("--unit={unit}"))
@@ -60,9 +70,8 @@ pub fn start(settings: &Settings, unit: &str, args: &[&str]) -> Res<()> {
         .args(args)
         .status()?
         .success();
-    let where_to = format!("log: journalctl --user -u {unit}\nstop: systemctl --user stop {unit}");
     if !ready {
-        return Err(format!("not ready yet, and it keeps trying\n{where_to}").into());
+        return not_ready();
     }
     println!("started\n{where_to}");
     Ok(())

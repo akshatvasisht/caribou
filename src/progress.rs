@@ -1,4 +1,4 @@
-use crate::folder::delete;
+use crate::folder::{check_no_link_above, delete};
 use crate::machine::{disk_free_mb, measure};
 use crate::protocol::{Attempt, Done, Load, Loaded, Request, Save, Saved};
 use crate::wire::{self, Answer, MB, Res, STALLED, Settings};
@@ -37,9 +37,10 @@ pub struct Progress {
 impl Progress {
     /// An earlier job may have left its own progress in this copy of the project.
     pub fn clear(&self) -> Res<()> {
-        self.paths
-            .iter()
-            .try_for_each(|p| delete(&self.code.join(p)))
+        self.paths.iter().try_for_each(|path| {
+            check_no_link_above(&self.code, path.as_ref())?;
+            delete(&self.code.join(path))
+        })
     }
 
     pub fn restore(&self) -> Res<bool> {

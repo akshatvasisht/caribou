@@ -153,6 +153,7 @@ fn inside(top: &Path, folder: &Path, path: &str, flag: &str) -> Res<String> {
     if rest == Path::new("") {
         return Err(format!("{flag} {path}: name something inside the project").into());
     }
+    folder::check_no_link_above(top, rest).map_err(|e| format!("{flag} {e}"))?;
     text(rest)
 }
 
@@ -517,7 +518,8 @@ pub fn connect(settings: &Settings, service: &str) -> Res<()> {
     Ok(())
 }
 
-pub fn serve(store: &Path, service: &str, input: BufReader<TcpStream>) -> Res<()> {
+/// Git refuses what is larger than the room there is. It takes 0 for no limit.
+pub fn serve(store: &Path, service: &str, room: u64, input: BufReader<TcpStream>) -> Res<()> {
     if !["upload-pack", "receive-pack"].contains(&service) {
         return Err("unknown Git service".into());
     }
@@ -525,6 +527,8 @@ pub fn serve(store: &Path, service: &str, input: BufReader<TcpStream>) -> Res<()
     stream.set_read_timeout(Some(STALLED))?;
     stream.set_write_timeout(Some(STALLED))?;
     let mut child = Command::new("git")
+        .arg("-c")
+        .arg(format!("receive.maxInputSize={}", room.max(1)))
         .arg(service)
         .arg(store)
         .stdin(Stdio::piped())

@@ -30,6 +30,7 @@ pub fn output(tool: &str, args: &[&str], limit: Duration) -> Res<Option<Output>>
     });
     let Ok((stdout, stderr)) = said.recv_timeout(limit) else {
         let _ = child.kill();
+        std::thread::spawn(move || child.wait());
         return Err(format!("{tool} does not answer").into());
     };
     Ok(Some(Output {

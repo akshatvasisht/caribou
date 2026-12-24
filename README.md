@@ -64,10 +64,10 @@ Every machine needs Linux with systemd, and Git. To build, you also need [Rust](
    ```
    caribou coordinator      # on one machine
    caribou worker NAME      # on each machine that runs jobs
-   caribou status           # shows the machines
+   caribou status           # shows the machines and what they lend
    ```
 
-   With Tailscale, `NAME` is the machine's Tailscale name without dashes. Run `loginctl enable-linger` once on each
+   With Tailscale, `NAME` is the machine's Tailscale name, with `_` for each dash. Run `loginctl enable-linger` once on each
    machine to keep Caribou running while you are logged out. After a reboot, run the same commands again.
 
 4. To tell Claude Code about Caribou in all your projects, link the skill:

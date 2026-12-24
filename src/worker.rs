@@ -631,19 +631,19 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
     if name.is_empty()
         || !name
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     {
-        return Err("a worker name may only have lowercase letters and digits".into());
+        return Err("a worker name may only have lowercase letters, digits and _".into());
     }
     let unit = worker_unit(name);
     if !std::fs::read_to_string("/proc/self/cgroup")?
         .trim_end()
         .ends_with(&format!("/{unit}"))
     {
-        return service::start(settings, &unit, &["worker", name]);
+        return service::start(settings, &unit, &["worker", name], &[]);
     }
     let dir = settings.data.join(name);
-    std::fs::create_dir_all(&dir)?;
+    folder::make_private(&dir)?;
     tell_systemd("READY=1")?;
     let owner = first_look(settings, name)?;
     Worker {

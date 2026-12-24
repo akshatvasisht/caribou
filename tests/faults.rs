@@ -131,7 +131,7 @@ impl Pool {
             named[format!("{tag}w{i}")] = machine.clone();
             named[format!("{tag}w{i}")]["vram_mb"] = vram;
         }
-        let settings = json!({"listen": format!("127.0.0.1:{port}"), "kernel": KERNEL, "data": "data",
+        let settings = json!({"listen": format!("127.0.0.1:{port}"), "kernel": KERNEL, "data": dir.join("data"),
             "give_up_after_failures": 3, "learn_from_runs": 5, "spare_memory_percent": 30,
             "keep_machine_clear_after_minutes": 2, "owner_gone_after_minutes": 1, "largest_transfer_mb": 1,
             "ram_reserve_mb": 0, "disk_reserve_mb": 0, "most_time_saving_percent": 50, "machines": named,
@@ -782,7 +782,7 @@ fn a_command_whose_results_cannot_be_sent_is_still_finished() {
         (
             "link/x",
             "mkdir real; echo > real/x; ln -s real link",
-            "stays on",
+            "link is a link",
         ),
         (
             "lib",
@@ -801,13 +801,34 @@ fn a_command_whose_results_cannot_be_sent_is_still_finished() {
 }
 
 #[test]
-fn results_never_replace_a_link_or_a_folder_with_something_else() {
+fn files_that_a_linked_folder_leads_to_are_left_alone() {
     let pool = Pool::start();
     let folder = pool.project();
     let far = pool.dir.join("far");
-    std::fs::create_dir(&far).unwrap();
+    std::fs::create_dir_all(far.join("work")).unwrap();
+    write(far.join("work/notes"), "");
+    let link = format!("ln -s {} made", far.display());
+    pool.prints(&folder, &link, "");
+    for flag in ["--out", "--resume"] {
+        let (_, shown, _) = pool.run_in(&folder, &[flag, "made/work", "--", "true"]);
+        assert!(shown.contains("made is a link"), "{shown}");
+        assert!(far.join("work/notes").exists(), "{flag}");
+    }
     std::os::unix::fs::symlink(&far, folder.join("made")).unwrap();
-    let (code, _, said) = pool.run_script(&folder, "made/new", "mkdir -p made; echo > made/new");
+    let (code, _, said) = pool.run_script(&folder, "made/work", "true");
+    assert!(code == 125 && said.contains("made is a link"), "{said}");
+}
+
+#[test]
+fn results_never_replace_a_link_or_a_folder_with_something_else() {
+    let pool = Pool::start();
+    let folder = pool.project();
+    let script = "mkdir made; echo > made/new";
+    let args = ["--out", "made/new", "--", "sh", "-c", script];
+    let job = pool.submit_from("", &folder, &args);
+    std::os::unix::fs::symlink(&pool.dir, folder.join("made")).unwrap();
+    let mut attach = pool.command(&["attach", &job.to_string()]);
+    let (code, _, said) = result(attach.current_dir(&folder));
     assert_eq!(code, 125, "{said}");
     assert!(folder.join("made").is_symlink());
 
@@ -1324,7 +1345,7 @@ fn a_job_waits_for_a_faster_machine_until_it_is_late() {
 fn a_repeated_command_books_what_it_used() {
     let pool = Pool::coordinator(&[], 1);
     pool.pretend(0, 4);
-    let booked = |args: &[&str], peak: u32, cpu: u32| {
+    let booked = |args: &[&str], peak: i64, cpu: i64| {
         let job = pool.submit(args);
         let booked = pool.beat(0, json!([]))["jobs"][0]["booked"].clone();
         let report = json!({"job": job, "attempt": 0, "exit": 0, "run_ms": 1000, "peak_mb": peak, "cpu_ms": cpu});
@@ -1343,6 +1364,9 @@ fn a_repeated_command_books_what_it_used() {
         booked(&a, 10, 100);
     }
     assert_eq!(booked(&a, 10, 100), (1, 64), "old runs no longer count");
+    booked(&["--", "c"], i64::MAX, i64::MAX);
+    let most = booked(&["--", "c"], 10, 100);
+    assert_eq!(most, (4, 8000), "a report that cannot be true");
 
     let larger = json!({"cores": 1, "ram_mb": 90000, "local": 1});
     pool.tell("join", 1, json!({"joins": 0, "capacity": larger}));
@@ -1452,8 +1476,8 @@ fn only_the_owners_devices_are_answered_through_tailscale() {
         "tailscale",
         "[ $1 = status ] && cat DIR/self || cat DIR/caller",
     );
-    let this = |address: &str| {
-        let this = json!({"Self": {"TailscaleIPs": [address], "UserID": 7}});
+    let this = |address: &str, state: &str| {
+        let this = json!({"BackendState": state, "Self": {"TailscaleIPs": [address], "UserID": 7}});
         write(dir.join("self"), &this.to_string());
     };
     let caller = |name: &str, user: u32| {
@@ -1463,7 +1487,7 @@ fn only_the_owners_devices_are_answered_through_tailscale() {
         std::fs::rename(dir.join("new"), dir.join("caller")).unwrap();
     };
     let name = pool.name(0);
-    this(&address);
+    this(&address, "Running");
     caller(&name, 7);
     pool.restart_with(json!({"listen": format!("{address}:{}", pool.port)}));
     pool.worker(0);
@@ -1486,10 +1510,65 @@ fn only_the_owners_devices_are_answered_through_tailscale() {
     caller(&name, 7);
     assert!(waiting.wait().unwrap().success(), "silence was a refusal");
 
-    this("100.64.0.1");
+    let mut stranger = TcpStream::connect(format!("{address}:{}", pool.port)).unwrap();
+    caller(&name, 8);
+    let mut answer = String::new();
+    stranger.read_to_string(&mut answer).unwrap();
+    assert!(answer.contains("not one of the owner's"), "{answer}");
+    caller(&name, 7);
+
+    this(&address, "Stopped");
+    let (code, _, said) = result(&mut pool.command(&["status"]));
+    assert!(code == 125 && said.contains("not this machine's address in Tailscale"));
+
+    this("100.64.0.1", "Running");
     pool.restart_coordinator();
     let ended = pool.coordinator.as_mut().unwrap().wait().unwrap();
     assert!(!ended.success(), "it listens to everyone");
+}
+
+#[test]
+fn a_project_larger_than_the_free_disk_is_refused() {
+    let mut pool = Pool::coordinator(&[], 30);
+    pool.fake("df", "echo Avail; echo 11");
+    pool.restart_with(json!({"disk_reserve_mb": 10}));
+    let folder = pool.project();
+    let noise = "head -c 2000000 /dev/urandom > project/noise";
+    let mut sh = Command::new("sh");
+    result(sh.args(["-c", noise]).current_dir(&pool.dir));
+    let mut submit = pool.command(&["submit", "--", "true"]);
+    let (code, _, said) = result(submit.current_dir(&folder));
+    assert!(
+        code == 125 && said.contains("maximum allowed size"),
+        "{said}"
+    );
+}
+
+#[test]
+fn output_that_cannot_be_written_is_sent_again() {
+    let pool = Pool::start();
+    let folder = pool.dir.join("data/job-output");
+    let lock = |mode| std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
+    lock(0o500);
+    let job = pool.submit_script("echo here");
+    pool.wait_for_start();
+    sleep(500);
+    lock(0o700);
+    pool.wait_for(job, "completed");
+    assert_eq!(read(pool.output(job)), "here\n");
+}
+
+#[test]
+fn a_data_folder_is_private_and_has_one_coordinator() {
+    let pool = Pool::coordinator(&[], 30);
+    let data = std::fs::metadata(pool.dir.join("data")).unwrap();
+    assert_eq!(data.permissions().mode() & 0o777, 0o700);
+    pool.set("listen", "127.0.0.1:0".into());
+    let (code, _, said) = result(&mut pool.command(&["coordinator", "here"]));
+    assert!(
+        code == 125 && said.contains("another coordinator"),
+        "{said}"
+    );
 }
 
 #[test]

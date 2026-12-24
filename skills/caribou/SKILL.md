@@ -11,7 +11,8 @@ output. Run quick commands, and ones that change this machine or need its runnin
 - **Large datasets and models stay out of the project,** at the same full path on each machine that has them. Give
   that path with `--in` and use it in the command. The job then runs only where it exists, and `caribou status` says
   so if no machine has it.
-- **Environment variables are not sent.** Put them in the command: `caribou run -- env NAME=value COMMAND`.
+- **Environment variables are not sent.** Put them in the command: `caribou run -- env NAME=value COMMAND`. Never put
+  a secret there: commands are kept and shown in `caribou status`. Read it from a file on the machine.
 - **Errors and output come back together,** both on standard output.
 - **Nothing comes back unless named:** `--out PATH` for each file or folder it makes.
 - **Exit code 125 is not the command's.** The code may be fine: read the reason Caribou printed. If it was memory,

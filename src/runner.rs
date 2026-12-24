@@ -177,6 +177,10 @@ impl Runner {
         };
         let mut paths: Vec<&str> = source.out.iter().map(String::as_str).collect();
         paths.retain(|path| {
+            if let Err(e) = folder::check_no_link_above(&self.code, path.as_ref()) {
+                eprintln!("caribou: not brought back: {e}");
+                return false;
+            }
             let made = self.code.join(path).symlink_metadata().is_ok();
             if !made {
                 eprintln!("caribou: --out {path}: the command did not make it");

@@ -176,7 +176,8 @@ machine, a machine before the pool. Say what failed in `caribou status`.
 
 - No keys. The coordinator listens on its own machine's address. At a local one, it answers only the user who started
   it. In Tailscale, it answers only the owner's untagged devices, and a worker speaks for its own machine alone, so it
-  is named after it, without dashes. A caller that cannot be identified gets no answer, which is not a refusal.
+  is named after it, with `_` for a dash. A caller that cannot be identified gets no answer, which is not a refusal.
+  Callers check in turn that the coordinator is the owner's, before they send anything.
 - Jobs run as the owner, as the agents already do. A bad job can reach the owner's files.
 
 ## Testing
