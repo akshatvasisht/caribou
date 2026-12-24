@@ -12,7 +12,7 @@
   "clock_error_seconds": 60,
   "hang_seconds": 80,
   "suspect_after_heartbeats": 4,
-  "hold_after_minutes": 60,
+  "hold_after_minutes": 120,
   "ram_reserve_mb": 2048,
   "disk_reserve_mb": 5120,
   "load_step_percent": 10,

@@ -1,9 +1,9 @@
 """Two checks. First it gives the same seeded jobs to round-robin, to the kernel told no past runs of running jobs, so that it
 never waits for a busy machine, and to the kernel. Prints the mean and 95th percentile of seconds from
-submitted to finished. Fails if the kernel's mean is worse than round-robin's by more than 5%, or than
-its own without waiting by more than 3%. Then it submits
+submitted to finished. Fails if the kernel's mean is worse than round-robin's, or than its own without
+waiting by more than 3%. Then it submits
 a few jobs at once, each filling a machine, with run times known to 10%, and prints the finish time over
-the least any schedule could need, `Sched.finish_floor`. The same limits apply.
+the least any schedule could need, `Sched.finish_floor`. It may be 5% worse than round-robin here.
 Run after changing how a machine is chosen: python3 compare.py"""
 import heapq, json, os, random, subprocess, sys
 from multiprocessing import Pool
@@ -34,8 +34,11 @@ class Kernel:
         exe = os.path.join(HERE, ".lake/build/bin/poolkernel")
         self.process = subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.state = None
+        self.since = {}
         for n, cores in cores_of.items():
             self.tell(0, {"type": "join", "node": {"id": n, "cap": [cores, JOBS, 0, 0, JOBS], "mode": "up"}})
+    def closed(self, now, who):
+        self.since[who] = int(now * 1000)
     def tell(self, now, event):
         for a in self.state["alloc"] if self.state else []:
             for part in a["parts"]:
@@ -45,7 +48,7 @@ class Kernel:
         self.process.stdin.flush()
         self.state = json.loads(self.process.stdout.readline())["state"]
     def place(self, now, waiting, running, runs):
-        asks = [{"job": j["id"], "who": j["who"], "since": 0, "only": None, "failures": [], "erred": [],
+        asks = [{"job": j["id"], "who": j["who"], "since": self.since.get(j["who"], 0), "only": None, "failures": [], "erred": [],
                  "submitted": int(j["at"] * 1000),
                  "runs": [[m, sorted(int(s * 1000) for s in runs[j["command"], m])]
                           for m in self.cores_of if (j["command"], m) in runs]} for j in waiting]
@@ -70,6 +73,7 @@ class RoundRobin:
         self.cores_of = cores_of
     def tell(self, now, event):
         pass
+    closed = tell
     def place(self, now, waiting, running, runs):
         free = {m: c - sum(j["cores"] for j, on, _ in running.values() if on == m)
                 for m, c in self.cores_of.items()}
@@ -93,6 +97,7 @@ def simulate(policy, jobs, slower, known={}):
             runs[key] = (runs.get(key, []) + [seconds])[-SETTINGS["recent_runs"]:]
             took.append(now - job["at"])
             policy.tell(now, {"type": "complete", "job": n, "attempt": 0})
+            policy.closed(now, job["who"])
         else:
             job = coming.pop()
             now = job["at"]
@@ -107,7 +112,7 @@ def simulate(policy, jobs, slower, known={}):
             seconds = job["seconds"] * (slower if chosen[job["id"]] == 2 else 1)
             heapq.heappush(ends, (now + seconds, job["id"], seconds))
     assert len(took) == len(jobs)
-    return mean(took), sorted(took)[int(0.95 * len(took))], now
+    return mean(took), sorted(took)[int(0.95 * len(took))], max(took), now
 
 def score(task):
     (cores, slower, load, spread), seed = task
@@ -123,7 +128,7 @@ def over_floor(task):
             for n, s in enumerate(usual, 1)]
     known = {(n, m): [s * (slower if m == 2 else 1)] for n, s in enumerate(usual, 1) for m in (1, 2)}
     least = max(sum(j["seconds"] for j in jobs) / (1 + 1 / slower), max(j["seconds"] for j in jobs))
-    return [simulate(policy({1: 1, 2: 1}), jobs, slower, known)[2] / least
+    return [simulate(policy({1: 1, 2: 1}), jobs, slower, known)[-1] / least
             for policy in (RoundRobin, NeverWaits, Kernel)]
 
 if __name__ == "__main__":
@@ -138,7 +143,7 @@ if __name__ == "__main__":
         mine = scores[n * SEEDS:(n + 1) * SEEDS]
         means = [[mean(one[p][i] for one in mine) for i in (0, 1)] for p in range(len(POLICIES))]
         turns, never, ours = (m[0] for m in means)
-        bad = ours > turns * 1.05 or ours > never * 1.03
+        bad = ours > turns or ours > never * 1.03
         failed |= bad
         print(f"{cores[0]} cores and {cores[1]} {slower}x slower, {load:.0%} busy: "
               + ", ".join(f"{name} {m:.0f}/{m95:.0f}" for name, (m, m95) in zip(POLICIES, means))

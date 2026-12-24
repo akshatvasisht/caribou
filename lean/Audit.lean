@@ -101,6 +101,15 @@ def books (gave : Fin 3 → Option Nat) (learned : Res (Fin 3)) (only : Option N
 #guard (inTurn (facts [ask 1, ask 2, ask 3 1, ask 4 1])).map (·.2.job) = [1, 3, 2, 4]
 #guard (inTurn (facts [ask 1, ask 2, ask 3 1] (going := of [0]))).map (·.2.job) = [3, 1, 2]
 #guard (inTurn (facts [ask 1 0 9, ask 2 1 5])).map (·.2.job) = [2, 1]
+-- A submitter's own jobs go shortest first, where they are fastest, and new ones before those. One that
+-- would finish long after the others starts at once. Another submitter's turn does not move.
+def long (j time : Nat) (who := 0) := ask j who (runs := [(1, []), (2, [1, time, 9999])])
+#guard (inTurn (facts [long 1 9, long 2 7, ask 3, long 4 1, long 5 900 1])).map (·.2.job) = [5, 3, 4, 2, 1]
+#guard (inTurn (facts [long 1 7, long 2 15, long 3 3])).map (·.2.job) = [2, 1, 3]
+#guard (inTurn (facts [long 1 7, long 2 14, long 3 3])).map (·.2.job) = [3, 1, 2]
+#guard (inTurn (facts [long 1 1, long 2 60, long 3 9])).map (·.2.job) = [2, 3, 1]
+#guard (inTurn (facts [long 1 90, long 2 90, long 3 60, long 4 1])).map (·.2.job) = [4, 3, 1, 2]
+#guard (inTurn (facts [long 1 10, long 2 5, long 3 8 1, long 4 8 1])).map (·.2.job) = [1, 3, 2, 4]
 -- A smaller job uses what an older one cannot, until the older one is overdue.
 #guard placed (facts [ask 2, ask 3]) [machine 1 4 0, work 1 1, .place 1 [(1, c 1 0)], work 2 4, work 3 1]
     = [(1, [1]), (3, [1])]

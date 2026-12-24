@@ -86,9 +86,48 @@ def turns : List Nat → List Ask → List (Nat × Ask)
 def before (x y : Nat × Ask) : Bool :=
   decide (x.1 < y.1 ∨ (x.1 = y.1 ∧ x.2.since ≤ y.2.since))
 
-/-- `asks` is oldest first, and equal turns stay in that order. -/
+/-- Times are sorted, so this is the median. -/
+def median (times : List Nat) : Nat := times.getD (times.length / 2) 0
+
+/-- How long a job usually takes where it is fastest. One with no past runs counts as short, so that its
+time becomes known. -/
+def usual (a : Ask) : Nat :=
+  (((a.runs.map (·.2)).filter (!·.isEmpty)).map median).min?.getD 0
+
+/-- Splits jobs, longest first, into those to start at once and the rest. A submitter's longest job starts
+at once if it takes long enough next to all its others spread over the machines: started last, it would
+finish long after them. `stopped` are the submitters whose longest job left was not. -/
+def leaders (machines : Nat) : List Nat → List Ask → List Ask × List Ask
+  | _, [] => ([], [])
+  | stopped, a :: rest =>
+    if !stopped.contains a.who && decide (0 < usual a) &&
+        decide (3 * ((rest.filter (·.who == a.who)).map usual).sum ≤ usual a * machines) then
+      let (first, others) := leaders machines stopped rest
+      (a :: first, others)
+    else
+      let (first, others) := leaders machines (a.who :: stopped) rest
+      (first, a :: others)
+
+/-- After those, a submitter's jobs go shortest first, so that few wait for a long one. -/
+def ownOrder (machines : Nat) (asks : List Ask) : List Ask :=
+  let (first, others) := leaders machines [] (asks.mergeSort fun x y => decide (usual x ≤ usual y)).reverse
+  first ++ others.reverse
+
+/-- `asks` is oldest first, and equals stay in that order. -/
 def inTurn (f : Facts ι) : List (Nat × Ask) :=
-  (turns (f.going.map (·.who)) f.asks).mergeSort before
+  (turns (f.going.map (·.who)) (ownOrder f.seen.length f.asks)).mergeSort before
+
+theorem leaders_perm (machines : Nat) : ∀ (asks : List Ask) (stopped : List Nat),
+    ((leaders machines stopped asks).1 ++ (leaders machines stopped asks).2).Perm asks
+  | [], _ => .refl _
+  | a :: rest, stopped => by
+    unfold leaders; split
+    · exact (leaders_perm machines rest stopped).cons a
+    · exact List.perm_middle.trans ((leaders_perm machines rest _).cons a)
+
+theorem ownOrder_perm (machines : Nat) (asks : List Ask) : (ownOrder machines asks).Perm asks :=
+  ((List.reverse_perm _).append_left _).trans <| (leaders_perm machines _ []).trans <|
+    (List.reverse_perm _).trans (List.mergeSort_perm _ _)
 
 theorem turns_jobs : ∀ (asks : List Ask) (placed : List Nat), (turns placed asks).map (·.2) = asks
   | [], _ => rfl
@@ -96,8 +135,9 @@ theorem turns_jobs : ∀ (asks : List Ask) (placed : List Nat), (turns placed as
 
 /-- **Nobody is left out.** -/
 theorem inTurn_perm (f : Facts ι) : ((inTurn f).map (·.2)).Perm f.asks := by
-  have h := (List.mergeSort_perm (turns (f.going.map (·.who)) f.asks) before).map (·.2)
-  rwa [turns_jobs] at h
+  refine ((List.mergeSort_perm _ before).map (·.2)).trans ?_
+  rw [turns_jobs]
+  exact ownOrder_perm _ _
 
 /-- **Turns are kept.** Nobody's next job goes ahead of someone who has had fewer turns. -/
 theorem inTurn_sorted (f : Facts ι) : (inTurn f).Pairwise fun x y => x.1 ≤ y.1 := by
@@ -314,9 +354,6 @@ def nicer (f : Facts ι) (s : State ι) (q : Spec ι) (x y : Node ι) : Bool :=
 
 def ranked (f : Facts ι) (s : State ι) (q : Spec ι) (nodes : List (Node ι)) : List (Node ι) :=
   nodes.mergeSort (nicer f s q)
-
-/-- Times are sorted, so this is the median. -/
-def median (times : List Nat) : Nat := times.getD (times.length / 2) 0
 
 def past (a : Ask) (nd : Node ι) : List Nat := (a.runs.find? (·.1 == nd.id)).elim [] (·.2)
 
