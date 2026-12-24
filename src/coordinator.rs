@@ -11,7 +11,7 @@ use crate::protocol::{
     Accepted, Amounts, Assigned, Attempt, Cancel, Cancelled, Config, Delivered, Done, Ended,
     Follow, Followed, Forget, Git, Heard, InPool, Job, Join, Joined, Machine, Measured, Mode, News,
     Order, Outcome, Output, Renew, Report, Request, Save, Saved, Shown, Status, Stored, Submit,
-    Submitted, Usage, fill_in,
+    Submitted, Tried, Usage, fill_in,
 };
 use crate::service::{self, still_alive, tell_systemd};
 use crate::tool;
@@ -920,12 +920,11 @@ impl Coordinator {
 
     fn jobs(&self, only: Option<i64>) -> Res<Vec<Job>> {
         let mut query = self.db.prepare(
-            "SELECT id, request, command, outcome,
-               (SELECT count(*) FROM attempts WHERE job = id AND fault = 'unknown'), submitter, project, source, result, delivered,
-               (SELECT name FROM nodes WHERE nodes.id = attempts.machine), attempts.attempt, attempts.exit,
-               how, run_ms, peak_mb, jobs.machine, paths, placed, part
-             FROM jobs LEFT JOIN attempts ON job = id AND attempt =
-               (SELECT max(attempt) FROM attempts WHERE job = id)
+            "SELECT id, request, command, outcome, submitter, project, source, result, delivered, machine, paths, placed, part,
+               (SELECT json_group_array(json_object('attempt', attempt, 'machine', name, 'how', how, 'exit', exit,
+                  'run_ms', run_ms, 'peak_mb', peak_mb) ORDER BY attempt)
+                FROM attempts JOIN nodes ON nodes.id = attempts.machine WHERE job = jobs.id)
+             FROM jobs
              WHERE id IN (SELECT id FROM jobs WHERE id = ?1
                UNION ALL SELECT id FROM jobs WHERE ?1 IS NULL AND closed IS NULL
                UNION ALL SELECT * FROM
@@ -936,26 +935,22 @@ impl Coordinator {
         let mut jobs = Vec::new();
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
-            let (command, source): (String, Option<String>) = (row.get(2)?, row.get(7)?);
+            let (command, source): (String, Option<String>) = (row.get(2)?, row.get(6)?);
             let outcome: Option<String> = row.get(3)?;
+            let attempts: Vec<Tried> = serde_json::from_str(&row.get::<_, String>(13)?)?;
             let mut job = Job {
                 job: id,
                 key: row.get(1)?,
-                command: command_of(&command, row.get(19)?)?,
+                command: command_of(&command, row.get(12)?)?,
                 closed: outcome.is_some(),
                 state: outcome.unwrap_or_default(),
-                fails: row.get(4)?,
-                submitter: row.get(5)?,
-                project: row.get(6)?,
+                submitter: row.get(4)?,
+                project: row.get(5)?,
                 source: source.map(|s| serde_json::from_str(&s)).transpose()?,
-                result: row.get(8)?,
-                delivered: row.get(9)?,
-                machine: row.get(10)?,
-                attempt: row.get(11)?,
-                exit: row.get(12)?,
-                last_attempt: row.get(13)?,
-                run_ms: row.get(14)?,
-                peak_mb: row.get(15)?,
+                result: row.get(7)?,
+                delivered: row.get(8)?,
+                attempt: attempts.last().map(|last| last.attempt),
+                attempts,
                 placed_seconds_ago: None,
                 output: None,
                 tail: None,
@@ -963,12 +958,12 @@ impl Coordinator {
             if let Some(alloc) = self.state.alloc.iter().find(|a| a.spec.id == id) {
                 job.state = format!("placed on {}", self.name(alloc.node())?);
                 job.attempt = Some(alloc.spec.attempts);
-                let placed: i64 = row.get(18)?;
+                let placed: i64 = row.get(11)?;
                 let now = wire::now_ms(self.scale) as i64;
                 job.placed_seconds_ago = Some((now - placed) / SECOND_MS as i64);
             } else if !job.closed {
-                let paths: Vec<String> = serde_json::from_str(&row.get::<_, String>(17)?)?;
-                job.state = self.why_it_waits(id, row.get(16)?, &paths)?;
+                let paths: Vec<String> = serde_json::from_str(&row.get::<_, String>(10)?)?;
+                job.state = self.why_it_waits(id, row.get(9)?, &paths)?;
             }
             jobs.push(job);
         }

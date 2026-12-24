@@ -396,6 +396,14 @@ impl Pool {
         });
         self.status(job)
     }
+    /// Waits for a job that must not have lost an attempt.
+    fn wait_for_first_try(&self, job: i64) {
+        let shown = self.wait_for(job, "completed");
+        assert!(
+            shown.contains("attempt 0 on ") && !shown.contains("attempt 1 on "),
+            "{shown}"
+        );
+    }
     fn units(&self) -> String {
         let pattern = format!("caribou-{}w*", self.tag);
         let args = ["list-units", "--all", "--plain", "--no-legend", &pattern];
@@ -511,7 +519,8 @@ fn a_frozen_worker_takes_its_jobs_down_and_comes_back() {
     pool.wait("start", active);
     pool.signal_worker(0, "STOP");
     pool.wait("stopped", |p| !active(p));
-    assert!(pool.wait_for(job, "completed").contains("fails: 0"));
+    let shown = pool.wait_for(job, "completed");
+    assert!(shown.contains(": its machine was lost\n"), "{shown}");
 }
 
 #[test]
@@ -533,9 +542,8 @@ fn a_job_over_its_memory_is_stopped_without_hurting_others() {
     assert!(status.contains("said\n") && status.contains("than it booked (64 MB): run it again"));
     let (code, _, said) = result(&mut pool.command(&["attach", &greedy.to_string()]));
     assert!(code == 125 && said.ends_with(" s\n"), "{said}");
-    let learned = status.contains("fails: 0") && status.contains("peak_mb: 64");
-    assert!(learned, "{status}");
-    assert!(pool.wait_for(neighbour, "completed").contains("fails: 0"));
+    assert!(status.contains(", peak 64 MB"), "{status}");
+    pool.wait_for_first_try(neighbour);
 }
 
 #[test]
@@ -674,7 +682,7 @@ fn a_git_error_is_not_taken_for_a_folder_without_git() {
 fn of_output_past_the_limit_only_the_end_is_kept() {
     let pool = Pool::start();
     let job = pool.submit_script("yes | head -c 3000000; echo why; exit 3");
-    assert!(pool.wait_for(job, "failed").contains("exit: 3"));
+    assert!(pool.wait_for(job, "failed").contains("exit code 3"));
     let output = read(pool.output(job));
     assert!(output.contains("only the end is kept\ny\n") && output.ends_with("y\nwhy\n"));
     assert!(output.len() < 1_200_000);
@@ -897,7 +905,7 @@ fn run_sends_the_code_as_it_is_and_brings_results_back() {
     assert!(first.contains("caribou status 1"), "{said}");
     let last = said.lines().last().unwrap_or_default();
     assert!(
-        last.starts_with("caribou: job 1 failed in ") && last.ends_with(" s, exit code 3"),
+        last.starts_with("caribou: job 1 failed after ") && last.ends_with(" s, exit code 3"),
         "{said}"
     );
     let blamed = "outcome = 'failed' AND (SELECT fault FROM attempts) = 'job'";
@@ -1019,7 +1027,7 @@ fn an_attempt_that_cannot_finish_says_why() {
     pool.fake("git", &format!("{broken}; exec /usr/bin/git \"$@\""));
     let job = pool.submit_from("", &pool.project(), &["--", "true"]);
     let shown = pool.wait_for(job, "waiting to try again");
-    let why = "last_attempt: could not finish: git fetch: broken on purpose";
+    let why = ": could not finish: git fetch: broken on purpose";
     assert!(shown.contains(why), "{shown}");
 }
 
@@ -1358,7 +1366,8 @@ fn only_the_attempt_that_finished_gives_results() {
     let script = "echo $CARIBOU_ATTEMPT | tee made; test $CARIBOU_ATTEMPT = 1 || kill -KILL $$";
     let (code, shown, said) = pool.run_script(&folder, "made", script);
     assert_eq!((code, shown.as_str()), (0, "0\n1\n"), "{said}");
-    assert!(said.contains("ended early (killed)"), "{said}");
+    let killed = format!("caribou: attempt 0 on {}: killed after ", pool.name(0));
+    assert!(said.contains(&killed), "{said}");
     assert_eq!(read(folder.join("made")), "1\n");
 }
 
@@ -1403,7 +1412,7 @@ fn a_lost_job_continues_from_the_progress_it_saved() {
 
     let end = pool.wait_for(job, "completed");
     assert!(end.contains("began at 7"), "{end}");
-    assert!(!end.contains("run_ms"), "{end}");
+    assert!(end.contains(": completed, exit code 0"), "{end}");
     let left = std::fs::read_dir(pool.dir.join("data/job-output")).unwrap();
     assert!(
         left.flatten()
@@ -1431,7 +1440,7 @@ fn every_attempt_is_measured_and_logged() {
     let script = "test $CARIBOU_ATTEMPT = 1 || kill -KILL $$
         exec python3 -c 'import time; x = b\"1\" * (40 << 20); time.sleep(1)'";
     let job = pool.submit_script(script);
-    assert!(pool.wait_for(job, "completed").contains("fails: 1"));
+    pool.wait_for(job, "completed");
     let log = "SELECT json_group_array(json_array(how, exit, name, run_ms, peak_mb, cpu_ms, busy_percent))
         FROM attempts JOIN nodes ON id = machine";
     let log: Value = serde_json::from_str(&pool.query::<String>(log)).unwrap();
@@ -1447,7 +1456,8 @@ fn every_attempt_is_measured_and_logged() {
     assert!(measured(1, 5) > 0 && measured(1, 6) <= 100, "{log}");
     let shown = pool.run(&["status", &job.to_string(), "--json"]).1;
     let shown: Value = serde_json::from_str(&shown).unwrap();
-    assert_eq!(shown["jobs"][0]["peak_mb"], log[1][4]);
+    let attempts = &shown["jobs"][0]["attempts"];
+    assert!(attempts[0]["how"] == "killed" && attempts[1]["peak_mb"] == log[1][4]);
 }
 
 #[test]
@@ -1462,7 +1472,7 @@ fn an_attempt_that_cannot_start_does_not_end_the_worker() {
     assert!(pool.wait_for(job, "gave up").contains("could not start"));
     std::fs::remove_file(&copies).unwrap();
     std::fs::rename(&aside, &copies).unwrap();
-    assert!(pool.wait_for(running, "completed").contains("fails: 0"));
+    pool.wait_for_first_try(running);
 }
 
 #[test]
@@ -1616,7 +1626,10 @@ fn a_machine_drops_its_jobs_when_its_owner_returns() {
 
     pool.worker(1);
     let status = pool.wait_for(job, "completed");
-    assert!(status.contains(&pool.name(1)) && status.contains("fails: 0"));
+    assert!(
+        status.contains(&format!("{}: completed", pool.name(1))),
+        "{status}"
+    );
     let how: String = pool.query("SELECT how FROM attempts WHERE attempt = 0");
     assert_eq!(how, "its machine's owner came back or stopped it");
 
@@ -1772,7 +1785,7 @@ fn the_coordinator_comes_back_by_itself_even_with_a_broken_database() {
         pool.wait(signal, |p| restarts(p, count));
     }
     write(&go, "");
-    assert!(pool.wait_for(job, "completed").contains("attempt: 0"));
+    pool.wait_for_first_try(job);
 
     let data = pool.dir.join("data");
     pool.wait("a backup", |_| {
@@ -1839,7 +1852,7 @@ fn nothing_is_lost_while_the_coordinators_disk_is_nearly_full() {
         let mut attach = pool.command(&["attach", &job.to_string()]);
         let (code, shown, _) = result(attach.current_dir(&folder));
         assert!(code == 0 && shown.starts_with("first\nlast\n"), "{shown}");
-        assert!(pool.status(job).contains("attempt: 0"));
+        pool.wait_for_first_try(job);
     }
     assert_eq!(read(folder.join("made")), "result\n");
 }
@@ -1918,7 +1931,7 @@ fn a_job_that_ended_as_the_owner_returned_is_not_run_again() {
     seat(&pool, "no");
     std::fs::remove_file(pool.dir.join("before")).unwrap();
     let job = pool.submit(&["--", "sleep", "1"]);
-    assert!(pool.wait_for(job, "completed").contains("attempt: 0"));
+    pool.wait_for_first_try(job);
 }
 
 #[test]
@@ -2156,7 +2169,7 @@ fn many_jobs_that_leave_something_behind_can_end_together() {
     sleep(500);
     write(&go, "");
     for job in jobs {
-        assert!(pool.wait_for(job, "completed").contains("attempt: 0"));
+        pool.wait_for_first_try(job);
     }
 }
 
@@ -2167,12 +2180,12 @@ fn an_unwell_machine_is_blamed_for_an_error() {
     pool.worker(0);
     let ended = |vram: &str| {
         let job = pool.submit(&["--vram-mb", vram, "--", "false"]);
-        pool.wait("an end", |p| p.status(job).contains("last_attempt"));
+        pool.wait("an end", |p| p.status(job).contains("attempt 0 on "));
         pool.status(job)
     };
-    assert!(ended("0").contains("last_attempt: failed"));
+    assert!(ended("0").contains(": failed after "));
     let shown = ended("10");
-    assert!(shown.contains("GPU does not answer") && shown.contains("fails: 1"));
+    assert!(shown.contains(": its machine's GPU does not answer"));
     pool.stop_worker(0);
     pool.set("disk_reserve_mb", u32::MAX.into());
     pool.worker(0);

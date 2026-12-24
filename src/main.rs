@@ -23,7 +23,7 @@ use protocol::{
 use std::ffi::OsString;
 use std::io::Write;
 use std::num::NonZeroU32;
-use wire::{NOT_THE_COMMAND, Res, SECOND_MS, Settings, call, insist};
+use wire::{NOT_THE_COMMAND, Res, Settings, call, insist};
 
 const USAGE: &str = "usage:
   caribou run [--cores N] [--ram-mb N] [--vram-mb N] [--in PATH] [--out PATH] [--resume PATH]
@@ -176,14 +176,12 @@ fn run(settings: &Settings, args: &[String]) -> Res<i32> {
 
 /// The last line, so that `2>&1 | tail` still shows what the exit code was.
 fn show_end(job: &Job) {
-    let took = job
-        .run_ms
-        .map(|ms| format!(" in {} s", ms / SECOND_MS as i64));
-    let exit = job.exit.map(|code| format!(", exit code {code}"));
-    let last = job.last_attempt.as_ref().filter(|how| **how != job.state);
-    let last = last.map(|how| format!(", last attempt: {how}"));
-    let more: String = [took, exit, last].into_iter().flatten().collect();
-    eprintln!("caribou: job {} {}{more}", job.job, job.state);
+    let end = match job.attempts.last() {
+        Some(last) if last.how == job.state => last.to_string(),
+        Some(last) => format!("{}, last attempt: {last}", job.state),
+        None => job.state.clone(),
+    };
+    eprintln!("caribou: job {} {end}", job.job);
 }
 
 fn attach(settings: &Settings, id: i64, key: Option<String>, before: &mut Brought) -> Res<i32> {
@@ -194,16 +192,17 @@ fn attach(settings: &Settings, id: i64, key: Option<String>, before: &mut Brough
         at: 0,
         state: None,
     };
+    let mut told = 0;
     loop {
         let Some(Followed { job, at, text }) = insist(settings, || call(settings, &seen))? else {
             continue;
         };
-        if seen.attempt.is_some() && job.attempt != seen.attempt {
-            eprintln!(
-                "caribou: the last attempt ended early ({}), so it starts again",
-                job.last_attempt.as_deref().unwrap_or("unknown")
-            );
+        let earlier = job.attempts.len().saturating_sub(job.closed.into());
+        for ended in job.attempts.iter().take(earlier).skip(told) {
+            let (attempt, machine) = (ended.attempt, &ended.machine);
+            eprintln!("caribou: attempt {attempt} on {machine}: {ended}");
         }
+        told = earlier;
         if seen.state.as_ref() != Some(&job.state) && !job.closed {
             eprintln!("caribou: job {id} {}", job.state);
         }
@@ -211,7 +210,8 @@ fn attach(settings: &Settings, id: i64, key: Option<String>, before: &mut Brough
         shown.write_all(&wire::text_to_bytes(&text))?;
         shown.flush()?;
         if job.closed && text.is_empty() {
-            let code = job.exit.map_or(NOT_THE_COMMAND, |code| code as i32);
+            let exit = job.attempts.last().and_then(|last| last.exit);
+            let code = exit.map_or(NOT_THE_COMMAND, |code| code as i32);
             match bring_back(settings, &job, before) {
                 Err(e) if code != 0 => eprintln!("caribou: {e}"),
                 brought => brought?,
@@ -267,24 +267,19 @@ fn show_machine(out: &mut impl Write, machine: &Machine) -> Res<()> {
 }
 
 fn show_details(out: &mut impl Write, job: &Job) -> Res<()> {
-    let number = |n: Option<i64>| n.map(|n| n.to_string());
-    let output = job.output.as_ref().map(|path| path.display().to_string());
-    for (name, value) in [
-        ("submitter", Some(job.submitter.clone())),
-        ("project", Some(job.project.clone())),
-        ("machine", job.machine.clone()),
-        ("attempt", number(job.attempt)),
-        ("fails", Some(job.fails.to_string())),
-        ("exit", number(job.exit)),
-        ("last_attempt", job.last_attempt.clone()),
-        ("run_ms", number(job.run_ms)),
-        ("peak_mb", number(job.peak_mb)),
-        ("output", output),
-        ("tail", job.tail.clone()),
-    ] {
-        if let Some(value) = value {
-            writeln!(out, "  {name}: {}", value.trim_end())?;
-        }
+    writeln!(out, "  submitter: {}", job.submitter)?;
+    writeln!(out, "  project: {}", job.project)?;
+    for ended in &job.attempts {
+        let (attempt, machine) = (ended.attempt, &ended.machine);
+        let peak = ended.peak_mb.map(|mb| format!(", peak {mb} MB"));
+        let peak = peak.unwrap_or_default();
+        writeln!(out, "  attempt {attempt} on {machine}: {ended}{peak}")?;
+    }
+    if let Some(output) = &job.output {
+        writeln!(out, "  output: {}", output.display())?;
+    }
+    if let Some(tail) = &job.tail {
+        writeln!(out, "  tail: {}", tail.trim_end())?;
     }
     Ok(())
 }

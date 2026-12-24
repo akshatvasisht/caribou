@@ -1,3 +1,4 @@
+use crate::wire::SECOND_MS;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -363,6 +364,27 @@ pub struct Machine {
     pub heard_seconds_ago: Option<u64>,
 }
 
+/// An attempt that has ended.
+#[derive(Serialize, Deserialize)]
+pub struct Tried {
+    pub attempt: i64,
+    pub machine: String,
+    pub how: String,
+    pub exit: Option<i64>,
+    pub run_ms: Option<i64>,
+    pub peak_mb: Option<i64>,
+}
+
+impl std::fmt::Display for Tried {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let took = self.run_ms.map(|ms| ms / SECOND_MS as i64);
+        let took = took.map(|seconds| format!(" after {seconds} s"));
+        let exit = self.exit.map(|code| format!(", exit code {code}"));
+        let more: String = [took, exit].into_iter().flatten().collect();
+        write!(f, "{}{more}", self.how)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Job {
     pub job: i64,
@@ -370,18 +392,14 @@ pub struct Job {
     pub command: Vec<String>,
     pub state: String,
     pub closed: bool,
-    pub fails: i64,
     pub submitter: String,
     pub project: String,
     pub source: Option<Source>,
     pub result: Option<String>,
     pub delivered: bool,
-    pub machine: Option<String>,
+    pub attempts: Vec<Tried>,
+    /// The one placed now, else the last that ended.
     pub attempt: Option<i64>,
-    pub exit: Option<i64>,
-    pub last_attempt: Option<String>,
-    pub run_ms: Option<i64>,
-    pub peak_mb: Option<i64>,
     pub placed_seconds_ago: Option<i64>,
     pub output: Option<PathBuf>,
     pub tail: Option<String>,

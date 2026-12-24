@@ -242,7 +242,6 @@ impl Runner {
         } else {
             return None;
         };
-        eprintln!("caribou: {why}, so this attempt does not count");
         Some(Outcome::failed(why, measured))
     }
 
