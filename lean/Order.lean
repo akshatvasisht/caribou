@@ -333,7 +333,7 @@ machines as busy as that one, one never tried comes first, or a command that ran
 never learn that another is faster. -/
 def favourite (f : Facts ι) (s : State ι) (a : Ask) (q : Spec ι)
     (nodes : List (Node ι)) : Option (Node ι) :=
-  let free := nodes.filter fun nd => decide (Res.le (Res.add (need q) (load s.alloc nd.id)) nd.cap)
+  let free := nodes.filter fun nd => decide (Fits s q nd)
   let timed := free.filter fun nd => !(past a nd).isEmpty
   (free.find? fun nd => untried a nd && free.head?.any (nicer f s q nd ·)).or
     ((timed.minOn? fun nd => median (past a nd)).or free.head?)
@@ -384,7 +384,7 @@ def opens (f : Facts ι) (s : State ι) (q : Spec ι) (nd : Node ι) : Option Na
   let ends := f.going.filter (!·.runs.isEmpty) |>.map fun g => (g.job, left f.now g)
   (0 :: (ends.map (·.2)).mergeSort (fun x y => decide (x ≤ y))).find? fun t =>
     let still := s.alloc.filter fun al => !ends.any fun (j, e) => j == al.spec.id && decide (e ≤ t)
-    decide (Res.le (Res.add (need q) (load still nd.id)) nd.cap)
+    decide (Fits { s with alloc := still } q nd)
 
 /-- `time` on part of a machine, as time on all of it: the largest part it takes of any one kind counts. -/
 def spread (f : Facts ι) (nd : Node ι) (part : Res ι) (time : Nat) : Nat :=
@@ -394,7 +394,7 @@ def spread (f : Facts ι) (nd : Node ι) (part : Res ι) (time : Nat) : Nat :=
 /-- How long a machine needs for what is placed on it. -/
 def backlog (f : Facts ι) (s : State ι) (nd : Node ι) : Nat :=
   (f.going.map fun g => ((s.alloc.find? (·.spec.id == g.job)).elim 0 fun al =>
-    spread f nd (partLoad al.parts nd.id) (left f.now g))).sum
+    spread f nd (sum (· == nd.id) al.parts) (left f.now g))).sum
 
 /-- A job, the machine planned for it, and how soon it should finish there. -/
 structure Goal where
@@ -444,7 +444,7 @@ def serve (L : Nat) (f : Facts ι) (kept : Option (Nat × Nat)) (may : Ask → N
     (s : State ι) (a : Ask) : State ι :=
   match specOf s a with
   | none => s
-  | some q => tryJob L a.job (arrange f kept (may a) s a q) s
+  | some q => tryJob L q (arrange f kept (may a) s a q) s
 
 def serveAll (L : Nat) (f : Facts ι) (kept : Option (Nat × Nat)) (may : Ask → Node ι → Bool) :
     List Ask → State ι → State ι
@@ -479,7 +479,7 @@ inductive Why
 
 def why (f : Facts ι) (s : State ι) (goals : List Goal) (a : Ask) (q : Spec ι) : Why :=
   let held := s.nodes.any fun nd => suits f s.nodes a q nd && slower goals a nd &&
-    decide (Res.le (Res.add (need q) (load s.alloc nd.id)) nd.cap)
+    decide (Fits s q nd)
   if !s.nodes.isEmpty && s.nodes.all fun nd => !couldRun a q nd then .tooBig
   else if pausing f a then .pausing
   else match (promise f s).filter (·.1 == a.job), (goalOf goals a).filter fun _ => held with
@@ -546,14 +546,12 @@ theorem giveUp_ids (j : Nat) : ∀ (asks : List Ask) (s : State ι),
     simp only [List.forall_mem_cons]
     grind [giveUp]
 
-theorem tryJob_ids (L j : Nat) : ∀ (ns : List Nat) (s : State ι), (tryJob L j ns s).ids.Perm s.ids
+theorem tryJob_ids (L : Nat) (q : Spec ι) : ∀ (ns : List Nat) (s : State ι), (tryJob L q ns s).ids.Perm s.ids
   | [], _ => .refl _
   | n :: ns, s => by
     simp only [tryJob]; split
-    · exact tryJob_ids L j ns s
-    · unfold placeOn; split
-      · exact .refl _
-      · exact doPlace_ids ..
+    · exact tryJob_ids L q ns s
+    · exact doPlace_ids ..
 
 theorem serveAll_ids (L : Nat) (f : Facts ι) (k : Option (Nat × Nat)) (may : Ask → Node ι → Bool) :
     ∀ (asks : List Ask) (s : State ι), (serveAll L f k may asks s).ids.Perm s.ids
@@ -607,7 +605,7 @@ theorem serveAll_blocked (L : Nat) (hL : 0 < L) (f : Facts ι) (k : Option (Nat 
         | some q' =>
           have e : q'.id = a.job := by simpa using List.find?_some hfind
           rw [queue_unique h (List.mem_of_find?_eq_some hfind) hqs (e.trans hqa.symm)]
-      have hserve : serve L f k may s a = tryJob L a.job (arrange f k (may a) s a q) s := by
+      have hserve : serve L f k may s a = tryJob L q (arrange f k (may a) s a q) s := by
         unfold serve; rw [hspec]
       rw [hserve] at hq1
       have hup : nd.mode = Mode.up := by
@@ -616,7 +614,7 @@ theorem serveAll_blocked (L : Nat) (hL : 0 < L) (f : Facts ι) (k : Option (Nat 
         have := suits_open this.1.1
         simp only [canTake, ready, Bool.and_eq_true] at this
         exact eq_of_beq this.1.1.1
-      refine tryJob_blocked L a.job h _ q hq1 hqa nd (List.mem_filter.mp hnd).1
+      refine tryJob_blocked L q h _ hq1 nd (List.mem_filter.mp hnd).1
         (mem_arrange.mpr ⟨nd, List.mem_filter.mpr ⟨hnd, hmay⟩, rfl⟩) hup ?_
       rw [← hserve]
       exact hf.anti h2.2.2

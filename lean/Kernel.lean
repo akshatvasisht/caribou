@@ -32,7 +32,6 @@ theorem add_le_add {a b c d : Res ι} (h₁ : le a b) (h₂ : le c d) : le (add 
   fun i => Nat.add_le_add (h₁ i) (h₂ i)
 theorem le_add_left (a b : Res ι) : le a (add b a) := fun _ => Nat.le_add_left _ _
 theorem le_add_right (a b : Res ι) : le a (add a b) := fun _ => Nat.le_add_right _ _
-theorem add_zero (a : Res ι) : add a zero = a := rfl
 theorem zero_add (a : Res ι) : add zero a = a := funext fun _ => Nat.zero_add _
 end Res
 
@@ -86,30 +85,18 @@ def State.empty : State ι := ⟨[], [], [], 0, 0⟩
 def State.ids (s : State ι) : List Nat :=
   s.queue.map (·.id) ++ s.alloc.map (·.spec.id)
 
-def partLoad : List (Part ι) → Nat → Res ι
-  | [], _ => Res.zero
-  | p :: t, n => if p.node = n then Res.add p.demand (partLoad t n) else partLoad t n
+/-- What the parts on the chosen machines were granted. -/
+def sum (on : Nat → Bool) : List (Part ι) → Res ι
+  | [] => Res.zero
+  | p :: t => if on p.node then Res.add p.demand (sum on t) else sum on t
 
 /-- Total granted on node `n`. -/
-def load : List (Alloc ι) → Nat → Res ι
-  | [], _ => Res.zero
-  | a :: t, n => Res.add (partLoad a.parts n) (load t n)
+def load (l : List (Alloc ι)) (n : Nat) : Res ι := sum (· == n) (l.flatMap (·.parts))
 
 /-- Total granted to one job. -/
-def total : List (Part ι) → Res ι
-  | [] => Res.zero
-  | p :: t => Res.add p.demand (total t)
+def total (l : List (Part ι)) : Res ι := sum (fun _ => true) l
 
 /-! ## Operations -/
-
-/-- Remove the first element satisfying `p`. -/
-def takeBy {α : Type} (p : α → Bool) : List α → Option (α × List α)
-  | [] => none
-  | x :: xs =>
-    if p x then some (x, xs)
-    else match takeBy p xs with
-      | none => none
-      | some (y, r) => some (y, x :: r)
 
 def requeue (a : Alloc ι) : Spec ι := { a.spec with attempts := a.spec.attempts + 1 }
 
@@ -162,17 +149,15 @@ def mkAlloc (sp : Spec ι) (d : Nat) (split : List (Nat × Res ι)) : Alloc ι :
 /-- A proposal `(machine, share)` list from an untrusted planner. All parts are placed or none. -/
 def doPlace [DecidableRel (@Res.le ι)] (L : Nat) (s : State ι) (jid : Nat)
     (split : List (Nat × Res ι)) : State ι :=
-  match takeBy (fun q => q.id == jid) s.queue with
+  match s.queue.find? (·.id == jid) with
   | none => s
-  | some (sp, rest) =>
+  | some sp =>
     if Admissible s (mkAlloc sp (s.clock + L) split) then
-      { s with queue := rest, alloc := mkAlloc sp (s.clock + L) split :: s.alloc }
+      { s with queue := s.queue.eraseP (·.id == jid), alloc := mkAlloc sp (s.clock + L) split :: s.alloc }
     else s
 
 def doComplete (s : State ι) (jid att : Nat) : State ι :=
-  match takeBy (isAttempt jid att) s.alloc with
-  | none => s
-  | some (_, rest) => { s with alloc := rest }
+  { s with alloc := s.alloc.filter (!isAttempt jid att ·) }
 
 /-- The attempt died but the machine is fine. The job goes back to the queue. -/
 def doFail (s : State ι) (jid att : Nat) : State ι := evict s (isAttempt jid att)
@@ -244,67 +229,57 @@ theorem inj_of_nodup_map {α β : Type} (f : α → β) {l : List α} (hn : (l.m
       · exact absurd (List.mem_map.mpr ⟨a, ha', h⟩) hx
       · exact ih hxs ha' hb'
 
-theorem takeBy_some {α : Type} (p : α → Bool) :
-    ∀ (l : List α) (x : α) (r : List α), takeBy p l = some (x, r) →
-      p x = true ∧ l.Perm (x :: r) ∧ r.Sublist l
-  | [], x, r, h => by simp [takeBy] at h
-  | y :: ys, x, r, h => by
-    by_cases hp : p y = true
-    · simp [takeBy, hp] at h
-      obtain ⟨rfl, rfl⟩ := h
-      exact ⟨hp, List.Perm.refl _, List.Sublist.cons _ (List.Sublist.refl _)⟩
-    · have hp' : p y = false := by simpa using hp
-      simp only [takeBy, hp', Bool.false_eq_true, ↓reduceIte] at h
-      split at h
-      · simp at h
-      · rename_i z rs heq
-        simp at h
-        obtain ⟨rfl, rfl⟩ := h
-        obtain ⟨hz, hperm, hsub⟩ := takeBy_some p ys z rs heq
-        exact ⟨hz, (List.Perm.cons y hperm).trans (List.Perm.swap z y rs),
-               List.Sublist.cons_cons _ hsub⟩
+theorem find_perm {α : Type} {p : α → Bool} {x : α} : ∀ {l : List α}, l.find? p = some x →
+    l.Perm (x :: l.eraseP p)
+  | y :: ys, h => by
+    cases hp : p y <;> simp only [List.find?_cons, List.eraseP_cons, hp] at h ⊢
+    · exact ((find_perm h).cons y).trans (.swap ..)
+    · cases h; exact .refl _
 
-theorem takeBy_none {α : Type} (p : α → Bool) :
-    ∀ l : List α, takeBy p l = none ↔ ∀ x ∈ l, p x = false
-  | [] => by simp [takeBy]
-  | y :: ys => by
-    have ih := takeBy_none p ys
-    cases hp : p y <;> cases hr : takeBy p ys <;> simp_all [takeBy]
+theorem sum_ge (on : Nat → Bool) {p : Part ι} (ho : on p.node = true) : ∀ {l : List (Part ι)}, p ∈ l →
+    Res.le p.demand (sum on l)
+  | q :: t, hp => by
+    unfold sum
+    rcases List.mem_cons.mp hp with rfl | hp
+    · rw [ite_eq_left ho]; exact Res.le_add_right _ _
+    · split
+      · exact Res.le_trans (sum_ge on ho hp) (Res.le_add_left _ _)
+      · exact sum_ge on ho hp
+
+theorem sum_zero (on : Nat → Bool) : ∀ l : List (Part ι), (∀ p ∈ l, on p.node = false) →
+    sum on l = Res.zero
+  | [], _ => rfl
+  | p :: t, h => by simp [sum, h p (by simp), sum_zero on t fun q hq => h q (by simp [hq])]
+
+theorem sum_append (on : Nat → Bool) (l₂ : List (Part ι)) : ∀ l₁ : List (Part ι),
+    sum on (l₁ ++ l₂) = Res.add (sum on l₁) (sum on l₂)
+  | [] => (Res.zero_add _).symm
+  | p :: t => by
+    simp only [List.cons_append, sum, sum_append on l₂ t]
+    split
+    · exact funext fun _ => (Nat.add_assoc ..).symm
+    · rfl
 
 theorem load_sublist (n : Nat) {l₁ l₂ : List (Alloc ι)} (h : l₁.Sublist l₂) :
     Res.le (load l₁ n) (load l₂ n) := by
   induction h with
   | slnil => exact Res.le_refl _
-  | cons a _ ih => exact Res.le_trans ih (Res.le_add_left _ _)
-  | cons_cons a _ ih => exact Res.add_le_add (Res.le_refl _) ih
+  | cons a _ ih =>
+    simp only [load, List.flatMap_cons, sum_append]; exact Res.le_trans ih (Res.le_add_left _ _)
+  | cons_cons a _ ih =>
+    simp only [load, List.flatMap_cons, sum_append]; exact Res.add_le_add (Res.le_refl _) ih
 
-theorem partLoad_zero (n : Nat) :
-    ∀ l : List (Part ι), (∀ p ∈ l, p.node ≠ n) → partLoad l n = Res.zero
-  | [], _ => rfl
-  | p :: t, h => by
-    simp [partLoad, h p (by simp), partLoad_zero n t (fun q hq => h q (by simp [hq]))]
-
-theorem load_zero (n : Nat) :
-    ∀ l : List (Alloc ι), (∀ a ∈ l, ∀ p ∈ a.parts, p.node ≠ n) → load l n = Res.zero
-  | [], _ => rfl
-  | a :: t, h => by
-    simp only [load, partLoad_zero n a.parts (h a (by simp)),
-      load_zero n t (fun b hb => h b (by simp [hb]))]
-    rfl
-
-theorem partLoad_redate (nid d n : Nat) : ∀ l : List (Part ι),
-    partLoad (l.map fun p => if p.node = nid then { p with deadline := d } else p) n = partLoad l n
-  | [] => rfl
-  | p :: t => by
-    have ih := partLoad_redate nid d n t
-    by_cases h : p.node = nid <;> simp [partLoad, h, ih]
-
-theorem total_redate (nid d : Nat) : ∀ l : List (Part ι),
-    total (l.map fun p => if p.node = nid then { p with deadline := d } else p) = total l
-  | [] => rfl
-  | p :: t => by
-    have ih := total_redate nid d t
-    by_cases h : p.node = nid <;> simp [total, h, ih]
+theorem sum_renew (on : Nat → Bool) (nid : Nat) (r : List (Nat × Nat)) (d : Nat) (a : Alloc ι) :
+    sum on (renewAlloc nid r d a).parts = sum on a.parts := by
+  have redate : ∀ l : List (Part ι),
+      sum on (l.map fun p => if p.node = nid then { p with deadline := d } else p) = sum on l := by
+    intro l
+    induction l with
+    | nil => rfl
+    | cons p t ih => by_cases h : p.node = nid <;> simp [sum, h, ih]
+  unfold renewAlloc; split
+  · exact redate _
+  · rfl
 
 theorem renewAlloc_spec (nid : Nat) (r : List (Nat × Nat)) (d : Nat) (a : Alloc ι) :
     (renewAlloc nid r d a).spec = a.spec := by unfold renewAlloc; split <;> rfl
@@ -313,11 +288,9 @@ theorem load_renew (nid : Nat) (r : List (Nat × Nat)) (d n : Nat) : ∀ l : Lis
     load (l.map (renewAlloc nid r d)) n = load l n
   | [] => rfl
   | a :: t => by
-    have h : partLoad (renewAlloc nid r d a).parts n = partLoad a.parts n := by
-      unfold renewAlloc; split
-      · exact partLoad_redate nid d n a.parts
-      · rfl
-    simp only [List.map_cons, load, h, load_renew nid r d n t]
+    have ih := load_renew nid r d n t
+    simp only [load, List.map_cons, List.flatMap_cons, sum_append, sum_renew] at ih ⊢
+    rw [ih]
 
 theorem renew_part {nid : Nat} {r : List (Nat × Nat)} {d : Nat} {a : Alloc ι} {p : Part ι}
     (hp : p ∈ (renewAlloc nid r d a).parts) :
@@ -387,7 +360,7 @@ theorem doJoin_inv {s : State ι} (h : Inv s) (nd : Node ι) : Inv (doJoin s nd)
     cap := fun m hm => by
       rcases List.mem_cons.mp hm with rfl | hm
       · show Res.le (load (doLeave s m.id).alloc m.id) m.cap
-        rw [load_zero _ _ hfree]; exact Res.zero_le _
+        rw [load, sum_zero _ _ (by simp only [List.mem_flatMap]; grind [Free])]; exact Res.zero_le _
       · exact h1.cap m hm
     ids := h1.ids
     fresh := h1.fresh
@@ -455,10 +428,7 @@ theorem doRenew_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (nid : Nat
       · unfold renewAlloc; split
         · simpa using g1
         · exact g1
-      · rw [renewAlloc_spec]
-        unfold renewAlloc; split
-        · show Res.le _ (total (b.parts.map _)); rw [total_redate]; exact g2
-        · exact g2
+      · rw [renewAlloc_spec, total, sum_renew]; exact g2
       · intro p hp
         obtain ⟨p', hp', _, hd, _⟩ := renew_part hp
         rw [renewAlloc_spec, ← hd]; exact g3 p' hp' }
@@ -485,8 +455,8 @@ theorem doPlace_ids (L : Nat) (s : State ι) (jid : Nat) (split : List (Nat × R
   unfold doPlace
   split
   · exact List.Perm.refl _
-  · rename_i sp rest htake
-    obtain ⟨_, hperm, _⟩ := takeBy_some _ _ _ _ htake
+  · rename_i sp htake
+    have hperm := find_perm htake
     split
     · rw [List.perm_iff_count]
       intro a
@@ -500,22 +470,15 @@ theorem doPlace_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (jid : Nat
   unfold doPlace
   split
   · exact h
-  · rename_i sp rest htake
+  · rename_i sp htake
     split
     · rename_i hadm
-      obtain ⟨g1, g2, g3, g4, g5⟩ := hadm
+      have ⟨g1, g2, g3, g4, g5⟩ := hadm
       exact {
         cap := g5
-        ids := by
-          have := (doPlace_ids L s jid split).nodup_iff.mpr h.ids
-          unfold doPlace at this
-          rw [htake] at this
-          simpa only [ite_eq_left (show Admissible s _ from ⟨g1, g2, g3, g4, g5⟩)] using this
+        ids := by simpa [doPlace, htake, hadm] using (doPlace_ids L s jid split).nodup_iff.mpr h.ids
         fresh := by
-          have := fun j hj => h.fresh j ((doPlace_ids L s jid split).subset hj)
-          unfold doPlace at this
-          rw [htake] at this
-          simpa only [ite_eq_left (show Admissible s _ from ⟨g1, g2, g3, g4, g5⟩)] using this
+          simpa [doPlace, htake, hadm] using fun j hj => h.fresh j ((doPlace_ids L s jid split).subset hj)
         ref := fun a ha p hp => by
           rcases List.mem_cons.mp ha with rfl | ha
           · obtain ⟨nd, hnd, hid, hup⟩ := g4 p hp
@@ -539,29 +502,13 @@ end ops
 theorem doComplete_ids (s : State ι) (jid att : Nat) :
     (doComplete s jid att).ids.Sublist s.ids ∧
     ∀ j ∈ s.ids, j ∈ (doComplete s jid att).ids ∨ j = jid := by
-  unfold doComplete
-  split
-  · exact ⟨.refl _, fun _ => .inl⟩
-  · rename_i x rest htake
-    obtain ⟨hx, hperm, hsub⟩ := takeBy_some _ _ _ _ htake
-    have hxid : x.spec.id = jid := by simp [isAttempt] at hx; exact hx.1
-    refine ⟨(List.Sublist.refl _).append (hsub.map _), fun j hj => ?_⟩
-    rcases List.mem_append.mp hj with hj | hj
-    · exact .inl (List.mem_append_left _ hj)
-    · rcases List.mem_cons.mp ((hperm.map (fun a : Alloc ι => a.spec.id)).subset hj) with e | hj
-      · exact .inr (e.trans hxid)
-      · exact .inl (List.mem_append_right _ hj)
+  refine ⟨(List.Sublist.refl _).append (List.filter_sublist.map _), fun j hj => ?_⟩
+  simp only [doComplete, State.ids, List.mem_append, List.mem_map, List.mem_filter, isAttempt] at hj ⊢
+  grind
 
-theorem doComplete_inv {s : State ι} (h : Inv s) (jid att : Nat) : Inv (doComplete s jid att) := by
+theorem doComplete_inv {s : State ι} (h : Inv s) (jid att : Nat) : Inv (doComplete s jid att) :=
   have hsub := (doComplete_ids s jid att).1
-  have hf := fun j hj => h.fresh j (hsub.subset hj)
-  have hids := h.ids.sublist hsub
-  unfold doComplete at hids hf ⊢
-  split
-  · exact h
-  · rename_i x rest htake
-    rw [htake] at hids hf
-    exact h.shrink rfl (takeBy_some _ _ _ _ htake).2.2 rfl hids hf
+  h.shrink rfl List.filter_sublist rfl (h.ids.sublist hsub) fun j hj => h.fresh j (hsub.subset hj)
 
 /-- Cancelling closes the job wherever it was, and no other. -/
 theorem doCancel_ids (s : State ι) (jid j : Nat) : j ∈ (doCancel s jid).ids ↔ j ∈ s.ids ∧ j ≠ jid := by
@@ -655,9 +602,7 @@ theorem step_closed (L : Nat) (s : State ι) (e : Event ι) {j : Nat} (hn : j < 
     simp only [step, doPlace]; split
     · exact hn
     · split <;> exact hn
-  | complete k a =>
-    refine ⟨?_, fun h => hj ((doComplete_ids s k a).1.subset h)⟩
-    simp only [step, doComplete]; split <;> exact hn
+  | complete k a => exact ⟨hn, fun h => hj ((doComplete_ids s k a).1.subset h)⟩
   | fail k a => exact ⟨hn, fun h => hj ((evict_ids s _).subset h)⟩
   | tick t =>
     simp only [step, doTick]; split
@@ -674,23 +619,6 @@ theorem owner_busy_holds_nothing {s : State ι} (h : Inv s) {nd : Node ι} (hnd 
   have : m = nd := inj_of_nodup_map (fun x : Node ι => x.id) h.nodes hm hnd (by simp [hid, heq])
   subst this; exact hmode hb
 
-theorem partLoad_ge {p : Part ι} : ∀ {l : List (Part ι)}, p ∈ l →
-    Res.le p.demand (partLoad l p.node)
-  | q :: t, hp => by
-    rcases List.mem_cons.mp hp with rfl | hp
-    · simp only [partLoad, ↓reduceIte]; exact Res.le_add_right _ _
-    · have ih := partLoad_ge hp
-      unfold partLoad; split
-      · exact Res.le_trans ih (Res.le_add_left _ _)
-      · exact ih
-
-theorem load_ge {a : Alloc ι} (n : Nat) : ∀ {l : List (Alloc ι)}, a ∈ l →
-    Res.le (partLoad a.parts n) (load l n)
-  | b :: t, ha => by
-    rcases List.mem_cons.mp ha with rfl | ha
-    · exact Res.le_add_right _ _
-    · exact Res.le_trans (load_ge n ha) (Res.le_add_left _ _)
-
 /-- **Permissions hold.** A job that needs any amount of resource `i` on every machine never has a
 part on a machine with none of it, however it was split. With `i` a `local` resource, this says a
 job without rent permission never runs on a rented machine. -/
@@ -699,10 +627,9 @@ theorem never_on_node_lacking {s : State ι} (h : Inv s) {nd : Node ι} (hnd : n
     ∀ p ∈ a.parts, p.node ≠ nd.id := by
   intro p hp heq
   have h1 := (h.granted a ha).2.2 p hp i
-  have h2 := partLoad_ge hp i
-  have h3 := load_ge p.node ha i
-  have h4 := h.cap nd hnd i
-  rw [heq] at h2 h3
+  have h2 : p.demand i ≤ load s.alloc nd.id i :=
+    sum_ge (· == nd.id) (by simp [heq]) (List.mem_flatMap.mpr ⟨a, ha, hp⟩) i
+  have h3 : load s.alloc nd.id i ≤ nd.cap i := h.cap nd hnd i
   omega
 
 /-- **Forgetting a machine never takes a job back,** so none can start again while it still runs there. -/
@@ -736,8 +663,9 @@ theorem isAttempt_false {s : State ι} (h : Inv s) {a₀ : Alloc ι} (ha₀ : a�
 /-- A completion from an old attempt changes nothing. -/
 theorem complete_stale {s : State ι} (h : Inv s) {a₀ : Alloc ι} (ha₀ : a₀ ∈ s.alloc) {att : Nat}
     (hatt : att ≠ a₀.spec.attempts) : doComplete s a₀.spec.id att = s := by
-  unfold doComplete
-  rw [(takeBy_none _ _).mpr (isAttempt_false h ha₀ hatt)]
+  have e : s.alloc.filter (!isAttempt a₀.spec.id att ·) = s.alloc :=
+    List.filter_eq_self.mpr fun a ha => by simp [isAttempt_false h ha₀ hatt a ha]
+  unfold doComplete; rw [e]
 
 /-- A failure report from an old attempt changes nothing. -/
 theorem fail_stale {s : State ι} (h : Inv s) {a₀ : Alloc ι} (ha₀ : a₀ ∈ s.alloc) {att : Nat}
@@ -751,26 +679,9 @@ theorem fail_stale {s : State ι} (h : Inv s) {a₀ : Alloc ι} (ha₀ : a₀ �
   rw [e1, e2]; simp
 
 /-- Delivering a completion twice is the same as once. -/
-theorem complete_idem {s : State ι} (h : Inv s) (jid att : Nat) :
+theorem complete_idem (s : State ι) (jid att : Nat) :
     doComplete (doComplete s jid att) jid att = doComplete s jid att := by
-  cases hT : takeBy (isAttempt jid att) s.alloc with
-  | none =>
-    have e : doComplete s jid att = s := by unfold doComplete; rw [hT]
-    rw [e, e]
-  | some x =>
-    obtain ⟨hx, hperm, _⟩ := takeBy_some _ _ _ _ hT
-    have e : doComplete s jid att = { s with alloc := x.2 } := by unfold doComplete; rw [hT]
-    rw [e]
-    unfold doComplete
-    rw [(takeBy_none _ _).mpr]
-    intro a ha
-    have hi := h.ids
-    unfold State.ids at hi
-    rw [List.nodup_append] at hi
-    have := List.nodup_cons.mp ((hperm.map (fun a : Alloc ι => a.spec.id)).nodup_iff.mp hi.2.1)
-    have hx : x.1.spec.id = jid := by simp [isAttempt] at hx; exact hx.1
-    have : a.spec.id ≠ jid := fun e => this.1 (List.mem_map.mpr ⟨a, ha, e.trans hx.symm⟩)
-    simp [isAttempt, this]
+  simp [doComplete, List.filter_filter]
 
 /-! ### Recovery -/
 
@@ -812,16 +723,16 @@ def need (q : Spec ι) : Res ι := Res.max q.demand q.each
 def Fits (s : State ι) (q : Spec ι) (nd : Node ι) : Prop :=
   Res.le (Res.add (need q) (load s.alloc nd.id)) nd.cap
 
-def placeOn (L : Nat) (s : State ι) (j n : Nat) : State ι :=
-  match s.queue.find? (fun q => q.id == j) with
-  | none => s
-  | some q => doPlace L s j [(n, need q)]
+instance (s : State ι) (q : Spec ι) (nd : Node ι) : Decidable (Fits s q nd) :=
+  inferInstanceAs (Decidable (Res.le _ _))
 
-/-- Try machines in the given order until one takes job `j`. -/
-def tryJob (L j : Nat) : List Nat → State ι → State ι
+def placeOn (L : Nat) (s : State ι) (q : Spec ι) (n : Nat) : State ι := doPlace L s q.id [(n, need q)]
+
+/-- Try machines in the given order until one takes job `q`. -/
+def tryJob (L : Nat) (q : Spec ι) : List Nat → State ι → State ι
   | [], s => s
   | n :: ns, s =>
-    if j ∈ (placeOn L s j n).queue.map (·.id) then tryJob L j ns s else placeOn L s j n
+    if q.id ∈ (placeOn L s q n).queue.map (·.id) then tryJob L q ns s else placeOn L s q n
 
 theorem queue_unique {s : State ι} (h : Inv s) {a b : Spec ι} (ha : a ∈ s.queue) (hb : b ∈ s.queue)
     (e : a.id = b.id) : a = b := by
@@ -836,108 +747,75 @@ theorem doPlace_mono (L : Nat) (s : State ι) (j : Nat) (sp : List (Nat × Res �
   unfold doPlace
   split
   · exact ⟨rfl, .refl _, .refl _⟩
-  · rename_i htake
-    split
-    · exact ⟨rfl, (takeBy_some _ _ _ _ htake).2.2, List.sublist_cons_self _ _⟩
+  · split
+    · exact ⟨rfl, List.eraseP_sublist, List.sublist_cons_self _ _⟩
     · exact ⟨rfl, .refl _, .refl _⟩
-
-theorem placeOn_mono (L : Nat) (s : State ι) (j n : Nat) :
-    (placeOn L s j n).nodes = s.nodes ∧ (placeOn L s j n).queue.Sublist s.queue ∧
-    s.alloc.Sublist (placeOn L s j n).alloc := by
-  unfold placeOn; split
-  · exact ⟨rfl, .refl _, .refl _⟩
-  · exact doPlace_mono ..
-
-theorem placeOn_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (j n : Nat) :
-    Inv (placeOn L s j n) := by
-  unfold placeOn; split
-  · exact h
-  · exact doPlace_inv h L hL ..
 
 /-- **A placement that fits is always accepted.** -/
 theorem placeOn_accepts (L : Nat) {s : State ι} (h : Inv s) {q : Spec ι} (hq : q ∈ s.queue)
     {nd : Node ι} (hnd : nd ∈ s.nodes) (hup : nd.mode = Mode.up) (hfit : Fits s q nd) :
-    q.id ∉ (placeOn L s q.id nd.id).queue.map (·.id) := by
-  unfold placeOn
+    q.id ∉ (placeOn L s q nd.id).queue.map (·.id) := by
+  unfold placeOn doPlace
   split
   · rename_i hnone
-    have := List.find?_eq_none.mp hnone q hq
-    simp at this
-  · rename_i q' hsome
-    have : q' = q := queue_unique h (List.mem_of_find?_eq_some hsome) hq
-      (by simpa using List.find?_some hsome)
+    simpa using List.find?_eq_none.mp hnone q hq
+  · rename_i sp htake
+    have : sp = q := queue_unique h (List.mem_of_find?_eq_some htake) hq
+      (by simpa using List.find?_some htake)
     subst this
-    unfold doPlace
-    split
-    · rename_i hnone
-      have := (takeBy_none _ _).mp hnone q' hq
-      simp at this
-    · rename_i sp rest htake
-      obtain ⟨hsp, hperm, _⟩ := takeBy_some _ _ _ _ htake
-      have : sp = q' := queue_unique h (hperm.symm.subset (by simp)) hq (by simpa using hsp)
-      subst this
-      have hadm : Admissible s (mkAlloc sp (s.clock + L) [(nd.id, need sp)]) := by
-        refine ⟨rfl, ?_, ?_, ?_, ?_⟩
-        · intro i; exact Nat.le_max_left _ _
-        · intro p hp
-          simp [mkAlloc] at hp; subst hp
-          intro i; exact Nat.le_max_right _ _
-        · intro p hp
-          simp [mkAlloc] at hp; subst hp
-          exact ⟨nd, hnd, rfl, hup⟩
-        · intro m hm
-          by_cases e : m.id = nd.id
-          · have : m = nd := inj_of_nodup_map (fun x : Node ι => x.id) h.nodes hm hnd e
-            subst this
-            simpa [load, mkAlloc, partLoad, Res.add_zero, Fits] using hfit
-          · have := h.cap m hm
-            simpa [load, mkAlloc, partLoad, Ne.symm e, Res.zero_add] using this
-      rw [ite_eq_left hadm]
-      have hnd' := (hperm.map (fun x : Spec ι => x.id)).nodup_iff.mp (by
-        have hi := h.ids
-        unfold State.ids at hi
-        rw [List.nodup_append] at hi
-        exact hi.1)
-      rw [List.map_cons, List.nodup_cons] at hnd'
-      exact hnd'.1
+    have hadm : Admissible s (mkAlloc sp (s.clock + L) [(nd.id, need sp)]) := by
+      refine ⟨rfl, fun i => Nat.le_max_left _ _, ?_, ?_, fun m hm => ?_⟩
+      · intro p hp
+        simp [mkAlloc] at hp; subst hp
+        intro i; exact Nat.le_max_right _ _
+      · intro p hp
+        simp [mkAlloc] at hp; subst hp
+        exact ⟨nd, hnd, rfl, hup⟩
+      · by_cases e : m.id = nd.id
+        · have : m = nd := inj_of_nodup_map (fun x : Node ι => x.id) h.nodes hm hnd e
+          subst this
+          simpa [load, mkAlloc, sum, Fits] using hfit
+        · simpa [load, mkAlloc, sum, Ne.symm e] using h.cap m hm
+    rw [ite_eq_left hadm]
+    have hi := h.ids
+    unfold State.ids at hi
+    exact (List.nodup_cons.mp
+      (((find_perm htake).map (·.id)).nodup_iff.mp (List.nodup_append.mp hi).1)).1
 
-theorem tryJob_mono (L j : Nat) : ∀ (ns : List Nat) (s : State ι),
-    (tryJob L j ns s).nodes = s.nodes ∧ (tryJob L j ns s).queue.Sublist s.queue ∧
-    s.alloc.Sublist (tryJob L j ns s).alloc
+theorem tryJob_mono (L : Nat) (q : Spec ι) : ∀ (ns : List Nat) (s : State ι),
+    (tryJob L q ns s).nodes = s.nodes ∧ (tryJob L q ns s).queue.Sublist s.queue ∧
+    s.alloc.Sublist (tryJob L q ns s).alloc
   | [], s => ⟨rfl, .refl _, .refl _⟩
   | n :: ns, s => by
     unfold tryJob; split
-    · exact tryJob_mono L j ns s
-    · exact placeOn_mono L s j n
+    · exact tryJob_mono L q ns s
+    · exact doPlace_mono ..
 
-theorem tryJob_inv (L : Nat) (hL : 0 < L) (j : Nat) :
-    ∀ (ns : List Nat) (s : State ι), Inv s → Inv (tryJob L j ns s)
+theorem tryJob_inv (L : Nat) (hL : 0 < L) (q : Spec ι) :
+    ∀ (ns : List Nat) (s : State ι), Inv s → Inv (tryJob L q ns s)
   | [], _, h => h
   | n :: ns, s, h => by
     unfold tryJob; split
-    · exact tryJob_inv L hL j ns s h
-    · exact placeOn_inv h L hL j n
+    · exact tryJob_inv L hL q ns s h
+    · exact doPlace_inv h L hL ..
 
 theorem Fits.anti {s s' : State ι} {q : Spec ι} {nd : Node ι} (ha : s.alloc.Sublist s'.alloc)
     (h : Fits s' q nd) : Fits s q nd :=
   Res.le_trans (Res.add_le_add (Res.le_refl _) (load_sublist _ ha)) h
 
-theorem tryJob_blocked (L j : Nat) {s : State ι} (h : Inv s) :
-    ∀ (ns : List Nat), ∀ q ∈ (tryJob L j ns s).queue, q.id = j →
-      ∀ nd ∈ s.nodes, nd.id ∈ ns → nd.mode = Mode.up → ¬ Fits (tryJob L j ns s) q nd
-  | [], _, _, _, _, _, hmem, _ => by simp at hmem
-  | n :: ns, q, hq, hj, nd, hnd, hmem, hup => by
-    subst hj
+theorem tryJob_blocked (L : Nat) (q : Spec ι) {s : State ι} (h : Inv s) :
+    ∀ (ns : List Nat), q ∈ (tryJob L q ns s).queue →
+      ∀ nd ∈ s.nodes, nd.id ∈ ns → nd.mode = Mode.up → ¬ Fits (tryJob L q ns s) q nd
+  | [], _, _, _, hmem, _ => by simp at hmem
+  | n :: ns, hq, nd, hnd, hmem, hup => by
     unfold tryJob at hq ⊢
-    by_cases hs : q.id ∈ (placeOn L s q.id n).queue.map (·.id)
+    by_cases hs : q.id ∈ (placeOn L s q n).queue.map (·.id)
     · rw [ite_eq_left hs] at hq ⊢
-      rcases List.mem_cons.mp hmem with e | hm
+      rcases List.mem_cons.mp hmem with rfl | hm
       · intro hf
-        have hqs := (tryJob_mono L q.id ns s).2.1.subset hq
-        have := placeOn_accepts L h hqs hnd hup (hf.anti (tryJob_mono L q.id ns s).2.2)
-        rw [e] at this
-        exact this hs
-      · exact tryJob_blocked L q.id h ns q hq rfl nd hnd hm hup
+        have ⟨_, hsub, hall⟩ := tryJob_mono L q ns s
+        exact placeOn_accepts L h (hsub.subset hq) hnd hup (hf.anti hall) hs
+      · exact tryJob_blocked L q h ns hq nd hnd hm hup
     · rw [ite_eq_right hs] at hq
       exact absurd (List.mem_map.mpr ⟨q, hq, rfl⟩) hs
 

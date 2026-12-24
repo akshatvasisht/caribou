@@ -20,12 +20,8 @@ instance : FromJson R := ⟨fun j => do
   if h : l.length = kinds.length then return fun i => l[i.val]'(by rw [h]; exact i.isLt)
   else throw s!"expected {kinds.length} resource values: {kinds}"⟩
 
-instance : ToJson Mode := ⟨fun
-  | .up => "up" | .ownerBusy => "ownerBusy"⟩
-instance : FromJson Mode := ⟨fun j => do
-  match ← j.getStr? with
-  | "up" => return .up | "ownerBusy" => return .ownerBusy
-  | m => throw s!"unknown mode {m}"⟩
+deriving instance ToJson, FromJson for Mode
+deriving instance FromJson for Failure, Ask, Going, Seen
 
 variable {α : Type}
 def get [FromJson α] (j : Json) (k : String) : Except String α := j.getObjValAs? α k
@@ -60,14 +56,6 @@ instance : ToJson (State Kind) := ⟨fun s => .mkObj
 instance : FromJson (State Kind) := ⟨fun j => do
   return ⟨← get j "nodes", ← get j "queue", ← get j "alloc", ← get j "next", ← get j "clock"⟩⟩
 
-instance : FromJson Failure := ⟨fun j => do return ⟨← get j "node", ← get j "time", ← get j "lost"⟩⟩
-instance : FromJson Ask := ⟨fun j => do
-  return ⟨← get j "job", ← get j "who", ← get j "since", ← get j "submitted", ← get j "only",
-    ← get j "failures", ← get j "erred", ← get j "runs"⟩⟩
-instance : FromJson Going := ⟨fun j => do
-  return ⟨← get j "job", ← get j "who", ← get j "placed", ← get j "runs"⟩⟩
-instance : FromJson Seen := ⟨fun j => do
-  return ⟨← get j "node", ← get j "quiet", ← get j "busy", ← get j "ram", ← get j "disk"⟩⟩
 instance : FromJson (Facts Kind) := ⟨fun j => do
   return {
     asks := ← get j "asks", going := ← get j "going", seen := ← get j "seen"
