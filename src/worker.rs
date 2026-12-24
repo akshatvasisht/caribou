@@ -523,7 +523,7 @@ impl Worker {
         self.refused = false;
         while !self.reports.is_empty() && !self.refused {
             still_alive()?;
-            self.send_reports()?;
+            self.send_reports(true)?;
         }
         Ok(())
     }
@@ -616,7 +616,7 @@ impl Worker {
     /// The heartbeat goes first when it is due, as output may be too much for a slow link.
     fn talk(&mut self) -> Result<(), Trouble> {
         self.heartbeat()?;
-        self.send_reports()?;
+        self.send_reports(false)?;
         for attempt in self.running.keys().copied().collect::<Vec<_>>() {
             if !self.refused {
                 self.send_output(attempt)?;
@@ -625,12 +625,21 @@ impl Worker {
         self.heartbeat()
     }
 
-    fn send_reports(&mut self) -> Result<(), Trouble> {
+    /// A report waits until its output is stored, but not if a join comes next, which takes back what is not reported.
+    fn send_reports(&mut self, joining: bool) -> Result<(), Trouble> {
         while let Some(report) = self.reports.front().cloned()
             && !self.refused
         {
             let attempt = (report.job, report.attempt);
-            if !self.send_rest_of_output(attempt)? || self.refused {
+            let sent = self.send_rest_of_output(attempt)?;
+            if self.refused && joining {
+                println!(
+                    "job {} attempt {}: the rest of its output is lost: the coordinator cannot store it now",
+                    attempt.0, attempt.1
+                );
+                self.refused = false;
+            }
+            if !sent || self.refused {
                 self.reports.rotate_left(1);
                 return Ok(());
             }
@@ -765,7 +774,8 @@ impl Worker {
 }
 
 /// systemd runs this when the worker has ended. If someone stopped it, what finished is reported, and its
-/// other jobs can start elsewhere at once and need not wait for the lease to end.
+/// other jobs can start elsewhere at once and need not wait for the lease to end. If a report is left they do wait,
+/// since the next worker may still send it.
 pub fn goodbye(settings: &Settings, name: &str) -> Res<()> {
     if std::env::var("SERVICE_RESULT").as_deref() != Ok("success") {
         return Ok(());
@@ -775,6 +785,9 @@ pub fn goodbye(settings: &Settings, name: &str) -> Res<()> {
     Worker::stop_units(&[format!("caribou-{name}-*.scope")], Vec::new())?;
     if let Err(Trouble::Broken(e)) = worker.send_all_reports() {
         println!("reports not sent: {e}");
+    }
+    if !worker.reports.is_empty() {
+        return Ok(());
     }
     let mut request = Join {
         worker: name.into(),

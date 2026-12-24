@@ -1881,13 +1881,17 @@ fn nothing_is_lost_while_the_coordinators_disk_is_nearly_full() {
     let mut pool = Pool::start();
     let folder = pool.project();
     let go = pool.dir.join("go").display().to_string();
-    let script = format!(
-        "echo first; until test -e {go}-$CARIBOU_JOB; do sleep 0.05; done; echo last; echo result > made"
-    );
-    let plain = pool.submit_script(&script);
-    let args = ["--out", "made", "--", "sh", "-c", &script];
-    let jobs = [plain, pool.submit_from("", &folder, &args)];
-    for job in jobs {
+    let script = |more: &str| {
+        format!(
+            "echo first; until test -e {go}-$CARIBOU_JOB; do sleep 0.05; done; {more}; echo last; echo result > made"
+        )
+    };
+    let short = script("true");
+    let args = ["--out", "made", "--", "sh", "-c", &short];
+    let long = pool.submit_script(&script("printf %0400000d 0"));
+    let jobs = [long, pool.submit_from("", &folder, &args)];
+    let short = pool.submit_script(&short);
+    for job in [short, long, jobs[1]] {
         pool.wait("first", |p| p.status(job).contains("tail: first"));
     }
     pool.restart_with(json!({"disk_reserve_mb": u32::MAX}));
@@ -1895,11 +1899,11 @@ fn nothing_is_lost_while_the_coordinators_disk_is_nearly_full() {
         write(format!("{go}-{job}"), "");
         sleep(3000);
         let shown = pool.status(job);
-        assert!(
-            shown.contains("placed on") && shown.contains("tail: first"),
-            "{shown}"
-        );
+        assert!(shown.contains("placed on"), "{shown}");
     }
+    write(format!("{go}-{short}"), "");
+    pool.wait_for(short, "completed");
+    assert_eq!(read(pool.output(short)), "first\nlast\n");
     let results = ["for-each-ref", "refs/results"];
     assert_eq!(
         git(&pool.dir.join("data/code.git"), &results),
@@ -1909,11 +1913,12 @@ fn nothing_is_lost_while_the_coordinators_disk_is_nearly_full() {
     pool.restart_with(json!({"disk_reserve_mb": 0}));
     for job in jobs {
         let mut attach = pool.command(&["attach", &job.to_string()]);
-        let (code, shown, _) = result(attach.current_dir(&folder));
-        assert!(code == 0 && shown.starts_with("first\nlast\n"), "{shown}");
+        let (code, shown, said) = result(attach.current_dir(&folder));
+        assert!(code == 0 && shown.contains("last\n"), "{said}");
         pool.wait_for_first_try(job);
     }
     assert_eq!(read(folder.join("made")), "result\n");
+    assert_eq!(read(pool.output(long)).len(), 400_011);
 }
 
 #[test]
@@ -2438,12 +2443,29 @@ fn what_finished_is_reported_even_if_its_worker_is_gone() {
         let output = script.answer("output", |_| {
             let ready = |p: &Pool| systemctl(&["is-active", &p.worker_unit(0)]).trim() == "active";
             script.pool.wait("ready", |p| stopped || ready(p));
-            json!({"later": false})
+            json!({"later": true})
         });
         let report = script.answer("ended", |_| json!({"accepted": true}));
         assert!(output["text"] == "said\n" && report["exit"] == 3);
         script.answer("join", |_| Value::Null);
     }
+}
+
+#[test]
+fn a_stopped_worker_with_a_report_left_takes_nothing_back() {
+    let script = Script::start();
+    script.give(&["echo said"]);
+    let unit = script.pool.worker_unit(0);
+    script.answer("output", |_| {
+        systemctl(&["stop", "--no-block", &unit]);
+        Value::Null
+    });
+    script.answer("output", |_| Value::Null);
+    script.pool.wait("stopped", |_| {
+        let asked = script.listener.accept();
+        assert!(asked.is_err(), "it joined");
+        systemctl(&["is-active", &unit]).trim() == "inactive"
+    });
 }
 
 #[test]

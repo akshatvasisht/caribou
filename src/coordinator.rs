@@ -307,7 +307,8 @@ impl Coordinator {
             notes.push(format!("jobs cannot be placed: {}", self.cannot_place));
         }
         if self.disk_full {
-            let disk = "the coordinator's disk is nearly full, so code, output and results wait";
+            let disk =
+                "the coordinator's disk is nearly full, so code, long output and results wait";
             notes.push(disk.into());
         }
         for entry in std::fs::read_dir(&self.data)? {
@@ -654,12 +655,13 @@ impl Coordinator {
         Ok(Some(Accepted { accepted }))
     }
 
+    /// A nearly full disk still takes the start of each output, which is small, or no job that ends could be reported.
     fn output(&mut self, output: &Output) -> Res<InPool<Stored>> {
         let Some(node) = self.heard_from(&output.worker)? else {
             return Ok(None);
         };
         let ours = self.has(node, (output.job, output.attempt))?;
-        let mut later = ours && self.disk_full;
+        let mut later = ours && self.disk_full && output.at >= OUTPUT_BYTES;
         if ours
             && !later
             && let Err(e) = self.save_output(output)

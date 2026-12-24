@@ -138,8 +138,9 @@ machine, a machine before the pool. Say what failed in `caribou status`.
   lease ends. A broken or missing database is replaced by the last daily backup, or an empty one. Only history is
   restored: jobs that were open are closed, not run again, since they may have finished after the backup, and every
   worker must join again.
-- **A nearly full disk** on the coordinator's host: code, output, results and with them the reports of finished jobs
-  wait, so that the database can still save.
+- **A nearly full disk** on the coordinator's host: code, results and all but the start of each output wait, and with
+  them the reports of finished jobs, so that the database can still save. Before a `join`, which would run
+  them again, those are sent without the rest of their output.
 - **The worker** tells "refused" from "no answer". A refused report is kept and sent again later, and heartbeats go
   on. Failing to measure or to read output never stops a job. Failing to stop one ends the worker, because systemd
   then stops them all.
