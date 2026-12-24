@@ -67,7 +67,6 @@ pub fn gpu_answers() -> bool {
     ask("nvidia-smi", &["--list-gpus"], GPU_ANSWERS_IN).is_ok()
 }
 
-/// The size of everything in a path, and when any of it last changed.
 pub fn measure(path: &Path) -> (u64, SystemTime) {
     let Ok(found) = path.symlink_metadata() else {
         return (0, UNIX_EPOCH);

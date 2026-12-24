@@ -1,4 +1,4 @@
-use crate::protocol::{Attempt, Config, Measured, Mode, Report};
+use crate::protocol::{Amounts, Attempt, Config, Ended, Mode, Needs};
 use crate::wire::{Res, TIMEOUT};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -13,9 +13,6 @@ use std::time::Duration;
 const ANSWERS_IN: Duration = Duration::from_secs(2);
 const TRIES: u32 = 2;
 const _: () = assert!(ANSWERS_IN.as_millis() * (TRIES as u128) < TIMEOUT.as_millis());
-
-/// One amount for each of `Config::kinds`, in that order.
-pub type Vector = Vec<u64>;
 
 /// The kernel gets back exactly what it gave, so a part that is not known here must not be dropped.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -40,7 +37,7 @@ impl State {
 #[serde(deny_unknown_fields)]
 pub struct Node {
     pub id: i64,
-    pub cap: Vector,
+    pub cap: Amounts,
     pub mode: Mode,
 }
 
@@ -48,8 +45,8 @@ pub struct Node {
 #[serde(deny_unknown_fields)]
 pub struct Spec {
     pub id: i64,
-    pub demand: Vector,
-    pub each: Vector,
+    pub demand: Amounts,
+    pub each: Amounts,
     pub attempts: i64,
 }
 
@@ -57,7 +54,7 @@ pub struct Spec {
 #[serde(deny_unknown_fields)]
 pub struct Part {
     pub node: i64,
-    pub demand: Vector,
+    pub demand: Amounts,
     pub deadline: u64,
 }
 
@@ -65,16 +62,15 @@ pub struct Part {
 #[serde(deny_unknown_fields)]
 pub struct Alloc {
     pub spec: Spec,
-    pub parts: Vec<Part>,
+    pub parts: [Part; 1],
 }
 
 impl Alloc {
     pub fn attempt(&self) -> Attempt {
         (self.spec.id, self.spec.attempts)
     }
-    /// No job is split over several machines yet.
     pub fn node(&self) -> i64 {
-        self.parts.first().map_or(0, |part| part.node)
+        self.parts[0].node
     }
 }
 
@@ -98,31 +94,19 @@ pub enum Event {
         node: i64,
         running: Vec<Attempt>,
     },
-    Complete {
-        job: i64,
-        attempt: i64,
-        #[serde(flatten)]
-        report: Report,
-    },
-    Fail {
-        job: i64,
-        attempt: i64,
-        why: String,
-        lost: bool,
-        #[serde(flatten)]
-        measured: Measured,
-    },
     Fill {
         facts: Facts,
     },
+    #[serde(untagged)]
+    End(Ended),
 }
 
 #[derive(Serialize)]
 pub struct Wish {
-    pub given: Vec<Option<u64>>,
-    pub least: Vector,
-    pub learned: Vector,
-    pub each: Vector,
+    pub given: Needs,
+    pub least: Amounts,
+    pub learned: Amounts,
+    pub each: Amounts,
     pub only: Option<Vec<i64>>,
 }
 
@@ -195,7 +179,6 @@ pub struct Decision {
     pub told: Option<Told>,
 }
 
-/// What the kernel says about a `fill`.
 #[derive(Clone, Default, Deserialize)]
 pub struct Told {
     pub waiting: Vec<(i64, Why)>,

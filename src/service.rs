@@ -23,7 +23,6 @@ pub fn running_units(patterns: &[String]) -> Res<Vec<String>> {
     Ok(names.map(String::from).collect())
 }
 
-/// Does nothing when systemd did not start this program.
 pub fn tell_systemd(message: &str) -> Res<()> {
     if let Ok(socket) = std::env::var("NOTIFY_SOCKET") {
         UnixDatagram::unbound()?.send_to(message.as_bytes(), socket)?;

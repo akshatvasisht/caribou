@@ -16,12 +16,12 @@ mod wire;
 mod worker;
 
 use protocol::{
-    Amounts, Ask, Cancel, Delivered, Follow, Followed, Forget, Job, Machine, Needs, Status, Submit,
+    Amounts, Cancel, Delivered, Follow, Followed, Forget, Job, Machine, Needs, Status, Submit,
     Submitted,
 };
 use std::ffi::OsString;
 use std::io::Write;
-use wire::{NOT_THE_COMMAND, Res, Settings, call};
+use wire::{NOT_THE_COMMAND, Res, Settings, call, insist};
 
 const USAGE: &str = "usage:
   caribou run [--cores N] [--ram-mb N] [--vram-mb N] [--in PATH] [--out PATH] [--resume PATH]
@@ -46,21 +46,6 @@ fn job_id(text: Option<&String>) -> Res<i64> {
         .ok_or("expected a job number".into())
 }
 
-/// Asks again until there is an answer, so the request must be safe to repeat.
-fn insist<A: Ask>(settings: &Settings, request: &A) -> Res<A::Reply> {
-    let mut told = false;
-    loop {
-        match call(settings, request) {
-            Err(e) if e.is::<std::io::Error>() => {
-                wire::say_once(&mut told, &format!("no answer yet, still trying: {e}"));
-                std::thread::sleep(settings.pause());
-            }
-            done => return done,
-        }
-    }
-}
-
-/// Gives the job's number and its key.
 fn submit(settings: &Settings, args: &[String]) -> Res<(i64, String)> {
     let split = args.iter().position(|a| a == "--").ok_or(USAGE)?;
     let mut needs = Needs::default();
@@ -102,7 +87,7 @@ fn submit(settings: &Settings, args: &[String]) -> Res<(i64, String)> {
         source,
         on: machine,
     };
-    let Submitted { job } = insist(settings, &request)?;
+    let Submitted { job } = insist(settings, || call(settings, &request))?;
     Ok((job, request.request))
 }
 
@@ -127,7 +112,7 @@ fn bring_back(settings: &Settings, job: &Job) -> Res<()> {
         top = code::top(&here)?;
     }
     let brought = code::bring_back(settings, &top, commit, source)?;
-    insist(settings, &Delivered { job: job.job })?;
+    insist(settings, || call(settings, &Delivered { job: job.job }))?;
     for path in brought {
         eprintln!("caribou: brought back {}", top.join(path).display());
     }
@@ -143,7 +128,7 @@ fn attach(settings: &Settings, id: i64, key: Option<String>) -> Res<i32> {
         state: None,
     };
     loop {
-        let Some(Followed { job, at, text }) = insist(settings, &seen)? else {
+        let Some(Followed { job, at, text }) = insist(settings, || call(settings, &seen))? else {
             continue;
         };
         if seen.attempt.is_some() && job.attempt != seen.attempt {

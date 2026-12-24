@@ -328,7 +328,8 @@ impl Pool {
     /// Joins as a machine that only exists in messages.
     fn pretend(&self, worker: usize, cores: u32) {
         let capacity = json!({"cores": cores, "ram_mb": 8000, "local": cores});
-        self.tell("join", worker, json!({"joins": 0, "capacity": capacity}));
+        let join = json!({"joins": 0, "mode": "up", "capacity": capacity});
+        self.tell("join", worker, join);
     }
     fn beat(&self, worker: usize, running: Value) -> Value {
         self.tell(
@@ -346,8 +347,9 @@ impl Pool {
         );
     }
     fn finish(&self, worker: usize, job: i64, exit: u32, run_ms: u32) {
-        let report = json!({"job": job, "attempt": 0, "exit": exit, "run_ms": run_ms});
-        assert_eq!(self.tell("complete", worker, report)["accepted"], true);
+        let report =
+            json!({"type": "complete", "job": job, "attempt": 0, "exit": exit, "run_ms": run_ms});
+        assert_eq!(self.tell("ended", worker, report)["accepted"], true);
     }
     /// Sends saved progress that should have five bytes.
     fn save(&self, worker: usize, job: i64, sent: &str) -> String {
@@ -460,7 +462,7 @@ fn assert_history_gives_saved_state(pool: &Pool) {
         .unwrap();
     let mut input = kernel.stdin.take().unwrap();
     let mut output = BufReader::new(kernel.stdout.take().unwrap()).lines();
-    let mut state = Value::Null;
+    let mut state = json!({"nodes": [], "queue": [], "alloc": [], "next": 0, "clock": 0});
     let events = "SELECT json_object('now', now, 'event', json(event)) FROM events
         WHERE id <= (SELECT last_event FROM state) ORDER BY id";
     let mut query = db.prepare(events).unwrap();
@@ -1561,8 +1563,8 @@ fn a_repeated_command_books_what_it_used() {
     let booked = |args: &[&str], peak: i64, cpu: i64| {
         let job = pool.submit(args);
         let booked = pool.beat(0, json!([]))["jobs"][0]["booked"].clone();
-        let report = json!({"job": job, "attempt": 0, "exit": 0, "run_ms": 1000, "peak_mb": peak, "cpu_ms": cpu});
-        pool.tell("complete", 0, report);
+        let report = json!({"type": "complete", "job": job, "attempt": 0, "exit": 0, "run_ms": 1000, "peak_mb": peak, "cpu_ms": cpu});
+        pool.tell("ended", 0, report);
         (
             booked["cores"].as_u64().unwrap(),
             booked["ram_mb"].as_u64().unwrap(),
@@ -1579,16 +1581,16 @@ fn a_repeated_command_books_what_it_used() {
     assert_eq!(booked(&a, 10, 100), (1, 64), "old runs no longer count");
     let quick = pool.submit(&["--", "d"]);
     pool.beat(0, json!([]));
-    let report =
-        json!({"job": quick, "attempt": 0, "exit": 0, "run_ms": 0, "peak_mb": 1, "cpu_ms": 0});
-    pool.tell("complete", 0, report);
+    let report = json!({"type": "complete", "job": quick, "attempt": 0, "exit": 0, "run_ms": 0, "peak_mb": 1, "cpu_ms": 0});
+    pool.tell("ended", 0, report);
     assert_eq!(booked(&["--", "d"], 10, 100), (1, 64), "no time at all");
     booked(&["--", "c"], i64::MAX, i64::MAX);
     let most = booked(&["--", "c"], 10, 100);
     assert_eq!(most, (4, 8000), "a report that cannot be true");
 
     let larger = json!({"cores": 1, "ram_mb": 90000, "local": 1});
-    pool.tell("join", 1, json!({"joins": 0, "capacity": larger}));
+    let join = json!({"joins": 0, "mode": "up", "capacity": larger});
+    pool.tell("join", 1, join);
     pool.tell("news", 0, json!({"paths": {"/data": true}}));
     let reads = ["--in", "/data", "--", "a"];
     booked(&reads, 7000, 100);
@@ -1799,14 +1801,15 @@ fn a_report_about_another_machines_job_is_ignored() {
     let job = pool.submit(&["--on", &pool.name(0), "--", "true"]);
     let tell = |what: &str, worker: usize| {
         let text = format!("from {worker}");
-        let message = json!({"job": job, "attempt": 0, "exit": 0, "at": 0, "text": text});
+        let message =
+            json!({"type": "complete", "job": job, "attempt": 0, "exit": 0, "at": 0, "text": text});
         pool.tell(what, worker, message);
         pool.status(job)
     };
     assert!(!tell("output", 1).contains("from 1"));
-    assert!(tell("complete", 1).contains("placed on"));
+    assert!(tell("ended", 1).contains("placed on"));
     assert!(tell("output", 0).contains("from 0"));
-    assert!(tell("complete", 0).contains("completed"));
+    assert!(tell("ended", 0).contains("completed"));
 }
 
 #[test]
@@ -1847,7 +1850,7 @@ fn a_silent_machine_loses_its_job_when_its_lease_ends() {
     assert!(pool.is(0, "suspect"));
     assert!(forget());
     assert!(!forget(), "it is gone");
-    assert_eq!(pool.beat(0, json!([]))["join"], true);
+    assert_eq!(pool.beat(0, json!([])), Value::Null);
 }
 
 #[test]
@@ -1890,7 +1893,8 @@ fn a_job_that_failed_on_one_machine_goes_to_another() {
     }
     for job in jobs {
         let why = "could not start";
-        pool.tell("fail", 0, json!({"job": job, "attempt": 0, "why": why}));
+        let failed = json!({"type": "fail", "job": job, "attempt": 0, "why": why, "lost": false});
+        pool.tell("ended", 0, failed);
         assert_eq!(pool.placed(job), Some(1));
     }
     assert!(pool.run(&["status"]).1.contains("avoided"));
@@ -1924,8 +1928,8 @@ fn code_that_went_wrong_on_one_machine_is_tried_on_another() {
         let job = pool.send(&submit)["job"].as_i64().unwrap();
         assert_eq!(pool.send(&submit)["job"], job, "sent twice, run twice");
         let worker = pool.placed(job).unwrap();
-        let report = json!({"job": job, "attempt": 0, "exit": exit});
-        pool.tell("complete", worker, report);
+        let report = json!({"type": "complete", "job": job, "attempt": 0, "exit": exit});
+        pool.tell("ended", worker, report);
         worker
     };
     for tree in ["a", "b", "c"] {
@@ -2055,7 +2059,7 @@ impl Script {
             jobs: json!({"jobs": []}).into(),
         };
         let config = json!({"workerLease": LEASE.as_millis() as u64, "coordinatorLease": 1000000,
-            "stopTime": 1000, "heartbeat": 300, "kinds": []});
+            "stopTime": 1000, "heartbeat": 300});
         script.answer("join", |_| json!({"config": config}));
         assert!(starting.wait().unwrap().success());
         script
@@ -2082,7 +2086,7 @@ impl Script {
                 asked if asked == kind => reply(&request),
                 "news" => continue,
                 "renew" => self.jobs.borrow().clone(),
-                _ => json!({"accepted": true}),
+                _ => json!({"accepted": true, "later": false}),
             };
             if !answer.is_null() {
                 let _ = stream.write_all(format!("{answer}\n").as_bytes());
@@ -2161,8 +2165,8 @@ fn a_silent_coordinator_delays_a_stop_by_one_request_at_most() {
 fn a_worker_never_repeats_an_attempt_and_reports_until_it_is_heard() {
     let script = Script::start();
     let job = script.give(&["true"]);
-    let unheard = script.answer("complete", |_| Value::Null);
-    let first = script.answer("complete", |_| json!({"accepted": true}));
+    let unheard = script.answer("ended", |_| Value::Null);
+    let first = script.answer("ended", |_| json!({"accepted": true}));
     assert_eq!(unheard, first);
     for _ in 0..4 {
         let beat = script.answer("renew", |_| job.clone());
@@ -2176,7 +2180,7 @@ fn a_refused_report_does_not_stop_heartbeats() {
     let script = Script::start();
     let jobs = script.give(&["true", "sleep 600"]);
     for _ in 0..3 {
-        let report = script.answer("complete", |_| json!({"error": "broken on purpose"}));
+        let report = script.answer("ended", |_| json!({"error": "broken on purpose"}));
         assert_eq!(report["job"], 1);
         let beat = script.answer("renew", |_| jobs.clone());
         assert_eq!(beat["running"], json!([[2, 0], [1, 0]]), "its lease ends");

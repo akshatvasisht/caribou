@@ -48,16 +48,7 @@ impl Progress {
     }
 
     pub fn restore(&self) -> Res<bool> {
-        let mut told = false;
-        let found = loop {
-            match self.receive() {
-                Err(e) if e.is::<Error>() => {
-                    wire::say_once(&mut told, &format!("waiting for saved progress: {e}"));
-                    std::thread::sleep(self.settings.pause());
-                }
-                done => break done?,
-            }
-        };
+        let found = wire::insist(&self.settings, || self.receive())?;
         if found {
             self.clear()?;
             self.tar(&["--extract"], &[])?;
@@ -190,7 +181,7 @@ impl Shelf {
             Answer::refusal(&why).send(input.get_ref())?;
             return Err(e);
         }
-        wire::write_reply(input.get_ref(), &Done {})?;
+        wire::write(input.get_ref(), &Done {})?;
         input.get_ref().set_read_timeout(Some(STALLED))?;
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
         let part = self.folder.join(format!("{job}.{}.part", now.as_nanos()));
@@ -206,11 +197,11 @@ impl Shelf {
 
     pub fn send(&self, load: &Load, stream: &TcpStream) -> Res<()> {
         let Ok(file) = File::open(self.file(load.job)) else {
-            return wire::write_reply(stream, &Loaded { bytes: None });
+            return wire::write(stream, &Loaded { bytes: None });
         };
         stream.set_write_timeout(Some(STALLED))?;
         let bytes = file.metadata()?.len();
-        wire::write_reply(stream, &Loaded { bytes: Some(bytes) })?;
+        wire::write(stream, &Loaded { bytes: Some(bytes) })?;
         copy_all(file, stream, bytes)
     }
 

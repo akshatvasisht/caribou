@@ -11,10 +11,8 @@ pub enum Access {
     Tailscale { owner: u64 },
 }
 
-pub enum Caller {
-    User(u32),
-    Device(Device),
-}
+/// Why the caller is refused, or the one name its worker may have. A caller on this machine may use any.
+type Caller = Result<Option<String>, &'static str>;
 
 #[derive(Deserialize)]
 struct Status {
@@ -42,7 +40,7 @@ struct WhoIs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-pub struct Device {
+struct Device {
     name: String,
     user: u64,
     tags: Option<Vec<String>>,
@@ -51,9 +49,13 @@ pub struct Device {
 }
 
 impl Device {
-    /// The name this machine's worker must have. A worker's name has no dashes, and no machine's has a `_`.
-    fn worker_name(&self) -> String {
-        self.name.split('.').next().unwrap_or("").replace('-', "_")
+    /// A worker's name has no dashes, and no machine's has a `_`.
+    fn worker_of(&self, owner: u64) -> Caller {
+        if self.user != owner || self.sharer != 0 || is_tagged(self.tags.as_ref()) {
+            return Err("this is not one of the owner's devices");
+        }
+        let name = self.name.split('.').next().unwrap_or("");
+        Ok(Some(name.replace('-', "_")))
     }
 }
 
@@ -80,7 +82,6 @@ fn as_listed(address: SocketAddr) -> String {
     format!("{}:{:04X}", words.collect::<String>(), address.port())
 }
 
-/// The user whose connection goes from one address to the other.
 fn user_of(list: &str, from: SocketAddr, to: SocketAddr) -> Option<u32> {
     let (from, to) = (as_listed(from), as_listed(to));
     list.lines().find_map(|line| {
@@ -127,41 +128,26 @@ impl Access {
     /// Fails when nothing can say who the caller is, which is not a refusal.
     pub fn look_up(&self, caller: SocketAddr, here: SocketAddr) -> Res<Caller> {
         match self {
-            Access::ThisMachine { .. } => {
+            Access::ThisMachine { owner } => {
                 let list = if caller.is_ipv4() { "tcp" } else { "tcp6" };
                 let list = std::fs::read_to_string(format!("/proc/net/{list}"))?;
                 let user = user_of(&list, caller, here).ok_or("the caller has gone")?;
-                Ok(Caller::User(user))
+                if user != *owner {
+                    return Ok(Err("this is another user"));
+                }
+                Ok(Ok(None))
             }
-            Access::Tailscale { .. } => {
+            Access::Tailscale { owner } => {
                 let WhoIs { node } = tailscale(&["whois", "--json", &caller.ip().to_string()])?;
-                Ok(Caller::Device(node))
+                Ok(node.worker_of(*owner))
             }
-        }
-    }
-
-    pub fn refusal(&self, caller: &Caller, worker: Option<&str>) -> Option<String> {
-        match (self, caller) {
-            (Access::ThisMachine { owner }, Caller::User(user)) if user == owner => None,
-            (Access::Tailscale { owner }, Caller::Device(device))
-                if device.user == *owner
-                    && device.sharer == 0
-                    && !is_tagged(device.tags.as_ref()) =>
-            {
-                let name = device.worker_name();
-                worker
-                    .is_some_and(|worker| worker != name)
-                    .then(|| format!("the worker on this machine must be called {name}"))
-            }
-            (Access::ThisMachine { .. }, _) => Some("this is another user".into()),
-            (Access::Tailscale { .. }, _) => Some("this is not one of the owner's devices".into()),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Access, Caller, user_of};
+    use super::{Access, Device, user_of};
     use crate::wire::Res;
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::fs::MetadataExt;
@@ -174,9 +160,10 @@ mod tests {
             let caller = TcpStream::connect(listener.local_addr()?)?;
             let access = Access::on(listener.local_addr()?.ip())?;
             let seen = access.look_up(caller.local_addr()?, listener.local_addr()?)?;
-            assert!(matches!(seen, Caller::User(user) if user == me));
-            assert_eq!(access.refusal(&seen, None), None);
-            assert!(access.refusal(&Caller::User(me + 1), None).is_some());
+            assert_eq!(seen, Ok(None));
+            let other = Access::ThisMachine { owner: me + 1 };
+            let seen = other.look_up(caller.local_addr()?, listener.local_addr()?)?;
+            assert!(seen.is_err());
         }
         let list = "sl local_address rem_address st queue when retry uid
             0: 0100007F:9C40 0100007F:1D2A 01 0:0 0:0 0 1001 0 0";
@@ -188,7 +175,6 @@ mod tests {
 
     #[test]
     fn only_the_owners_own_devices_are_answered_and_each_for_itself() -> Res<()> {
-        let access = Access::Tailscale { owner: 7 };
         for (device, answered) in [
             (r#"{"Name": "my-pc.example.ts.net.", "User": 7}"#, true),
             (
@@ -205,14 +191,9 @@ mod tests {
                 false,
             ),
         ] {
-            let caller = Caller::Device(serde_json::from_str(device)?);
-            assert_eq!(
-                access.refusal(&caller, None).is_none(),
-                answered,
-                "{device}"
-            );
-            assert_eq!(access.refusal(&caller, Some("my_pc")).is_none(), answered);
-            assert!(access.refusal(&caller, Some("mypc")).is_some());
+            let worker = serde_json::from_str::<Device>(device)?.worker_of(7).ok();
+            let expected = answered.then(|| Some("my_pc".into()));
+            assert_eq!(worker, expected, "{device}");
         }
         Ok(())
     }

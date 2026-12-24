@@ -41,7 +41,6 @@ pub fn output(tool: &str, args: &[&str], limit: Duration) -> Res<Option<Output>>
     }))
 }
 
-/// What a program prints when it succeeds.
 pub fn ask(tool: &str, args: &[&str], limit: Duration) -> Res<Option<String>> {
     let Some(out) = output(tool, args, limit)? else {
         return Ok(None);

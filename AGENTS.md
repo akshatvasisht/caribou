@@ -110,8 +110,8 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
 
 ## Resources
 
-- Resource order is `Config.kinds`. `demand` is the job's total. `each` is the minimum on every machine that runs a
-  part. Every owned machine has `local` of 1 or more, and every job asks for 1.
+- `demand` is the job's total. `each` is the minimum on every machine that runs a part. Every owned machine has as much
+  `local` as cores, a rented one none, and every job asks for 1.
 
 ## Choosing where a job runs
 

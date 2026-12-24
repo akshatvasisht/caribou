@@ -16,8 +16,6 @@ macro_rules! requests {
         #[derive(Clone, Serialize, Deserialize)]
         #[serde(tag = "do", rename_all = "lowercase")]
         pub enum Request {
-            Complete(Ended),
-            Fail(Failed),
             $($kind($kind),)*
         }
         $(
@@ -44,6 +42,7 @@ requests! {
     News => Heard,
     Renew => InPool<Assigned>,
     Output => InPool<Stored>,
+    Ended => InPool<Accepted>,
     Save => Saved,
     Load => Loaded,
     Git => Done,
@@ -57,8 +56,7 @@ impl Request {
             | Request::Renew(Renew { worker, .. })
             | Request::Output(Output { worker, .. })
             | Request::Save(Save { worker, .. })
-            | Request::Complete(Ended { worker, .. })
-            | Request::Fail(Failed { worker, .. }) => Some(worker),
+            | Request::Ended(Ended { worker, .. }) => Some(worker),
             Request::Submit(_)
             | Request::Cancel(_)
             | Request::Status(_)
@@ -74,16 +72,11 @@ impl Request {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Done {}
 
-/// What a worker is answered. One that is not in the pool must join first.
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum InPool<T> {
-    No { join: bool },
-    Yes(T),
-}
+/// Nothing for a worker that is not in the pool, which must join first.
+pub type InPool<T> = Option<T>;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Amounts {
     pub cores: u64,
     pub ram_mb: u64,
@@ -100,7 +93,6 @@ pub struct Needs {
     pub paths: Vec<String>,
 }
 
-/// The code a job runs on, and where its results go.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Source {
     pub commit: String,
@@ -160,14 +152,7 @@ pub struct Join {
     pub worker: String,
     pub joins: i64,
     pub capacity: Amounts,
-    #[serde(default = "Mode::up")]
     pub mode: Mode,
-}
-
-impl Mode {
-    fn up() -> Mode {
-        Mode::Up
-    }
 }
 
 /// `Again` gives the number that the next join must have.
@@ -181,7 +166,6 @@ pub enum Joined {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
-    pub kinds: Vec<String>,
     pub worker_lease: u64,
     pub coordinator_lease: u64,
     pub stop_time: u64,
@@ -263,7 +247,6 @@ pub struct Output {
 
 #[derive(Serialize, Deserialize)]
 pub struct Stored {
-    #[serde(default)]
     pub later: bool,
 }
 
@@ -286,51 +269,32 @@ pub struct Measured {
     pub busy_percent: Option<u64>,
 }
 
+/// `Complete` is a command that ended by itself, whatever its exit code. `Fail` is any other end, and `lost`
+/// means that its machine was cut off, which is rarely the job's fault.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Outcome {
+    Complete(Report),
+    Fail {
+        why: String,
+        lost: bool,
+        #[serde(flatten)]
+        measured: Measured,
+    },
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Ended {
     pub worker: String,
     pub job: i64,
     pub attempt: i64,
     #[serde(flatten)]
-    pub report: Report,
-}
-
-/// An attempt that did not end by itself. `lost` means that its machine was cut off, which is rarely the job's fault.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Failed {
-    pub worker: String,
-    pub job: i64,
-    pub attempt: i64,
-    pub why: String,
-    #[serde(default)]
-    pub lost: bool,
-    #[serde(flatten)]
-    pub measured: Measured,
-}
-
-/// `Complete` is a command that ended by itself, whatever its exit code. `Fail` is any other end.
-#[derive(Clone)]
-pub enum Ending {
-    Complete(Ended),
-    Fail(Failed),
-}
-
-impl From<Ending> for Request {
-    fn from(ending: Ending) -> Request {
-        match ending {
-            Ending::Complete(ended) => Request::Complete(ended),
-            Ending::Fail(failed) => Request::Fail(failed),
-        }
-    }
+    pub outcome: Outcome,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct Accepted {
     pub accepted: bool,
-}
-
-impl Ask for Ending {
-    type Reply = InPool<Accepted>;
 }
 
 /// Held open until the worker's jobs are no longer the ones it has seen, or a job needs a path it has not

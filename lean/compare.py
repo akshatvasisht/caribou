@@ -10,6 +10,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SETTINGS = json.load(open(os.path.join(HERE, "..", "defaults.json")))
 SEEDS, JOBS, COMMANDS = 40, 250, 12
 POLICIES = "round-robin", "kernel"
+NOTHING = {"cores": 0, "ram_mb": 0, "vram_mb": 0, "local": 0}
 
 def make_jobs(seed, cores_of, load, slower, spread):
     r = random.Random(seed)
@@ -29,17 +30,18 @@ class Kernel:
         self.cores_of = cores_of
         exe = os.path.join(HERE, ".lake/build/bin/cariboukernel")
         self.process = subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        self.state = None
+        self.state = {"nodes": [], "queue": [], "alloc": [], "next": 0, "clock": 0}
         self.since = {}
         for n, cores in cores_of.items():
-            self.tell(0, {"type": "join", "node": {"id": n, "cap": [cores, JOBS, 0, JOBS], "mode": "up"}})
+            cap = {"cores": cores, "ram_mb": JOBS, "vram_mb": 0, "local": JOBS}
+            self.tell(0, {"type": "join", "node": {"id": n, "cap": cap, "mode": "up"}})
     def stop(self):
         self.process.stdin.close()
         self.process.wait()
     def closed(self, now, who):
         self.since[who] = int(now * 1000)
     def tell(self, now, event):
-        for a in self.state["alloc"] if self.state else []:
+        for a in self.state["alloc"]:
             for part in a["parts"]:
                 part["deadline"] = int(now * 1000) + 1  # every machine has just sent a heartbeat
         line = json.dumps({"now": int(now * 1000), "state": self.state, "event": event})
@@ -102,8 +104,8 @@ def simulate(policy, jobs, slower, known={}):
             now = job["at"]
             waiting.append(job)
             policy.tell(now, {"type": "submit", "job": job["id"], "wish": {
-                "given": [job["cores"], 1], "least": [0] * 4, "learned": [0] * 4,
-                "each": [0, 0, 0, 1], "only": None}})
+                "given": {"cores": job["cores"], "ram_mb": 1}, "least": NOTHING, "learned": NOTHING,
+                "each": {**NOTHING, "local": 1}, "only": None}})
         chosen = policy.place(now, waiting, running, runs)
         for job in [j for j in waiting if j["id"] in chosen]:
             waiting.remove(job)

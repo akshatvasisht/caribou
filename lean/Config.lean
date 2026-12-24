@@ -10,8 +10,7 @@ setting is in `defaults.json`.
 
 namespace Config
 
-/-- Resource kinds, in the order every resource vector uses. `local` is 1 or more on owned machines
-and 0 on rented ones. -/
+/-- `local` is 1 or more on owned machines and 0 on rented ones. -/
 def kinds : List String := ["cores", "ram_mb", "vram_mb", "local"]
 
 abbrev Kind := Fin kinds.length

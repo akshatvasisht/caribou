@@ -6,31 +6,29 @@ import Order
 # The kernel as a program
 
 One JSON object per line in, one per line out. It keeps no state of its own. The caller stores the
-returned state durably before acting on it, and passes it back next time. Every request format is in
-`examples.jsonl`.
+returned state durably before acting on it, and passes it back next time.
 -/
 
 open Lean Caribou Config
 
 abbrev R := Res Kind
 
-instance : ToJson R := ⟨fun r => toJson (List.ofFn r)⟩
+variable {α : Type}
+def get [FromJson α] (j : Json) (k : String) : Except String α := j.getObjValAs? α k
+
+instance : ToJson R := ⟨fun r => .mkObj (List.ofFn fun i : Kind => (kinds[i], toJson (r i)))⟩
 instance : FromJson R := ⟨fun j => do
-  let l : List Nat ← fromJson? j
-  if h : l.length = kinds.length then return fun i => l[i.val]'(by rw [h]; exact i.isLt)
-  else throw s!"expected {kinds.length} resource values: {kinds}"⟩
+  let amounts ← Vector.ofFnM fun i : Kind => get j kinds[i]
+  return (amounts[·])⟩
 
 deriving instance ToJson, FromJson for Mode
 deriving instance FromJson for Failure, Ask, Going, Seen
-
-variable {α : Type}
-def get [FromJson α] (j : Json) (k : String) : Except String α := j.getObjValAs? α k
 
 instance : ToJson (Spec Kind) := ⟨fun s => .mkObj
   [("id", toJson s.id), ("demand", toJson s.demand), ("each", toJson s.each),
    ("attempts", toJson s.attempts)]⟩
 instance : FromJson (Spec Kind) := ⟨fun j => do
-  return ⟨← get j "id", ← get j "demand", ← get j "each", (get j "attempts").toOption.getD 0⟩⟩
+  return ⟨← get j "id", ← get j "demand", ← get j "each", ← get j "attempts"⟩⟩
 
 instance : ToJson (Node Kind) := ⟨fun n => .mkObj
   [("id", toJson n.id), ("cap", toJson n.cap), ("mode", toJson n.mode)]⟩
@@ -47,8 +45,9 @@ instance : ToJson (Alloc Kind) := ⟨fun a => .mkObj
 instance : FromJson (Alloc Kind) := ⟨fun j => do return ⟨← get j "spec", ← get j "parts"⟩⟩
 
 instance : FromJson (Wish Kind) := ⟨fun j => do
-  let given : List (Option Nat) ← get j "given"
-  return ⟨fun i => given.getD i none, ← get j "least", ← get j "learned", ← get j "each", ← get j "only"⟩⟩
+  let given ← j.getObjVal? "given"
+  let given : Vector (Option Nat) _ ← Vector.ofFnM fun i : Kind => fromJson? (given.getObjValD kinds[i])
+  return ⟨(given[·]), ← get j "least", ← get j "learned", ← get j "each", ← get j "only"⟩⟩
 
 instance : ToJson (State Kind) := ⟨fun s => .mkObj
   [("nodes", toJson s.nodes), ("queue", toJson s.queue), ("alloc", toJson s.alloc),
@@ -89,7 +88,6 @@ def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind ×
   | "join" => run (.join (← get j "node"))
   | "leave" => run (.leave (← get j "node"))
   | "renew" => run (.renew (← get j "node") (← get j "running"))
-  | "place" => run (.place (← get j "job") (← get j "split"))
   | "complete" => run (.complete (← get j "job") (← get j "attempt"))
   | "fail" => run (.fail (← get j "job") (← get j "attempt"))
   | "fill" =>
@@ -108,12 +106,9 @@ def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind ×
 
 def handle (j : Json) : Except String Json := do
   if let .ok _ := j.getObjVal? "config" then
-    return .mkObj [("kinds", toJson kinds), ("workerLease", toJson workerLease),
-      ("coordinatorLease", toJson coordinatorLease), ("stopTime", toJson stopTime),
-      ("heartbeat", toJson heartbeat)]
-  let before : State Kind ← match j.getObjVal? "state" with
-    | .ok .null | .error _ => pure .empty
-    | .ok v => fromJson? v
+    return .mkObj [("workerLease", toJson workerLease), ("coordinatorLease", toJson coordinatorLease),
+      ("stopTime", toJson stopTime), ("heartbeat", toJson heartbeat)]
+  let before : State Kind ← get j "state"
   let (now, told) ← apply (← get j "now") before (← j.getObjVal? "event")
   let closed := before.ids.filter (!now.ids.contains ·)
   return .mkObj ([("state", toJson now), ("closed", toJson closed)] ++ told)

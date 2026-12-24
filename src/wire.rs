@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -135,6 +135,10 @@ impl Settings {
         }
         Ok(settings)
     }
+    pub fn address(&self) -> Res<SocketAddr> {
+        let mut found = self.listen.to_socket_addrs()?;
+        Ok(found.next().ok_or("bad listen address")?)
+    }
     pub fn pause(&self) -> Duration {
         Duration::from_millis(SECOND_MS / self.time_scale)
     }
@@ -212,7 +216,7 @@ fn read_message(input: &mut impl BufRead) -> Res<Value> {
     Ok(serde_json::from_str(&line)?)
 }
 
-fn write_line(mut stream: &TcpStream, message: &impl Serialize) -> Res<()> {
+pub fn write(mut stream: &TcpStream, message: &impl Serialize) -> Res<()> {
     let line = serde_json::to_string(message)? + "\n";
     Ok(stream.write_all(line.as_bytes())?)
 }
@@ -220,11 +224,7 @@ fn write_line(mut stream: &TcpStream, message: &impl Serialize) -> Res<()> {
 pub fn write_request(stream: &TcpStream, request: &Request) -> Res<()> {
     let mut message = serde_json::to_value(request)?;
     message["version"] = version();
-    write_line(stream, &message)
-}
-
-pub fn write_reply(stream: &TcpStream, reply: &impl Serialize) -> Res<()> {
-    write_line(stream, reply)
+    write(stream, &message)
 }
 
 /// Made by `reply` or `refusal` alone, so that a reply always fits its request.
@@ -238,17 +238,13 @@ impl Answer {
         Answer(serde_json::json!({ "error": why }))
     }
     pub fn send(&self, stream: &TcpStream) -> Res<()> {
-        write_line(stream, &self.0)
+        write(stream, &self.0)
     }
 }
 
 pub fn connect(settings: &Settings) -> Res<TcpStream> {
-    let listen = &settings.listen;
-    let address = listen
-        .to_socket_addrs()?
-        .next()
-        .ok_or("bad listen address")?;
-    let failed = |e: &dyn std::fmt::Display| Error::other(format!("coordinator at {listen}: {e}"));
+    let address = settings.address()?;
+    let failed = |e: &dyn std::fmt::Display| Error::other(format!("coordinator at {address}: {e}"));
     let stream = TcpStream::connect_timeout(&address, TIMEOUT).map_err(|e| failed(&e))?;
     Access::check_coordinator(&stream).map_err(|e| failed(&e))?;
     stream.set_read_timeout(Some(TIMEOUT))?;
@@ -268,6 +264,20 @@ pub fn call<A: Ask>(settings: &Settings, ask: &A) -> Res<A::Reply> {
     }
     write_request(&stream, &request)?;
     read_reply(&mut BufReader::new(&stream))
+}
+
+/// Asks until there is an answer, so the request must be safe to repeat.
+pub fn insist<T>(settings: &Settings, ask: impl Fn() -> Res<T>) -> Res<T> {
+    let mut told = false;
+    loop {
+        match ask() {
+            Err(e) if e.is::<Error>() => {
+                say_once(&mut told, &format!("no answer yet, still trying: {e}"));
+                std::thread::sleep(settings.pause());
+            }
+            done => return done,
+        }
+    }
 }
 
 pub fn read_reply<T: DeserializeOwned>(input: &mut impl BufRead) -> Res<T> {

@@ -3,15 +3,15 @@ use crate::code;
 use crate::database;
 use crate::folder;
 use crate::kernel::{
-    Alloc, Event, Facts, Failure, Going, Kernel, Node, Part, Seen, Shut, State, Told, Vector,
-    Waiting, Why, Wish,
+    Alloc, Event, Facts, Failure, Going, Kernel, Node, Seen, Shut, State, Told, Waiting, Why, Wish,
 };
 use crate::machine;
 use crate::progress::Shelf;
 use crate::protocol::{
-    Accepted, Amounts, Assigned, Attempt, Cancel, Cancelled, Config, Delivered, Done, Ending,
+    Accepted, Amounts, Assigned, Attempt, Cancel, Cancelled, Config, Delivered, Done, Ended,
     Follow, Followed, Forget, Git, Heard, InPool, Job, Join, Joined, Machine, Measured, Mode, News,
-    Order, Output, Renew, Request, Save, Saved, Shown, Status, Stored, Submit, Submitted, Usage,
+    Order, Outcome, Output, Renew, Request, Save, Saved, Shown, Status, Stored, Submit, Submitted,
+    Usage,
 };
 use crate::service::{self, still_alive, tell_systemd};
 use crate::tool;
@@ -22,7 +22,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,12 +66,14 @@ const LOST: (&str, Option<&str>) = ("its machine was lost", Some("lost"));
 
 fn how_it_ended(event: &Event) -> (&str, Option<&str>) {
     match event {
-        Event::Complete { report, .. } if report.out_of_memory => ("out of memory", Some("job")),
-        Event::Complete { report, .. } if report.exit == Some(0) => ("completed", Some("job")),
-        Event::Complete { .. } => ("failed", Some("job")),
+        Event::End(Ended { outcome, .. }) => match outcome {
+            Outcome::Complete(report) if report.out_of_memory => ("out of memory", Some("job")),
+            Outcome::Complete(report) if report.exit == Some(0) => ("completed", Some("job")),
+            Outcome::Complete(_) => ("failed", Some("job")),
+            Outcome::Fail { why, lost, .. } => (why, Some(if *lost { "lost" } else { "unknown" })),
+        },
         Event::Fill { .. } => ("gave up", None),
         Event::Cancel { .. } => ("cancelled", None),
-        Event::Fail { why, lost, .. } => (why, Some(if *lost { "lost" } else { "unknown" })),
         Event::Join { node } if node.mode == Mode::OwnerBusy => {
             ("its machine's owner came back or stopped it", None)
         }
@@ -83,9 +85,7 @@ fn how_it_ended(event: &Event) -> (&str, Option<&str>) {
 fn ended_by(event: &Event, ended: &Alloc) -> bool {
     match event {
         Event::Join { node } => node.id == ended.node(),
-        Event::Cancel { job } | Event::Complete { job, .. } | Event::Fail { job, .. } => {
-            *job == ended.spec.id
-        }
+        Event::Cancel { job } | Event::End(Ended { job, .. }) => *job == ended.spec.id,
         _ => false,
     }
 }
@@ -115,8 +115,10 @@ fn save_attempt(tx: &Transaction, now: u64, ended: &Alloc, event: &Event) -> Res
     let named = ended_by(event, ended);
     let (outcome, fault) = if named { how_it_ended(event) } else { LOST };
     let (exit, measured) = match event {
-        Event::Complete { report, .. } if named => (report.exit, report.measured),
-        Event::Fail { measured, .. } if named => (None, *measured),
+        Event::End(ended) if named => match &ended.outcome {
+            Outcome::Complete(report) => (report.exit, report.measured),
+            Outcome::Fail { measured, .. } => (None, *measured),
+        },
         _ => (None, Measured::default()),
     };
     let (job, attempt) = ended.attempt();
@@ -137,16 +139,6 @@ fn save_attempt(tx: &Transaction, now: u64, ended: &Alloc, event: &Event) -> Res
         ],
     )?;
     Ok(())
-}
-
-fn amounts(kind: &str, from: &Amounts) -> u64 {
-    match kind {
-        "cores" => from.cores,
-        "ram_mb" => from.ram_mb,
-        "vram_mb" => from.vram_mb,
-        "local" => from.local,
-        _ => 0,
-    }
 }
 
 impl Coordinator {
@@ -180,7 +172,7 @@ impl Coordinator {
         shelf.tidy(&open)?;
         let mut kernel = Kernel::new(settings.kernel.clone());
         let config = kernel.config()?;
-        let mut c = Coordinator {
+        let c = Coordinator {
             _alone: alone,
             db,
             data,
@@ -201,7 +193,7 @@ impl Coordinator {
             cannot_place: String::new(),
         };
         c.clock()?;
-        c.look_at_disk()?;
+        c.look_at_disk();
         Ok(c)
     }
 
@@ -251,10 +243,13 @@ impl Coordinator {
                 params![id, now as i64, outcome],
             )?;
         }
-        if let (Event::Complete { job, report, .. }, true) = (event, changed) {
+        if let Event::End(ended) = event
+            && let Outcome::Complete(report) = &ended.outcome
+            && changed
+        {
             tx.execute(
                 "UPDATE jobs SET result = ?2 WHERE id = ?1",
-                params![job, report.result],
+                params![ended.job, report.result],
             )?;
         }
         let still: HashSet<Attempt> = next.alloc.iter().map(Alloc::attempt).collect();
@@ -282,16 +277,16 @@ impl Coordinator {
         Duration::from_millis(self.config.heartbeat / self.scale)
     }
 
-    fn look_at_disk(&mut self) -> Res<()> {
-        let measured = machine::disk_free_mb(&self.data).inspect_err(|e| {
-            println!("disk not measured: {e}");
-        });
-        let free = measured.unwrap_or(u64::MAX);
-        let full = free < self.settings.disk_reserve_mb;
-        if full != self.disk_full.swap(full, Ordering::Relaxed) {
-            println!("{free} MB of disk is free");
+    fn look_at_disk(&self) {
+        match machine::disk_free_mb(&self.data) {
+            Err(e) => println!("disk not measured: {e}"),
+            Ok(free) => {
+                let full = free < self.settings.disk_reserve_mb;
+                if full != self.disk_full.swap(full, Ordering::Relaxed) {
+                    println!("{free} MB of disk is free");
+                }
+            }
         }
-        Ok(())
     }
 
     fn notes(&self) -> Res<Vec<String>> {
@@ -318,7 +313,7 @@ impl Coordinator {
     }
 
     fn tick(&mut self) -> Res<()> {
-        self.look_at_disk()?;
+        self.look_at_disk();
         self.settle()
     }
 
@@ -383,7 +378,6 @@ impl Coordinator {
         })
     }
 
-    /// The machines a job may use, if not all: the one it names, and those that have every path it needs.
     fn may_use(&self, named: Option<i64>, paths: &[String]) -> Option<Vec<i64>> {
         if named.is_none() && paths.is_empty() {
             return None;
@@ -412,7 +406,6 @@ impl Coordinator {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Machines where the same code and command exited with an error and never finished well.
     fn erred(&self, job: i64) -> Res<Vec<i64>> {
         let mut query = self.db.prepare(
             "SELECT attempts.machine FROM jobs AS this JOIN jobs AS other
@@ -491,7 +484,6 @@ impl Coordinator {
         Ok((used, Some(ran_on).filter(|ids| !ids.is_empty())))
     }
 
-    /// Every path that an open job needs.
     fn look_for(&self) -> Res<Vec<String>> {
         let mut query = self.db.prepare(
             "SELECT DISTINCT value FROM jobs, json_each(paths) WHERE closed IS NULL ORDER BY value",
@@ -512,24 +504,6 @@ impl Coordinator {
         Ok(())
     }
 
-    fn vector(&self, from: &Amounts) -> Vector {
-        let kinds = self.config.kinds.iter();
-        kinds.map(|kind| amounts(kind, from)).collect()
-    }
-
-    fn amounts(&self, from: &Vector) -> Amounts {
-        let of = |name: &str| {
-            let place = self.config.kinds.iter().position(|kind| kind == name);
-            place.and_then(|i| from.get(i)).copied().unwrap_or(0)
-        };
-        Amounts {
-            cores: of("cores"),
-            ram_mb: of("ram_mb"),
-            vram_mb: of("vram_mb"),
-            local: of("local"),
-        }
-    }
-
     fn node(&self, name: &str) -> Res<Option<i64>> {
         let id = "SELECT id FROM nodes WHERE name = ?1";
         Ok(self.db.query_row(id, [name], |r| r.get(0)).optional()?)
@@ -539,22 +513,20 @@ impl Coordinator {
         self.state.nodes.iter().any(|n| n.id == node)
     }
 
-    fn on(&self, node: i64) -> impl Iterator<Item = (&Alloc, &Part)> {
-        self.state.alloc.iter().filter_map(move |alloc| {
-            let part = alloc.parts.iter().find(|p| p.node == node)?;
-            Some((alloc, part))
-        })
+    fn on(&self, node: Option<i64>) -> impl Iterator<Item = &Alloc> {
+        let placed = self.state.alloc.iter();
+        placed.filter(move |alloc| Some(alloc.node()) == node)
     }
 
-    fn has_now(&self, node: i64, attempt: Attempt) -> bool {
-        self.on(node).any(|(alloc, _)| alloc.attempt() == attempt)
+    fn has_now(&self, node: Option<i64>, attempt: Attempt) -> bool {
+        self.on(node).any(|alloc| alloc.attempt() == attempt)
     }
 
     fn has(&self, node: i64, attempt: Attempt) -> Res<bool> {
         let before = "SELECT EXISTS (SELECT 1 FROM attempts
             WHERE job = ?1 AND attempt = ?2 AND machine = ?3)";
         let ended = params![attempt.0, attempt.1, node];
-        Ok(self.has_now(node, attempt) || self.db.query_row(before, ended, |r| r.get(0))?)
+        Ok(self.has_now(Some(node), attempt) || self.db.query_row(before, ended, |r| r.get(0))?)
     }
 
     /// A join delayed by the network must not take back jobs the worker has started since.
@@ -566,7 +538,6 @@ impl Coordinator {
         Ok(counted == 1)
     }
 
-    /// The worker's machine, if it is in the pool.
     fn heard_from(&mut self, worker: &str) -> Res<Option<i64>> {
         let node = self.node(worker)?.filter(|id| self.in_pool(*id));
         if let Some(id) = node {
@@ -586,29 +557,10 @@ impl Coordinator {
             Request::Join(join) => Answer::reply::<Join>(self.join(&join)?),
             Request::Forget(forget) => Answer::reply::<Forget>(self.forget(&forget.machine)?),
             Request::Renew(renew) => Answer::reply::<Renew>(self.renew(renew)?),
-            Request::Complete(ended) => {
-                let attempt = (ended.job, ended.attempt);
-                let event = Event::Complete {
-                    job: ended.job,
-                    attempt: ended.attempt,
-                    report: ended.report,
-                };
-                Answer::reply::<Ending>(self.end(&ended.worker, attempt, &event)?)
-            }
-            Request::Fail(failed) => {
-                let attempt = (failed.job, failed.attempt);
-                let event = Event::Fail {
-                    job: failed.job,
-                    attempt: failed.attempt,
-                    why: failed.why,
-                    lost: failed.lost,
-                    measured: failed.measured,
-                };
-                Answer::reply::<Ending>(self.end(&failed.worker, attempt, &event)?)
-            }
+            Request::Ended(ended) => Answer::reply::<Ended>(self.end(ended)?),
             Request::Output(output) => Answer::reply::<Output>(self.output(&output)?),
             Request::Save(save) => {
-                let node = self.node(&save.worker)?.unwrap_or(0);
+                let node = self.node(&save.worker)?;
                 let saved = self.has_now(node, (save.job, save.attempt));
                 if saved {
                     self.shelf.keep(&save)?;
@@ -639,7 +591,7 @@ impl Coordinator {
         }
         let node = Node {
             id,
-            cap: self.vector(&join.capacity),
+            cap: join.capacity.clone(),
             mode: join.mode,
         };
         self.event(&Event::Join { node }, None)?;
@@ -669,7 +621,7 @@ impl Coordinator {
     fn renew(&mut self, renew: Renew) -> Res<InPool<Assigned>> {
         let node = self.heard_from(&renew.worker)?;
         let Some(node) = node.filter(|_| renew.lease == self.config.worker_lease) else {
-            return Ok(InPool::No { join: true });
+            return Ok(None);
         };
         let running = renew.running;
         self.event(&Event::Renew { node, running }, None)?;
@@ -678,24 +630,24 @@ impl Coordinator {
         }
         self.settle()?;
         let jobs = self.assigned(node)?;
-        Ok(InPool::Yes(Assigned { jobs }))
+        Ok(Some(Assigned { jobs }))
     }
 
-    fn end(&mut self, worker: &str, attempt: Attempt, event: &Event) -> Res<InPool<Accepted>> {
-        let Some(node) = self.heard_from(worker)? else {
-            return Ok(InPool::No { join: true });
+    fn end(&mut self, ended: Ended) -> Res<InPool<Accepted>> {
+        let Some(node) = self.heard_from(&ended.worker)? else {
+            return Ok(None);
         };
-        if !self.has(node, attempt)? {
-            return Ok(InPool::Yes(Accepted { accepted: false }));
+        if !self.has(node, (ended.job, ended.attempt))? {
+            return Ok(Some(Accepted { accepted: false }));
         }
-        let accepted = self.event(event, None)?;
+        let accepted = self.event(&Event::End(ended), None)?;
         self.settle()?;
-        Ok(InPool::Yes(Accepted { accepted }))
+        Ok(Some(Accepted { accepted }))
     }
 
     fn output(&mut self, output: &Output) -> Res<InPool<Stored>> {
         let Some(node) = self.heard_from(&output.worker)? else {
-            return Ok(InPool::No { join: true });
+            return Ok(None);
         };
         let ours = self.has(node, (output.job, output.attempt))?;
         let mut later = ours && self.disk_full.load(Ordering::Relaxed);
@@ -706,7 +658,7 @@ impl Coordinator {
             println!("output not saved: {e}");
             later = true;
         }
-        Ok(InPool::Yes(Stored { later }))
+        Ok(Some(Stored { later }))
     }
 
     fn settle(&mut self) -> Res<()> {
@@ -753,28 +705,21 @@ impl Coordinator {
                 return Err(format!("no machine is called {name:?}; there is {known}").into());
             }
         }
-        let needs = &submit.needs;
-        let given = self.config.kinds.iter().map(|kind| match kind.as_str() {
-            "cores" => needs.cores,
-            "ram_mb" => needs.ram_mb,
-            "vram_mb" => needs.vram_mb,
-            _ => None,
-        });
         let least = &self.settings.default_job;
         let (learned, ran_on) = self.used_before(submit)?;
         let wish = Wish {
-            given: given.collect(),
-            least: self.vector(&Amounts {
+            given: submit.needs.clone(),
+            least: Amounts {
                 cores: least.cores.get(),
                 ram_mb: least.ram_mb.get(),
                 vram_mb: least.vram_mb,
                 local: 0,
-            }),
-            learned: self.vector(&learned),
-            each: self.vector(&Amounts {
+            },
+            learned,
+            each: Amounts {
                 local: 1,
                 ..Amounts::default()
-            }),
+            },
             only: named.map(|id| vec![id]).or(ran_on),
         };
         self.event(&Event::Submit { job, wish }, Some((submit, named)))?;
@@ -784,7 +729,7 @@ impl Coordinator {
 
     fn assigned(&self, node: i64) -> Res<Vec<Order>> {
         let mut orders = Vec::new();
-        for (alloc, part) in self.on(node) {
+        for alloc in self.on(Some(node)) {
             let (job, attempt) = alloc.attempt();
             let (command, project, source): (String, String, Option<String>) = self.db.query_row(
                 "SELECT command, project, source FROM jobs WHERE id = ?1",
@@ -797,7 +742,7 @@ impl Coordinator {
                 command: serde_json::from_str(&command)?,
                 project,
                 source: source.map(|s| serde_json::from_str(&s)).transpose()?,
-                booked: self.amounts(&part.demand),
+                booked: alloc.parts[0].demand.clone(),
             });
         }
         Ok(orders)
@@ -814,12 +759,11 @@ impl Coordinator {
         Ok(file.write_all(&wire::text_to_bytes(&output.text))?)
     }
 
-    /// Nothing while there is no news, unless it has waited long enough.
     fn news(&self, request: &Request, waited: bool) -> Res<Option<Answer>> {
         match request {
             Request::News(news) => {
-                let node = self.node(&news.worker)?.unwrap_or(0);
-                let seen: Vec<Attempt> = self.on(node).map(|(alloc, _)| alloc.attempt()).collect();
+                let node = self.node(&news.worker)?;
+                let seen: Vec<Attempt> = self.on(node).map(Alloc::attempt).collect();
                 let look_for = self.look_for()?;
                 if !waited && news.seen.as_ref() == Some(&seen) && news.paths.keys().eq(&look_for) {
                     return Ok(None);
@@ -896,7 +840,7 @@ impl Coordinator {
             nodes.push(Machine {
                 name: self.name(id)?,
                 mode: mode.into(),
-                lends: self.amounts(&node.cap),
+                lends: node.cap.clone(),
                 resting: self.told.resting.contains(&id),
                 load: self.loads.get(&id).cloned(),
                 heard_seconds_ago: self.heard.get(&id).map(|t| t.elapsed().as_secs()),
@@ -1069,15 +1013,19 @@ fn serve(
         .inspect_err(|e| {
             println!("a caller got no answer: {e}");
         })?;
-    if let Some(why) = access.refusal(&caller, None) {
-        return Answer::refusal(&why).send(&stream);
-    }
+    let only_worker = match caller {
+        Ok(worker) => worker,
+        Err(why) => return Answer::refusal(why).send(&stream),
+    };
     let mut input = BufReader::new(stream.try_clone()?);
     let mut request = match wire::read_request(&mut input) {
         Ok(request) => request,
         Err(e) => return Answer::refusal(&format!("not understood: {e}")).send(&stream),
     };
-    if let Some(why) = access.refusal(&caller, request.worker()) {
+    if let (Some(name), Some(worker)) = (only_worker, request.worker())
+        && name != worker
+    {
+        let why = format!("the worker on this machine must be called {name}");
         return Answer::refusal(&why).send(&stream);
     }
     let mut part = None;
@@ -1140,7 +1088,7 @@ fn clock_was_set() -> bool {
 }
 
 pub fn start(settings: &Settings) -> Res<()> {
-    let port = settings.listen.rsplit(':').next().unwrap_or("");
+    let port = settings.address()?.port();
     let unit = format!("cariboucoordinator-{port}.service");
     let files = format!("--property=LimitNOFILE={OPEN_FILES}");
     service::start(settings, &unit, &["coordinator", "here"], &[&files])
@@ -1155,11 +1103,7 @@ pub fn run(settings: &Settings) -> Res<()> {
         );
         std::thread::sleep(settings.pause());
     }
-    let listen = &settings.listen;
-    let address = listen
-        .to_socket_addrs()?
-        .next()
-        .ok_or("bad listen address")?;
+    let address = settings.address()?;
     let access = Access::on(address.ip())?;
     let listener = TcpListener::bind(address)?;
     let mut coordinator = Coordinator::open(settings)?;
@@ -1179,7 +1123,7 @@ pub fn run(settings: &Settings) -> Res<()> {
     let mut ticked = Instant::now();
     let mut cleaned: Option<Instant> = None;
     let mut held: Vec<Held> = Vec::new();
-    println!("coordinator ready on {}", settings.listen);
+    println!("coordinator ready on {address}");
     tell_systemd("READY=1")?;
     loop {
         still_alive()?;

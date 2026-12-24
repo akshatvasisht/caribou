@@ -2,7 +2,7 @@ use crate::code;
 use crate::folder;
 use crate::machine::{disk_free_mb, gpu_answers, machine_time, measure};
 use crate::progress::Progress;
-use crate::protocol::{Measured, Order, Report};
+use crate::protocol::{Measured, Order, Outcome, Report};
 use crate::wire::{MB, NOT_THE_COMMAND, Res, Settings};
 use serde::{Deserialize, Serialize};
 use std::os::unix::process::ExitStatusExt;
@@ -53,7 +53,6 @@ impl Scope {
     }
 }
 
-/// What the worker leaves for the runner of one attempt.
 #[derive(Serialize, Deserialize)]
 pub struct Errand {
     pub order: Order,
@@ -63,27 +62,16 @@ pub struct Errand {
     pub kept: PathBuf,
 }
 
-/// What the runner leaves for the worker.
-#[derive(Serialize, Deserialize)]
-pub enum Outcome {
-    Finished(Report),
-    Failed {
-        why: String,
-        lost: bool,
-        measured: Measured,
-    },
-}
-
 impl Outcome {
-    pub fn failed(why: &str) -> Outcome {
-        Outcome::Failed {
+    pub fn failed(why: &str, measured: Measured) -> Outcome {
+        Outcome::Fail {
             why: why.into(),
             lost: false,
-            measured: Measured::default(),
+            measured,
         }
     }
     pub fn lost() -> Outcome {
-        Outcome::Failed {
+        Outcome::Fail {
             why: "its machine lost the coordinator".into(),
             lost: true,
             measured: Measured::default(),
@@ -91,13 +79,9 @@ impl Outcome {
     }
     fn of(report: Report) -> Outcome {
         if report.exit.is_none() && !report.out_of_memory {
-            return Outcome::Failed {
-                why: "killed".into(),
-                lost: false,
-                measured: report.measured,
-            };
+            return Outcome::failed("killed", report.measured);
         }
-        Outcome::Finished(report)
+        Outcome::Complete(report)
     }
 }
 
@@ -167,20 +151,20 @@ impl Runner {
         })
     }
 
-    fn set_up(&self) -> Res<Option<ExitStatus>> {
+    fn set_up(&self) -> Res<bool> {
         if self.errand.order.source.is_none() {
-            return Ok(None);
+            return Ok(true);
         }
         let script = match code::setup_script(&self.code) {
             Ok(script) => script,
             Err(e) => {
                 eprintln!("caribou: {e}");
-                return Ok(Some(ExitStatus::from_raw(NOT_THE_COMMAND << 8)));
+                return Ok(false);
             }
         };
         let ready = self.errand.copy.join("ready");
         if std::fs::read_to_string(&ready).is_ok_and(|done| done == script) {
-            return Ok(None);
+            return Ok(true);
         }
         code::start_afresh(&self.code)?;
         let status = self.command(&["sh", "-c", &script], &self.code)?;
@@ -188,10 +172,10 @@ impl Runner {
             eprintln!(
                 "caribou: the setup script in t3.json failed ({status}), so the command did not run"
             );
-            return Ok(Some(ExitStatus::from_raw(NOT_THE_COMMAND << 8)));
+            return Ok(false);
         }
         std::fs::write(ready, script)?;
-        Ok(None)
+        Ok(true)
     }
 
     fn save_results(&self) -> Res<Option<String>> {
@@ -245,10 +229,11 @@ impl Runner {
 
     fn blame_machine(&self, scope: &Scope, measured: Measured) -> Option<Outcome> {
         let gpu = self.errand.order.booked.vram_mb > 0;
-        let free = disk_free_mb(&self.errand.copy).unwrap_or(u64::MAX);
+        let reserve = self.settings.disk_reserve_mb;
+        let full = disk_free_mb(&self.errand.copy).is_ok_and(|free| free < reserve);
         let why = if scope.number("memory.events", "oom_kill") > 0 {
             "its machine ran out of memory"
-        } else if free < self.settings.disk_reserve_mb {
+        } else if full {
             "its machine's disk is nearly full"
         } else if gpu && !gpu_answers() {
             "its machine's GPU does not answer"
@@ -256,11 +241,7 @@ impl Runner {
             return None;
         };
         eprintln!("caribou: {why}, so this attempt does not count");
-        Some(Outcome::Failed {
-            why: why.into(),
-            lost: false,
-            measured,
-        })
+        Some(Outcome::failed(why, measured))
     }
 
     fn run(&self) -> Res<Outcome> {
@@ -276,13 +257,13 @@ impl Runner {
         let progress = self.progress();
         progress.as_ref().map_or(Ok(()), Progress::clear)?;
         self.fetch()?;
-        if let Some(status) = self.set_up()? {
+        if !self.set_up()? {
             let killed = scope.is_over_its_memory();
             if !killed && let Some(blame) = self.blame_machine(&scope, Measured::default()) {
                 return Ok(blame);
             }
             return Ok(Outcome::of(Report {
-                exit: exit_code(status),
+                exit: Some(NOT_THE_COMMAND.into()),
                 out_of_memory: self.note_memory(killed),
                 ..Report::default()
             }));

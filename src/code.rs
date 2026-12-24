@@ -443,7 +443,6 @@ pub fn send_results(settings: &Settings, folder: &Path, paths: &[&str]) -> Res<S
     Ok(commit)
 }
 
-/// Files here that differ from those in the index.
 fn changed(git: &Git, how: &[String]) -> Res<HashSet<PathBuf>> {
     let how: Vec<&str> = how.iter().map(String::as_str).collect();
     let found = git.bytes(&[&how[..], &["ls-files", "-z", "--modified"]].concat())?;
@@ -496,7 +495,6 @@ pub fn top(folder: &Path) -> Res<PathBuf> {
     Ok(top.into())
 }
 
-/// Says which of the paths were in the results.
 pub fn bring_back<'a>(
     settings: &Settings,
     top: &Path,
@@ -621,7 +619,6 @@ pub fn serve(store: &Path, service: &str, room: u64, input: BufReader<TcpStream>
     Ok(())
 }
 
-/// Empty if the project has none.
 pub fn setup_script(folder: &Path) -> Res<String> {
     let Ok(text) = std::fs::read_to_string(folder.join("t3.json")) else {
         return Ok(String::new());
@@ -631,7 +628,6 @@ pub fn setup_script(folder: &Path) -> Res<String> {
     Ok(setup.map_or(String::new(), |script| script.command))
 }
 
-/// Also deletes what Git ignores, such as packages.
 pub fn start_afresh(folder: &Path) -> Res<()> {
     at(folder).run(&["clean", "-ffdx", "--quiet"]).map(|_| ())
 }

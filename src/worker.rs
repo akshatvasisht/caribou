@@ -4,10 +4,10 @@ use crate::machine::{
     can_read, disk_free_mb, largest_gpu_mb, machine_time, memory_mb, owner_is_here,
 };
 use crate::protocol::{
-    Amounts, Ask, Assigned, Attempt, Config, Ended, Ending, Failed, Heard, InPool, Join, Joined,
-    Mode, News, Order, Output, Renew, Usage,
+    Amounts, Ask, Assigned, Attempt, Config, Ended, Heard, InPool, Join, Joined, Measured, Mode,
+    News, Order, Outcome, Output, Renew, Usage,
 };
-use crate::runner::{Errand, Outcome, Scope};
+use crate::runner::{Errand, Scope};
 use crate::service::{self, running_units, still_alive, systemctl, tell_systemd};
 use crate::wire::{
     self, MB, OUTPUT_BYTES, Refused, Res, SECOND_MS, SETTINGS_VARIABLE, Settings, Stamp,
@@ -36,9 +36,8 @@ struct Worker {
     config: Config,
     lease: Stamp,
     last_beat: Option<Stamp>,
-    ready: HashMap<Attempt, Order>,
-    running: HashMap<Attempt, (Child, PathBuf)>,
-    writing: HashMap<Attempt, JoinHandle<()>>,
+    ready: HashSet<Attempt>,
+    running: HashMap<Attempt, Running>,
     news: Arc<AtomicBool>,
     load: Option<Usage>,
     measured: Option<(Stamp, (u64, u64))>,
@@ -48,9 +47,21 @@ struct Worker {
     sent: HashMap<Attempt, u64>,
     /// Halved each time one is not answered, since a slow link must pass it before the request times out.
     piece: u64,
-    reports: VecDeque<(Attempt, Ending)>,
+    reports: VecDeque<Ended>,
     refused: bool,
     unanswered: bool,
+}
+
+struct Running {
+    child: Child,
+    copy: PathBuf,
+    writing: JoinHandle<()>,
+}
+
+impl Running {
+    fn has_ended(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
 }
 
 enum Trouble {
@@ -149,10 +160,7 @@ impl Worker {
             Trouble::NoAnswer
         })?;
         self.unanswered = false;
-        match said {
-            InPool::No { .. } => Err(Trouble::Rejoin),
-            InPool::Yes(reply) => Ok(reply),
-        }
+        said.ok_or(Trouble::Rejoin)
     }
 
     fn wait_to_retry(&self) {
@@ -182,32 +190,26 @@ impl Worker {
         }
     }
 
-    fn stop(&mut self, attempts: Vec<Attempt>) -> Res<()> {
+    fn stop(&mut self, which: impl Fn(&Attempt, &mut Running) -> bool) -> Res<Vec<Attempt>> {
+        let (mut attempts, mut children, mut writing) = (Vec::new(), Vec::new(), Vec::new());
+        for (attempt, mut job) in self.running.extract_if(which) {
+            let how = if job.has_ended() { "ended" } else { "stopping" };
+            println!("job {} attempt {}: {how}", attempt.0, attempt.1);
+            attempts.push(attempt);
+            children.push(job.child);
+            writing.push(job.writing);
+        }
         if attempts.is_empty() {
-            return Ok(());
+            return Ok(attempts);
         }
+        self.ended.extend(&attempts);
         let names: Vec<String> = attempts.iter().map(|a| self.unit(*a)).collect();
-        let mut stopping = Vec::new();
-        let mut writing = Vec::new();
-        for attempt in attempts {
-            writing.extend(self.writing.remove(&attempt));
-            self.ended.insert(attempt);
-            if let Some((mut child, _)) = self.running.remove(&attempt) {
-                let how = if matches!(child.try_wait(), Ok(Some(_))) {
-                    "ended"
-                } else {
-                    "stopping"
-                };
-                println!("job {} attempt {}: {how}", attempt.0, attempt.1);
-                stopping.push(child);
-            }
-        }
-        Worker::stop_units(&names, stopping)?;
+        Worker::stop_units(&names, children)?;
         let begun = Instant::now();
         while !writing.iter().all(JoinHandle::is_finished) && begun.elapsed() < LAST_OUTPUT {
             sleep(POLL);
         }
-        Ok(())
+        Ok(attempts)
     }
 
     fn trash(&self) -> PathBuf {
@@ -236,7 +238,7 @@ impl Worker {
     /// Those that no job is using, with the one used longest ago first.
     fn unused_copies(&self) -> Res<Vec<PathBuf>> {
         let mut copies = folder::entries(&self.copies())?;
-        copies.retain(|copy| !self.running.values().any(|(_, used)| used == copy));
+        copies.retain(|copy| !self.running.values().any(|job| job.copy == *copy));
         let used = |copy: &PathBuf| {
             copy.join("project")
                 .metadata()
@@ -333,7 +335,6 @@ impl Worker {
             .process_group(0)
             .spawn()?;
         println!("job {} attempt {}: started", attempt.0, attempt.1);
-        self.running.insert(attempt, (child, copy));
         let most = self.settings.largest_transfer_mb * MB;
         let writing = std::thread::spawn(move || {
             let kept = std::io::copy(&mut (&mut output).take(most), &mut log);
@@ -349,7 +350,12 @@ impl Worker {
             }
             let _ = std::io::copy(&mut output, &mut std::io::sink());
         });
-        self.writing.insert(attempt, writing);
+        let job = Running {
+            child,
+            copy,
+            writing,
+        };
+        self.running.insert(attempt, job);
         Ok(())
     }
 
@@ -420,43 +426,21 @@ impl Worker {
         }
     }
 
-    fn ended(&mut self, (job, attempt): Attempt, outcome: Outcome) {
-        let worker = self.name.clone();
-        let ending = match outcome {
-            Outcome::Finished(report) => Ending::Complete(Ended {
-                worker,
-                job,
-                attempt,
-                report,
-            }),
-            Outcome::Failed {
-                why,
-                lost,
-                measured,
-            } => Ending::Fail(Failed {
-                worker,
-                job,
-                attempt,
-                why,
-                lost,
-                measured,
-            }),
-        };
-        self.reports.push_back(((job, attempt), ending));
+    fn report(&mut self, (job, attempt): Attempt, outcome: Outcome) {
+        self.reports.push_back(Ended {
+            worker: self.name.clone(),
+            job,
+            attempt,
+            outcome,
+        });
     }
 
     fn collect_finished(&mut self) -> Res<()> {
-        let mut finished = Vec::new();
-        for (attempt, (child, _)) in &mut self.running {
-            if child.try_wait()?.is_some() {
-                finished.push(*attempt);
-            }
-        }
-        self.stop(finished.clone())?;
-        for attempt in finished {
+        for attempt in self.stop(|_, job| job.has_ended())? {
             let left = std::fs::read_to_string(self.file(attempt, "report"));
             let left = left.ok().and_then(|text| serde_json::from_str(&text).ok());
-            self.ended(attempt, left.unwrap_or_else(|| Outcome::failed("killed")));
+            let killed = || Outcome::failed("killed", Measured::default());
+            self.report(attempt, left.unwrap_or_else(killed));
         }
         Ok(())
     }
@@ -490,7 +474,7 @@ impl Worker {
 
     /// Forgets every earlier attempt: they are taken back, and a new database reuses their numbers.
     fn join(&mut self) -> Res<()> {
-        self.stop(self.running.keys().copied().collect())?;
+        self.stop(|_, _| true)?;
         let all = format!("caribou-{}-*.scope", self.name);
         Worker::stop_units(&[all], Vec::new())?;
         self.send_last_reports()?;
@@ -542,10 +526,8 @@ impl Worker {
 
     fn stop_if_lease_ran_out(&mut self) -> Res<()> {
         if self.lease.elapsed(self.scale)? >= self.config.worker_lease {
-            let lost: Vec<Attempt> = self.running.keys().copied().collect();
-            self.stop(lost.clone())?;
-            for attempt in lost {
-                self.ended(attempt, Outcome::lost());
+            for attempt in self.stop(|_, _| true)? {
+                self.report(attempt, Outcome::lost());
             }
             self.ready.clear();
         }
@@ -565,15 +547,16 @@ impl Worker {
     }
 
     fn send_reports(&mut self) -> Result<(), Trouble> {
-        while let Some((attempt, report)) = self.reports.front().cloned()
+        while let Some(report) = self.reports.front().cloned()
             && !self.refused
         {
+            let attempt = (report.job, report.attempt);
             if !self.send_rest_of_output(attempt)? || self.refused {
                 self.reports.rotate_left(1);
                 return Ok(());
             }
             match wire::call(&self.settings, &report) {
-                Ok(InPool::No { .. }) => return Err(Trouble::Rejoin),
+                Ok(None) => return Err(Trouble::Rejoin),
                 Err(e) if e.is::<Refused>() => {
                     println!(
                         "job {} attempt {}: report refused: {e}",
@@ -582,7 +565,7 @@ impl Worker {
                     self.reports.rotate_left(1);
                     self.refused = true;
                 }
-                Ok(_) => {
+                Ok(Some(_)) => {
                     self.forget_output(attempt);
                     self.reports.pop_front();
                     self.last_beat = None;
@@ -634,12 +617,12 @@ impl Worker {
         self.last_beat = Some(sent);
         self.refused = false;
         self.news.store(false, Ordering::Relaxed);
-        let waiting = self.reports.iter().map(|(attempt, _)| attempt);
-        let held = self.running.keys().chain(self.ready.keys()).chain(waiting);
+        let waiting = self.reports.iter().map(|r| (r.job, r.attempt));
+        let held = self.running.keys().chain(&self.ready).copied();
         let renew = Renew {
             worker: self.name.clone(),
             lease: self.config.worker_lease,
-            running: held.copied().collect(),
+            running: held.chain(waiting).collect(),
             load: self.load.clone(),
         };
         let assigned = self.ask(&renew)?;
@@ -647,18 +630,10 @@ impl Worker {
         Ok(self.follow(assigned)?)
     }
 
-    /// Stops what the reply leaves out, then starts what an answered heartbeat has already listed.
     fn follow(&mut self, assigned: Assigned) -> Res<()> {
         let orders = assigned.jobs.into_iter();
         let wanted: HashMap<Attempt, Order> = orders.map(|o| ((o.job, o.attempt), o)).collect();
-        let unwanted: Vec<Attempt> = self
-            .running
-            .keys()
-            .filter(|a| !wanted.contains_key(a))
-            .copied()
-            .collect();
-        self.stop(unwanted.clone())?;
-        for attempt in unwanted {
+        for attempt in self.stop(|a, _| !wanted.contains_key(a))? {
             let _ = self.send_rest_of_output(attempt);
             self.forget_output(attempt);
         }
@@ -667,15 +642,15 @@ impl Worker {
             if self.running.contains_key(&attempt) || self.ended.contains(&attempt) {
                 continue;
             }
-            if listed.contains_key(&attempt) {
+            if listed.contains(&attempt) {
                 if let Err(e) = self.start(order) {
                     println!("job {} attempt {}: {e}", attempt.0, attempt.1);
                     self.ended.insert(attempt);
                     let why = format!("could not start: {e}");
-                    self.ended(attempt, Outcome::failed(&why));
+                    self.report(attempt, Outcome::failed(&why, Measured::default()));
                 }
             } else {
-                self.ready.insert(attempt, order);
+                self.ready.insert(attempt);
             }
         }
         Ok(())
@@ -769,9 +744,8 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
         config: Config::default(),
         lease: Stamp::now()?,
         last_beat: None,
-        ready: HashMap::new(),
+        ready: HashSet::new(),
         running: HashMap::new(),
-        writing: HashMap::new(),
         news: Arc::new(AtomicBool::new(false)),
         owner,
         joined_with_owner: false,
