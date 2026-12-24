@@ -1,5 +1,6 @@
+use crate::protocol::{self, Request, Source, Status};
 use crate::wire::{self, Refused, Res, SETTINGS_VARIABLE, STALLED, Settings};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{File, Metadata};
@@ -63,8 +64,8 @@ impl Git<'_> {
             if out.status.success() {
                 return Ok(());
             }
-            match wire::call(settings, &json!({"do": "status", "job": 0})) {
-                Ok(reply) if reply["full"] == true => {
+            match wire::call(settings, &Status { job: Some(0) }) {
+                Ok(reply) if reply.full => {
                     let why = "waiting: the coordinator's disk is nearly full";
                     wire::say_once(&mut told, why);
                 }
@@ -240,10 +241,10 @@ pub fn snapshot(
     folder: &Path,
     out: &[String],
     resume: &[String],
-) -> Res<Value> {
+) -> Res<Option<Source>> {
     let Ok(top) = at(folder).run(&["rev-parse", "--show-toplevel"]) else {
         if out.is_empty() && resume.is_empty() {
-            return Ok(Value::Null);
+            return Ok(None);
         }
         return Err("--out and --resume need a project that is in Git".into());
     };
@@ -268,9 +269,14 @@ pub fn snapshot(
     }
     let commit = git.run(&args)?;
     git.send(settings, &commit, "code")?;
-    Ok(
-        json!({"commit": commit, "tree": tree, "top": top, "folder": prefix, "out": out, "resume": resume}),
-    )
+    Ok(Some(Source {
+        commit,
+        tree,
+        top: top.into(),
+        folder: prefix,
+        out,
+        resume,
+    }))
 }
 
 /// Ignored files stay: they are the packages and build caches.
@@ -348,8 +354,8 @@ pub fn bring_back<'a>(
     settings: &Settings,
     top: &Path,
     commit: &str,
-    paths: &[&'a str],
-) -> Res<Vec<&'a str>> {
+    paths: &'a [String],
+) -> Res<Vec<&'a String>> {
     let args = [
         "rev-parse",
         "--path-format=absolute",
@@ -369,11 +375,11 @@ pub fn bring_back<'a>(
         .and_then(|_| exact(&git, &["checkout-index", "--all", "--force"]));
     let _ = std::fs::remove_file(&index);
     done?;
-    let there = |path: &&str| {
+    let there = |path: &&String| {
         let args = ["--literal-pathspecs", "ls-tree", commit, "--", path];
         git.bytes(&args).is_ok_and(|found| !found.is_empty())
     };
-    Ok(paths.iter().copied().filter(there).collect())
+    Ok(paths.iter().filter(there).collect())
 }
 
 pub fn open_store(store: &Path) -> Res<()> {
@@ -411,7 +417,8 @@ pub fn connect(settings: &Settings, service: &str) -> Res<()> {
     let stream = wire::connect(settings)?;
     stream.set_read_timeout(Some(STALLED))?;
     stream.set_write_timeout(Some(STALLED))?;
-    wire::write_message(&stream, &json!({"do": "git", "service": service}))?;
+    let service = service.into();
+    wire::write_request(&stream, &Request::Git(protocol::Git { service }))?;
     let sending = stream.try_clone()?;
     std::thread::spawn(move || {
         pump(std::io::stdin(), &sending);

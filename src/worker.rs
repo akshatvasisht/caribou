@@ -1,8 +1,12 @@
 use crate::folder;
 use crate::machine::{disk_free_mb, largest_gpu_mb, machine_time, memory_mb, owner_is_here};
+use crate::protocol::{
+    Amounts, Ask, Assigned, Attempt, Config, Ended, Ending, Heard, InPool, Join, Joined, Mode,
+    News, Order, Output, Renew, Report, Usage,
+};
+use crate::runner::Errand;
 use crate::service::{self, running_units, still_alive, systemctl, tell_systemd};
 use crate::wire::{self, OUTPUT_BYTES, Refused, Res, SECOND_MS, Settings, Stamp};
-use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -13,8 +17,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{JoinHandle, sleep};
 use std::time::{Duration, Instant, SystemTime};
-
-type Attempt = (u64, u64);
 
 const POLL: Duration = Duration::from_millis(100);
 const OWNER_POLL: Duration = Duration::from_secs(1);
@@ -27,20 +29,20 @@ struct Worker {
     settings: Settings,
     dir: PathBuf,
     scale: u64,
-    config: Value,
+    config: Config,
     lease: Stamp,
     last_beat: Option<Stamp>,
-    ready: HashMap<Attempt, Value>,
+    ready: HashMap<Attempt, Order>,
     running: HashMap<Attempt, (Child, PathBuf)>,
     writing: HashMap<Attempt, JoinHandle<()>>,
     news: Arc<AtomicBool>,
-    load: Value,
+    load: Option<Usage>,
     measured: Option<(Stamp, (u64, u64))>,
     owner: Option<(bool, Instant)>,
     joined_with_owner: bool,
     ended: HashSet<Attempt>,
     sent: HashMap<Attempt, u64>,
-    reports: VecDeque<(Attempt, Value)>,
+    reports: VecDeque<(Attempt, Ending)>,
     refused: bool,
 }
 
@@ -57,26 +59,16 @@ impl<E: Into<Box<dyn std::error::Error + Send + Sync>>> From<E> for Trouble {
 }
 
 /// A size given in the settings is not measured: asking a busy GPU can take seconds.
-fn capacity(settings: &Settings, name: &str) -> Res<Value> {
-    let cores = std::thread::available_parallelism()?.get();
-    let ram = memory_mb("MemTotal:")?.saturating_sub(settings.ram_reserve_mb);
-    let mut found = json!({"cores": cores, "ram_mb": ram, "local": cores});
-    if let Some(given) = settings.machines.get(name) {
-        for (kind, amount) in [
-            ("cores", given.cores),
-            ("ram_mb", given.ram_mb),
-            ("vram_mb", given.vram_mb),
-            ("local", given.local),
-        ] {
-            if let Some(amount) = amount {
-                found[kind] = amount.into();
-            }
-        }
-    }
-    if found["vram_mb"].is_null() {
-        found["vram_mb"] = largest_gpu_mb()?.into();
-    }
-    Ok(found)
+fn capacity(settings: &Settings, name: &str) -> Res<Amounts> {
+    let own = settings.machines.get(name).cloned().unwrap_or_default();
+    let all = std::thread::available_parallelism()?.get() as u64;
+    let free = memory_mb("MemTotal:")?.saturating_sub(settings.ram_reserve_mb);
+    Ok(Amounts {
+        cores: own.cores.unwrap_or(all),
+        ram_mb: own.ram_mb.unwrap_or(free),
+        vram_mb: own.vram_mb.map_or_else(largest_gpu_mb, Ok)?,
+        local: own.local.unwrap_or(all),
+    })
 }
 
 fn older_than(path: &Path, days: u64, scale: u64) -> bool {
@@ -92,14 +84,13 @@ fn first_look(settings: &Settings, name: &str) -> Res<Option<(bool, Instant)>> {
     }
 }
 
-fn listen_for_news(settings: Settings, name: String, news: Arc<AtomicBool>) {
-    let mut seen = Value::Null;
+fn listen_for_news(settings: Settings, worker: String, news: Arc<AtomicBool>) {
+    let mut ask = News { worker, seen: None };
     loop {
-        let request = json!({"do": "news", "worker": name, "seen": seen});
-        match wire::call(&settings, &request) {
-            Ok(reply) => {
-                if reply["seen"] != seen {
-                    seen = reply["seen"].clone();
+        match wire::call(&settings, &ask) {
+            Ok(Heard { seen }) => {
+                if ask.seen.as_ref() != Some(&seen) {
+                    ask.seen = Some(seen);
                     news.store(true, Ordering::Relaxed);
                 }
             }
@@ -122,12 +113,6 @@ impl Worker {
     fn log(&self, attempt: Attempt) -> PathBuf {
         self.file(attempt, "log")
     }
-    fn setting(&self, key: &str) -> Res<u64> {
-        self.config[key]
-            .as_u64()
-            .ok_or(format!("coordinator sent no {key}").into())
-    }
-
     fn owner_is_here(&mut self) -> bool {
         let Some((here, asked)) = &mut self.owner else {
             return false;
@@ -140,10 +125,10 @@ impl Worker {
     }
 
     /// Any refusal is taken for no answer, so the request is sent again.
-    fn ask(&self, request: &Value) -> Result<Value, Trouble> {
+    fn ask<T, A: Ask<Reply = InPool<T>>>(&self, request: &A) -> Result<T, Trouble> {
         match wire::call(&self.settings, request) {
-            Ok(reply) if reply["join"] == true => Err(Trouble::Rejoin),
-            Ok(reply) => Ok(reply),
+            Ok(InPool::No { .. }) => Err(Trouble::Rejoin),
+            Ok(InPool::Yes(reply)) => Ok(reply),
             Err(_) => Err(Trouble::NoAnswer),
         }
     }
@@ -154,7 +139,7 @@ impl Worker {
 
     /// Leaves most of `stopTime` for the one request that may be timing out when the lease ends.
     fn grace(&self) -> Duration {
-        Duration::from_millis(self.config["stopTime"].as_u64().unwrap_or(0) / self.scale / 3)
+        Duration::from_millis(self.config.stop_time / self.scale / 3)
     }
 
     /// A job so new that it has no unit yet is killed, and then looked for again.
@@ -263,27 +248,23 @@ impl Worker {
         Ok(root.join(format!("{job}-{attempt}-{}", wire::now_ms(1))))
     }
 
-    fn start(&mut self, attempt: Attempt, job: &Value) -> Res<()> {
+    fn start(&mut self, order: Order) -> Res<()> {
+        let attempt = (order.job, order.attempt);
         let mut log = File::options()
             .create(true)
             .append(true)
             .open(self.log(attempt))?;
-        let copy = self.free_copy(
-            job["project"]
-                .as_str()
-                .ok_or("coordinator sent no project")?,
-        )?;
-        let mut order = job.clone();
-        order["machine"] = self.name.clone().into();
-        order["trash"] = self.trash().display().to_string().into();
-        order["copy"] = copy.display().to_string().into();
-        order["kept"] = self.kept(attempt)?.display().to_string().into();
-        std::fs::write(self.file(attempt, "order"), order.to_string())?;
-        let booked = |kind: &str| {
-            job["booked"][kind]
-                .as_u64()
-                .ok_or(format!("coordinator sent no {kind}"))
+        let copy = self.free_copy(&order.project)?;
+        let booked = order.booked.clone();
+        let errand = Errand {
+            order,
+            worker: self.name.clone(),
+            copy: copy.clone(),
+            trash: self.trash(),
+            kept: self.kept(attempt)?,
         };
+        let errand = serde_json::to_string(&errand)?;
+        std::fs::write(self.file(attempt, "order"), errand)?;
         let owner = worker_unit(&self.name);
         let (mut output, input) = std::io::pipe()?;
         let child = Command::new("systemd-run")
@@ -293,10 +274,10 @@ impl Worker {
                 "--property=OOMPolicy=continue",
             ])
             .arg(format!("--unit={}", self.unit(attempt)))
-            .arg(format!("--property=MemoryMax={}M", booked("ram_mb")?))
+            .arg(format!("--property=MemoryMax={}M", booked.ram_mb))
             .arg(format!(
                 "--property=CPUWeight={}",
-                (booked("cores")? * 100).min(MAX_CPU_WEIGHT)
+                (booked.cores * 100).min(MAX_CPU_WEIGHT)
             ))
             .arg(format!("--property=BindsTo={owner}"))
             .arg(format!("--property=After={owner}"))
@@ -346,9 +327,14 @@ impl Worker {
             return Ok(false);
         }
         let text = wire::bytes_to_text(&bytes);
-        let request = json!({"do": "output", "worker": self.name, "job": attempt.0,
-            "attempt": attempt.1, "at": at, "text": text});
-        self.refused = self.ask(&request)?["later"] == true;
+        let output = Output {
+            worker: self.name.clone(),
+            job: attempt.0,
+            attempt: attempt.1,
+            at,
+            text,
+        };
+        self.refused = self.ask(&output)?.later;
         if self.refused {
             return Ok(false);
         }
@@ -372,7 +358,7 @@ impl Worker {
             Some(t) => {
                 !self.ready.is_empty()
                     || self.news.load(Ordering::Relaxed)
-                    || t.elapsed(self.scale)? >= self.setting("heartbeat")?
+                    || t.elapsed(self.scale)? >= self.config.heartbeat
             }
             None => true,
         })
@@ -385,12 +371,24 @@ impl Worker {
         }
     }
 
-    fn report(&mut self, kind: &str, attempt: Attempt, mut report: Value) {
-        report["do"] = kind.into();
-        report["worker"] = self.name.clone().into();
-        report["job"] = attempt.0.into();
-        report["attempt"] = attempt.1.into();
-        self.reports.push_back((attempt, report));
+    fn ended(&self, (job, attempt): Attempt, report: Report) -> Ended {
+        Ended {
+            worker: self.name.clone(),
+            job,
+            attempt,
+            report,
+        }
+    }
+
+    fn failed(&mut self, attempt: Attempt, exit: Option<i64>, why: String) {
+        let why = Some(why);
+        let report = Report {
+            exit,
+            why,
+            ..Report::default()
+        };
+        let ending = Ending::Fail(self.ended(attempt, report));
+        self.reports.push_back((attempt, ending));
     }
 
     fn collect_finished(&mut self) -> Res<()> {
@@ -403,24 +401,27 @@ impl Worker {
         for attempt in finished {
             self.stop(vec![attempt])?;
             let left = std::fs::read_to_string(self.file(attempt, "report"));
-            let mut report = left
+            let mut report: Report = left
                 .ok()
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                .unwrap_or(json!({"exit": null}));
-            let finished = report["exit"].is_i64() || report["out_of_memory"] == true;
-            if report["exit"].is_null() {
-                report["exit"] = KILLED.into();
-            }
-            self.report(if finished { "complete" } else { "fail" }, attempt, report);
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default();
+            let finished = report.exit.is_some() || report.out_of_memory;
+            report.exit = report.exit.or(Some(KILLED));
+            let ended = self.ended(attempt, report);
+            let ending = if finished {
+                Ending::Complete
+            } else {
+                Ending::Fail
+            };
+            self.reports.push_back((attempt, ending(ended)));
         }
         Ok(())
     }
 
     /// A hung worker's jobs must be gone before the coordinator hands them on.
     fn check_hang_limit(&self) -> Res<()> {
-        let spare = self.setting("coordinatorLease")? - self.setting("workerLease")?;
-        let needed =
-            self.settings.restart_after_silent_seconds * SECOND_MS + self.setting("stopTime")?;
+        let spare = self.config.coordinator_lease - self.config.worker_lease;
+        let needed = self.settings.restart_after_silent_seconds * SECOND_MS + self.config.stop_time;
         if needed > spare {
             return Err("restart_after_silent_seconds is too long to be safe".into());
         }
@@ -442,20 +443,24 @@ impl Worker {
         }
         std::fs::create_dir_all(&attempts)?;
         self.throw_away(None)?;
-        let mut request = json!({"do": "join", "joins": 0, "worker": self.name,
-            "capacity": capacity(&self.settings, &self.name)?});
+        let mut request = Join {
+            worker: self.name.clone(),
+            joins: 0,
+            capacity: capacity(&self.settings, &self.name)?,
+            mode: Mode::Up,
+        };
         let mut told = false;
         loop {
             still_alive()?;
             let owner = self.owner_is_here();
-            request["mode"] = if owner { "ownerBusy" } else { "up" }.into();
+            request.mode = if owner { Mode::OwnerBusy } else { Mode::Up };
             match wire::call(&self.settings, &request) {
-                Ok(reply) if reply["joins"].is_u64() => {
-                    request["joins"] = reply["joins"].clone();
+                Ok(Joined::Again { joins }) => {
+                    request.joins = joins;
                     continue;
                 }
-                Ok(reply) => {
-                    self.config = reply["config"].clone();
+                Ok(Joined::Yes { config }) => {
+                    self.config = config;
                     self.check_hang_limit()?;
                     self.lease = Stamp::now()?;
                     self.last_beat = None;
@@ -471,16 +476,12 @@ impl Worker {
     }
 
     fn stop_if_lease_ran_out(&mut self) -> Res<()> {
-        if self.lease.elapsed(self.scale)? >= self.setting("workerLease")? {
+        if self.lease.elapsed(self.scale)? >= self.config.worker_lease {
             let lost: Vec<Attempt> = self.running.keys().copied().collect();
             self.stop(lost.clone())?;
-            lost.into_iter().for_each(|a| {
-                self.report(
-                    "fail",
-                    a,
-                    json!({"why": "its machine lost the coordinator"}),
-                )
-            });
+            for attempt in lost {
+                self.failed(attempt, None, "its machine lost the coordinator".into());
+            }
             self.ready.clear();
         }
         Ok(())
@@ -505,7 +506,7 @@ impl Worker {
                 return Ok(());
             }
             match wire::call(&self.settings, &report) {
-                Ok(reply) if reply["join"] == true => return Err(Trouble::Rejoin),
+                Ok(InPool::No { .. }) => return Err(Trouble::Rejoin),
                 Err(e) if e.is::<Refused>() => {
                     println!(
                         "job {} attempt {}: report refused: {e}",
@@ -528,12 +529,15 @@ impl Worker {
     fn measure_load(&mut self) -> Res<()> {
         let (busy, total) = machine_time();
         if let Some((when, (busy_before, total_before))) = self.measured {
-            if when.elapsed(self.scale)? < self.setting("heartbeat")? / 2 {
+            if when.elapsed(self.scale)? < self.config.heartbeat / 2 {
                 return Ok(());
             }
             let percent = (busy - busy_before) * 100 / (total - total_before).max(1);
-            self.load = json!({"busy_percent": percent, "ram_free_mb": memory_mb("MemAvailable:")?,
-                "disk_free_mb": disk_free_mb(&self.dir)?});
+            self.load = Some(Usage {
+                busy_percent: percent,
+                ram_free_mb: memory_mb("MemAvailable:")?,
+                disk_free_mb: disk_free_mb(&self.dir)?,
+            });
         }
         self.measured = Some((Stamp::now()?, (busy, total)));
         Ok(())
@@ -545,28 +549,27 @@ impl Worker {
         }
         if let Err(e) = self.measure_load() {
             println!("load not measured: {e}");
-            self.load = Value::Null;
+            self.load = None;
         }
         let sent = Stamp::now()?;
         self.last_beat = Some(sent);
         self.refused = false;
         self.news.store(false, Ordering::Relaxed);
-        let running: Vec<&Attempt> = self.running.keys().chain(self.ready.keys()).collect();
-        let request =
-            json!({"do": "renew", "worker": self.name, "running": running, "load": self.load});
-        let reply = self.ask(&request)?;
+        let running = self.running.keys().chain(self.ready.keys());
+        let renew = Renew {
+            worker: self.name.clone(),
+            running: running.copied().collect(),
+            load: self.load.clone(),
+        };
+        let assigned = self.ask(&renew)?;
         self.lease = sent;
-        Ok(self.follow(&reply)?)
+        Ok(self.follow(assigned)?)
     }
 
     /// Stops what the reply leaves out, then starts what an answered heartbeat has already listed.
-    fn follow(&mut self, reply: &Value) -> Res<()> {
-        let wanted: HashMap<Attempt, Value> = reply["jobs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|j| Some(((j["job"].as_u64()?, j["attempt"].as_u64()?), j.clone())))
-            .collect();
+    fn follow(&mut self, assigned: Assigned) -> Res<()> {
+        let orders = assigned.jobs.into_iter();
+        let wanted: HashMap<Attempt, Order> = orders.map(|o| ((o.job, o.attempt), o)).collect();
         let unwanted: Vec<Attempt> = self
             .running
             .keys()
@@ -579,19 +582,19 @@ impl Worker {
             self.forget_output(attempt);
         }
         let listed = std::mem::take(&mut self.ready);
-        for (attempt, job) in wanted {
+        for (attempt, order) in wanted {
             if self.running.contains_key(&attempt) || self.ended.contains(&attempt) {
                 continue;
             }
             if listed.contains_key(&attempt) {
-                if let Err(e) = self.start(attempt, &job) {
+                if let Err(e) = self.start(order) {
                     println!("job {} attempt {}: {e}", attempt.0, attempt.1);
                     self.ended.insert(attempt);
                     let why = format!("could not start: {e}");
-                    self.report("fail", attempt, json!({"exit": KILLED, "why": why}));
+                    self.failed(attempt, Some(KILLED), why);
                 }
             } else {
-                self.ready.insert(attempt, job);
+                self.ready.insert(attempt, order);
             }
         }
         Ok(())
@@ -646,7 +649,7 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
         settings: settings.clone(),
         dir,
         scale: settings.time_scale.get(),
-        config: Value::Null,
+        config: Config::default(),
         lease: Stamp::now()?,
         last_beat: None,
         ready: HashMap::new(),
@@ -655,7 +658,7 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
         news: Arc::new(AtomicBool::new(false)),
         owner,
         joined_with_owner: false,
-        load: Value::Null,
+        load: None,
         measured: None,
         ended: HashSet::new(),
         sent: HashMap::new(),

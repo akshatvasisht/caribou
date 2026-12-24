@@ -100,7 +100,10 @@ impl Pool {
         let tag = format!("t{}x{number}", std::process::id());
         let dir = std::env::temp_dir().join(format!("caribou-{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
-        let port = 20000 + (std::process::id() * 10 + number) % 10000;
+        let port = (0..)
+            .map(|step| 20000 + (std::process::id() * 10 + number + step * 100) % 10000)
+            .find(|port| TcpListener::bind(format!("127.0.0.1:{port}")).is_ok())
+            .unwrap();
         let machines: serde_json::Map<String, Value> = machines
             .iter()
             .enumerate()
@@ -1015,11 +1018,14 @@ fn a_repeated_submit_is_one_job_and_a_save_cut_off_is_not_kept() {
         json!({}),
     );
     let submit = json!({"do": "submit", "command": ["true"], "submitter": "s", "project": "p",
-        "request": "same", "needs": {}, "source": {}});
+        "request": "same", "needs": {}, "source": null});
     assert_eq!(pool.send(&submit)["job"], 1);
     assert_eq!(pool.send(&submit)["job"], 1);
     pool.wait_for("1", "placed");
-    for (sent, kept) in [("cut", json!({})), ("whole", json!({"bytes": 5}))] {
+    for (sent, kept) in [
+        ("cut", json!({"bytes": null})),
+        ("whole", json!({"bytes": 5})),
+    ] {
         let mut stream = TcpStream::connect(format!("127.0.0.1:{}", pool.port)).unwrap();
         let save =
             json!({"do": "save", "worker": pool.name(0), "job": 1, "attempt": 0, "bytes": 5});
@@ -1031,6 +1037,16 @@ fn a_repeated_submit_is_one_job_and_a_save_cut_off_is_not_kept() {
         let _ = input.read_line(&mut String::new());
         assert_eq!(pool.send(&json!({"do": "load", "job": 1})), kept, "{sent}");
     }
+}
+
+#[test]
+fn a_misspelt_message_is_refused_with_a_reason() {
+    let pool = Pool::coordinator(&[], 1);
+    let said = pool.send(&json!({"do": "cancel", "jbo": 1}));
+    assert!(
+        said["error"].to_string().contains("missing field `job`"),
+        "{said}"
+    );
 }
 
 #[test]
@@ -1993,7 +2009,8 @@ fn code_that_went_wrong_on_one_machine_is_tried_on_another() {
         let key = next.fetch_add(1, Ordering::Relaxed).to_string();
         let job = pool.send(
             &json!({"do": "submit", "command": ["test"], "submitter": "a", "project": "p",
-            "request": key, "needs": {}, "source": {"tree": tree}}),
+            "request": key, "needs": {}, "source": {"tree": tree, "commit": "", "top": "", "folder": "",
+                "out": [], "resume": []}}),
         )["job"]
             .clone();
         let status = pool.run(&["status", &job.to_string()]).1;
@@ -2140,7 +2157,7 @@ impl Script {
             mark,
         };
         let config = json!({"workerLease": LEASE.as_millis() as u64, "coordinatorLease": 1000000,
-            "stopTime": 1000, "heartbeat": 300});
+            "stopTime": 1000, "heartbeat": 300, "kinds": []});
         script.answer("join", |_| json!({"config": config}));
         script
     }

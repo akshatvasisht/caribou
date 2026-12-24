@@ -1,3 +1,5 @@
+use crate::protocol::{Ask, Request};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -81,9 +83,9 @@ pub struct Settings {
     pub equal_load_within_percent: NonZeroU64,
     pub learn_from_runs: u64,
     pub spare_memory_percent: u64,
-    pub default_job: Needs,
+    pub default_job: DefaultJob,
     pub owner_gone_after_minutes: u64,
-    pub machines: HashMap<String, Machine>,
+    pub machines: HashMap<String, MachineSettings>,
     /// Tests speed the clock up with this.
     #[serde(default = "real_time")]
     pub time_scale: NonZeroU64,
@@ -91,7 +93,7 @@ pub struct Settings {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Needs {
+pub struct DefaultJob {
     pub cores: u64,
     pub ram_mb: u64,
     pub vram_mb: u64,
@@ -99,7 +101,7 @@ pub struct Needs {
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
-pub struct Machine {
+pub struct MachineSettings {
     pub yields_to_owner: bool,
     pub cores: Option<u64>,
     pub ram_mb: Option<u64>,
@@ -182,8 +184,10 @@ pub fn text_to_bytes(text: &str) -> Vec<u8> {
     text.chars().map(|c| c as u8).collect()
 }
 
-pub fn read_request(input: &mut impl BufRead) -> Res<Value> {
-    read_message(&mut input.take(LONGEST_REQUEST))
+pub fn read_request(input: &mut impl BufRead) -> Res<Request> {
+    Ok(serde_json::from_value(read_message(
+        &mut input.take(LONGEST_REQUEST),
+    )?)?)
 }
 
 fn read_message(input: &mut impl BufRead) -> Res<Value> {
@@ -195,8 +199,32 @@ fn read_message(input: &mut impl BufRead) -> Res<Value> {
     Ok(serde_json::from_str(&line)?)
 }
 
-pub fn write_message(mut stream: &TcpStream, message: &Value) -> Res<()> {
-    Ok(stream.write_all(format!("{message}\n").as_bytes())?)
+fn write_line(mut stream: &TcpStream, message: &impl Serialize) -> Res<()> {
+    let line = serde_json::to_string(message)? + "\n";
+    Ok(stream.write_all(line.as_bytes())?)
+}
+
+pub fn write_request(stream: &TcpStream, request: &Request) -> Res<()> {
+    write_line(stream, request)
+}
+
+pub fn write_reply(stream: &TcpStream, reply: &impl Serialize) -> Res<()> {
+    write_line(stream, reply)
+}
+
+/// Made by `reply` or `refusal` alone, so that a reply always fits its request.
+pub struct Answer(Value);
+
+impl Answer {
+    pub fn reply<A: Ask>(reply: A::Reply) -> Res<Answer> {
+        Ok(Answer(serde_json::to_value(reply)?))
+    }
+    pub fn refusal(why: &str) -> Answer {
+        Answer(serde_json::json!({ "error": why }))
+    }
+    pub fn send(&self, stream: &TcpStream) -> Res<()> {
+        write_line(stream, &self.0)
+    }
 }
 
 pub fn connect(settings: &Settings) -> Res<TcpStream> {
@@ -213,23 +241,24 @@ pub fn connect(settings: &Settings) -> Res<TcpStream> {
 }
 
 /// Fails with an `io::Error` only when it is unknown whether the request arrived.
-pub fn call(settings: &Settings, message: &Value) -> Res<Value> {
-    if message.to_string().len() as u64 >= LONGEST_REQUEST {
+pub fn call<A: Ask>(settings: &Settings, ask: &A) -> Res<A::Reply> {
+    let request = ask.clone().into();
+    if serde_json::to_string(&request)?.len() as u64 >= LONGEST_REQUEST {
         return Err("the command is too long to send".into());
     }
     let stream = connect(settings)?;
-    if message["do"] == "news" {
+    if matches!(request, Request::News(_) | Request::Follow(_)) {
         stream.set_read_timeout(Some(HOLD + TIMEOUT))?;
     }
-    write_message(&stream, message)?;
+    write_request(&stream, &request)?;
     read_reply(&mut BufReader::new(&stream))
 }
 
-pub fn read_reply(input: &mut impl BufRead) -> Res<Value> {
+pub fn read_reply<T: DeserializeOwned>(input: &mut impl BufRead) -> Res<T> {
     let reply = read_message(input)?;
     match reply["error"].as_str() {
         Some(e) => Err(Refused(e.into()).into()),
-        None => Ok(reply),
+        None => Ok(serde_json::from_value(reply)?),
     }
 }
 

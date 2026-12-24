@@ -65,8 +65,8 @@ instance : FromJson (Facts Kind) := ⟨fun j => do
     rest := ← get j "rest" }⟩
 
 instance : ToJson Why := ⟨fun
-  | .tooBig => toJson ["tooBig"] | .pausing => toJson ["pausing"] | .room => toJson ["room"]
-  | .next n => .arr #["next", toJson n] | .behind n => .arr #["behind", toJson n]⟩
+  | .tooBig => "tooBig" | .pausing => "pausing" | .room => "room"
+  | .next n => .mkObj [("next", toJson n)] | .behind n => .mkObj [("behind", toJson n)]⟩
 
 /-- Every request advances the clock first, so an expired lease can never be renewed. -/
 def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind × List (String × Json)) := do

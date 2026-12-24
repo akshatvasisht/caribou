@@ -5,14 +5,19 @@ mod code;
 mod coordinator;
 mod database;
 mod folder;
+mod kernel;
 mod machine;
 mod progress;
+mod protocol;
 mod runner;
 mod service;
 mod wire;
 mod worker;
 
-use serde_json::{Value, json};
+use protocol::{
+    Ask, Cancel, Delivered, Follow, Followed, Forget, Job, Machine, Needs, Status, Submit,
+    Submitted,
+};
 use std::ffi::OsString;
 use std::io::Write;
 use wire::{NOT_THE_COMMAND, Res, Settings, call};
@@ -33,19 +38,13 @@ const USAGE: &str = "usage:
   caribou coordinator          starts it in the background, and restarts it if it dies or hangs
   caribou worker NAME          the same, on each machine that runs jobs";
 
-const NEEDS: [(&str, &str); 3] = [
-    ("--cores", "cores"),
-    ("--ram-mb", "ram_mb"),
-    ("--vram-mb", "vram_mb"),
-];
-
-fn job_id(text: Option<&String>) -> Res<u64> {
+fn job_id(text: Option<&String>) -> Res<i64> {
     text.and_then(|t| t.parse().ok())
         .ok_or("expected a job number".into())
 }
 
 /// Asks again until there is an answer, so the request must be safe to repeat.
-fn insist(settings: &Settings, request: &Value) -> Res<Value> {
+fn insist<A: Ask>(settings: &Settings, request: &A) -> Res<A::Reply> {
     let mut told = false;
     loop {
         match call(settings, request) {
@@ -58,21 +57,26 @@ fn insist(settings: &Settings, request: &Value) -> Res<Value> {
     }
 }
 
-/// The key makes a repeated request the same job, so it cannot run twice.
-fn submit(settings: &Settings, args: &[String]) -> Res<(Value, Value)> {
+/// Gives the job's number and its key.
+fn submit(settings: &Settings, args: &[String]) -> Res<(i64, String)> {
     let split = args.iter().position(|a| a == "--").ok_or(USAGE)?;
-    let mut needs = json!({});
+    let mut needs = Needs::default();
     let (mut out, mut resume) = (Vec::new(), Vec::new());
-    let mut machine = Value::Null;
+    let mut machine = None;
     for pair in args[..split].chunks(2) {
         match pair {
             [flag, path] if flag == "--out" => out.push(path.clone()),
             [flag, path] if flag == "--resume" => resume.push(path.clone()),
-            [flag, name] if flag == "--on" => machine = name.as_str().into(),
-            [flag, n] => match NEEDS.iter().find(|(f, _)| f == flag) {
-                Some((_, kind)) => needs[kind] = n.parse::<u64>()?.into(),
-                None => return Err(USAGE.into()),
-            },
+            [flag, name] if flag == "--on" => machine = Some(name.clone()),
+            [flag, n] => {
+                let need = match flag.as_str() {
+                    "--cores" => &mut needs.cores,
+                    "--ram-mb" => &mut needs.ram_mb,
+                    "--vram-mb" => &mut needs.vram_mb,
+                    _ => return Err(USAGE.into()),
+                };
+                *need = Some(n.parse()?);
+            }
             _ => return Err(USAGE.into()),
         }
     }
@@ -80,24 +84,30 @@ fn submit(settings: &Settings, args: &[String]) -> Res<(Value, Value)> {
     let project = code::project(&here);
     let key = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
     let source = code::snapshot(settings, &here, &out, &resume)?;
-    if source.is_null() {
+    if source.is_none() {
         eprintln!("caribou: this folder is not in Git, so the command starts in an empty one");
     }
-    let request = json!({"do": "submit", "command": args[split + 1..], "needs": needs,
-        "submitter": std::env::var("T3CODE_THREAD_ID").unwrap_or(project.clone()),
-        "project": project, "source": source, "on": machine, "request": key.trim()});
-    let job = insist(settings, &request)?["job"].clone();
-    Ok((job, request["request"].clone()))
+    let request = Submit {
+        request: key.trim().into(),
+        command: args[split + 1..].to_vec(),
+        needs,
+        submitter: std::env::var("T3CODE_THREAD_ID").unwrap_or(project.clone()),
+        project,
+        source,
+        on: machine,
+    };
+    let Submitted { job } = insist(settings, &request)?;
+    Ok((job, request.request))
 }
 
-fn bring_back(settings: &Settings, job: &Value) -> Res<()> {
-    let Some(commit) = job["result"].as_str().filter(|_| job["delivered"] == false) else {
+fn bring_back(settings: &Settings, job: &Job) -> Res<()> {
+    let (Some(commit), Some(source), false) = (&job.result, &job.source, job.delivered) else {
         return Ok(());
     };
-    let mut top = std::path::PathBuf::from(text(&job["source"]["top"]));
+    let mut top = source.top.clone();
     if !top.exists() {
         let here = std::env::current_dir()?;
-        if job["project"] != code::project(&here) {
+        if job.project != code::project(&here) {
             return Err(format!(
                 "{} is gone; attach from another folder of the project to get the results",
                 top.display()
@@ -106,137 +116,136 @@ fn bring_back(settings: &Settings, job: &Value) -> Res<()> {
         }
         top = code::top(&here)?;
     }
-    let named = job["source"]["out"].as_array().into_iter().flatten();
-    let named: Vec<&str> = named.filter_map(Value::as_str).collect();
-    let brought = code::bring_back(settings, &top, commit, &named)?;
-    insist(settings, &json!({"do": "delivered", "job": job["job"]}))?;
+    let brought = code::bring_back(settings, &top, commit, &source.out)?;
+    insist(settings, &Delivered { job: job.job })?;
     for path in brought {
         eprintln!("caribou: brought back {}", top.join(path).display());
     }
     Ok(())
 }
 
-fn attach(settings: &Settings, job: &Value, key: Value) -> Res<i32> {
-    let mut seen = json!({"do": "news", "job": job, "key": key});
+fn attach(settings: &Settings, id: i64, key: Option<String>) -> Res<i32> {
+    let mut seen = Follow {
+        job: id,
+        key,
+        attempt: None,
+        at: 0,
+        state: None,
+    };
     loop {
-        let news = insist(settings, &seen)?;
-        if news["nothing"] == true {
+        let Some(Followed { job, at, text }) = insist(settings, &seen)? else {
             continue;
-        }
-        if seen["attempt"].is_u64() && news["attempt"] != seen["attempt"] {
+        };
+        if seen.attempt.is_some() && job.attempt != seen.attempt {
             eprintln!(
                 "caribou: the last attempt ended early ({}), so it starts again",
-                text(&news["last_attempt"])
+                job.last_attempt.as_deref().unwrap_or("unknown")
             );
         }
-        if news["state"] != seen["state"] && news["closed"] == false {
-            eprintln!("caribou: job {job} {}", text(&news["state"]));
+        if seen.state.as_ref() != Some(&job.state) && !job.closed {
+            eprintln!("caribou: job {id} {}", job.state);
         }
         let mut shown = std::io::stdout().lock();
-        shown.write_all(&wire::text_to_bytes(news["text"].as_str().unwrap_or("")))?;
+        shown.write_all(&wire::text_to_bytes(&text))?;
         shown.flush()?;
-        for key in ["key", "attempt", "at", "state"] {
-            seen[key] = news[key].clone();
-        }
-        if news["closed"] == true && news["text"] == "" {
-            bring_back(settings, &news)?;
-            let state = text(&news["state"]);
-            if state != "completed" {
-                eprintln!("caribou: job {job} {state}");
+        if job.closed && text.is_empty() {
+            bring_back(settings, &job)?;
+            if job.state != "completed" {
+                eprintln!("caribou: job {id} {}", job.state);
             }
-            return Ok(match (state.as_str(), news["exit"].as_i64()) {
+            return Ok(match (job.state.as_str(), job.exit) {
                 ("completed" | "failed", Some(code)) => code as i32,
                 _ => NOT_THE_COMMAND,
             });
         }
+        seen = Follow {
+            job: id,
+            key: Some(job.key),
+            attempt: job.attempt,
+            at,
+            state: Some(job.state),
+        };
     }
+}
+
+fn show_machine(out: &mut impl Write, machine: &Machine) -> Res<()> {
+    let heard = match machine.heard_seconds_ago {
+        Some(s) => format!("heard {s}s ago"),
+        None => "not heard since the coordinator started".into(),
+    };
+    let load = machine.load.as_ref().map_or(String::new(), |load| {
+        format!(
+            ", {}% busy, {} MB of memory and {} MB of disk free",
+            load.busy_percent, load.ram_free_mb, load.disk_free_mb
+        )
+    });
+    let avoided = if machine.resting {
+        ", avoided: the last jobs could not run there"
+    } else {
+        ""
+    };
+    Ok(writeln!(
+        out,
+        "machine {:<12} {:<10} {heard}{load}{avoided}",
+        machine.name, machine.mode
+    )?)
+}
+
+fn show_details(out: &mut impl Write, job: &Job) -> Res<()> {
+    let number = |n: Option<i64>| n.map(|n| n.to_string());
+    let output = job.output.as_ref().map(|path| path.display().to_string());
+    for (name, value) in [
+        ("submitter", Some(job.submitter.clone())),
+        ("project", Some(job.project.clone())),
+        ("machine", job.machine.clone()),
+        ("attempt", number(job.attempt)),
+        ("fails", Some(job.fails.to_string())),
+        ("exit", number(job.exit)),
+        ("last_attempt", job.last_attempt.clone()),
+        ("run_ms", number(job.run_ms)),
+        ("peak_mb", number(job.peak_mb)),
+        ("output", output),
+        ("tail", job.tail.clone()),
+    ] {
+        if let Some(value) = value {
+            writeln!(out, "  {name}: {}", value.trim_end())?;
+        }
+    }
+    Ok(())
 }
 
 fn status(settings: &Settings, args: &[String]) -> Res<()> {
-    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     let (json, args): (Vec<_>, Vec<_>) = args.iter().partition(|a| *a == "--json");
     let job = match args[..] {
-        [] => Value::Null,
-        [job] => job_id(Some(job))?.into(),
+        [] => None,
+        [job] => Some(job_id(Some(job))?),
         _ => return Err(USAGE.into()),
     };
-    let reply = call(settings, &json!({"do": "status", "job": job}))?;
-    let jobs = reply["jobs"].as_array().ok_or("bad reply")?;
-    if !job.is_null() && jobs.is_empty() {
+    let shown = call(settings, &Status { job })?;
+    if job.is_some() && shown.jobs.is_empty() {
         return Err("no such job".into());
     }
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     if !json.is_empty() {
-        writeln!(out, "{reply}")?;
-        return Ok(());
+        writeln!(out, "{}", serde_json::to_string(&shown)?)?;
+        return Ok(out.flush()?);
     }
-    if job.is_null() {
-        for node in reply["nodes"].as_array().into_iter().flatten() {
-            let heard = match node["heard_seconds_ago"].as_u64() {
-                Some(s) => format!("heard {s}s ago"),
-                None => "not heard since the coordinator started".into(),
-            };
-            let load = match &node["load"] {
-                Value::Null => String::new(),
-                load => format!(
-                    ", {}% busy, {} MB of memory and {} MB of disk free",
-                    load["busy_percent"], load["ram_free_mb"], load["disk_free_mb"]
-                ),
-            };
-            writeln!(
-                out,
-                "machine {:<12} {:<10} {heard}{load}{}",
-                text(&node["name"]),
-                text(&node["mode"]),
-                if node["resting"] == true {
-                    ", avoided: the last jobs could not run there"
-                } else {
-                    ""
-                }
-            )?;
+    if job.is_none() {
+        for machine in &shown.nodes {
+            show_machine(&mut out, machine)?;
         }
     }
-    for j in jobs {
-        let words: Vec<String> = j["command"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(text)
-            .collect();
-        writeln!(
-            out,
-            "job {:<5} {:<24} {}",
-            j["job"].to_string(),
-            text(&j["state"]),
-            words.join(" ")
-        )?;
-        if !job.is_null() {
-            for key in [
-                "submitter",
-                "project",
-                "machine",
-                "attempt",
-                "fails",
-                "exit",
-                "last_attempt",
-                "run_ms",
-                "peak_mb",
-                "output",
-                "tail",
-            ] {
-                if !j[key].is_null() {
-                    writeln!(out, "  {key}: {}", text(&j[key]).trim_end())?;
-                }
-            }
+    for one in &shown.jobs {
+        let command = one.command.join(" ");
+        writeln!(out, "job {:<5} {:<24} {command}", one.job, one.state)?;
+        if job.is_some() {
+            show_details(&mut out, one)?;
         }
     }
-    for note in reply["notes"].as_array().into_iter().flatten() {
-        writeln!(out, "{}", text(note))?;
+    for note in &shown.notes {
+        writeln!(out, "{note}")?;
     }
     Ok(out.flush()?)
-}
-
-fn text(v: &Value) -> String {
-    v.as_str().map_or_else(|| v.to_string(), String::from)
 }
 
 fn main() {
@@ -256,9 +265,9 @@ fn main() {
         Some("run") => {
             let (job, key) = submit(&settings, &args[1..])?;
             eprintln!("caribou: job {job}, to follow it again: caribou attach {job}");
-            attach(&settings, &job, key)
+            attach(&settings, job, Some(key))
         }
-        Some("attach") => attach(&settings, &job_id(args.get(1))?.into(), Value::Null),
+        Some("attach") => attach(&settings, job_id(args.get(1))?, None),
         Some("submit") => {
             println!("job {}", submit(&settings, &args[1..])?.0);
             Ok(0)
@@ -270,8 +279,8 @@ fn main() {
         },
         Some("status") => status(&settings, &args[1..]).map(|_| 0),
         Some("cancel") => {
-            let id = job_id(args.get(1))?;
-            let done = call(&settings, &json!({"do": "cancel", "job": id}))?["cancelled"] == true;
+            let job = job_id(args.get(1))?;
+            let done = call(&settings, &Cancel { job })?.cancelled;
             println!(
                 "{}",
                 if done {
@@ -283,8 +292,8 @@ fn main() {
             Ok(0)
         }
         Some("forget") => {
-            let machine = args.get(1).ok_or(USAGE)?;
-            call(&settings, &json!({"do": "forget", "machine": machine}))?;
+            let machine = args.get(1).ok_or(USAGE)?.clone();
+            call(&settings, &Forget { machine })?;
             println!("forgotten; it comes back if its worker runs");
             Ok(0)
         }

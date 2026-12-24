@@ -2,8 +2,9 @@ use crate::code;
 use crate::folder;
 use crate::machine::{disk_free_mb, gpu_answers, machine_time, measure};
 use crate::progress::Progress;
+use crate::protocol::{Order, Report, Source};
 use crate::wire::{MB, NOT_THE_COMMAND, Res, Settings};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -38,36 +39,39 @@ impl Scope {
     }
 }
 
+/// What the worker leaves for the runner of one attempt.
+#[derive(Serialize, Deserialize)]
+pub struct Errand {
+    pub order: Order,
+    pub worker: String,
+    pub copy: PathBuf,
+    pub trash: PathBuf,
+    pub kept: PathBuf,
+}
+
 struct Runner {
     settings: Settings,
-    job: Value,
-    copy: PathBuf,
+    errand: Errand,
     code: PathBuf,
 }
 
 impl Runner {
-    fn text(&self, key: &str) -> Res<&str> {
-        self.job[key]
-            .as_str()
-            .ok_or(format!("the job has no {key}").into())
-    }
-
     fn empty(&self) -> Res<()> {
         if self.code.exists() {
-            let old = folder::move_into(&self.code, self.text("trash")?.as_ref())?;
+            let old = folder::move_into(&self.code, &self.errand.trash)?;
             let _ = folder::delete(&old);
         }
         Ok(())
     }
 
     fn fetch(&self) -> Res<()> {
-        let Some(commit) = self.job["source"]["commit"].as_str() else {
+        let Some(Source { commit, .. }) = &self.errand.order.source else {
             self.empty()?;
             return Ok(std::fs::create_dir_all(&self.code)?);
         };
         if let Err(e) = code::check_out(&self.settings, &self.code, commit) {
             eprintln!("caribou: starting this copy afresh: {e}");
-            let _ = std::fs::remove_file(self.copy.join("ready"));
+            let _ = std::fs::remove_file(self.errand.copy.join("ready"));
             self.empty()?;
             code::check_out(&self.settings, &self.code, commit)?;
         }
@@ -75,15 +79,14 @@ impl Runner {
     }
 
     fn progress(&self) -> Option<Progress> {
-        let named = self.job["source"]["resume"].as_array()?.iter();
-        let paths: Vec<String> = named.filter_map(|p| Some(p.as_str()?.into())).collect();
+        let paths = self.errand.order.source.as_ref()?.resume.clone();
         (!paths.is_empty()).then(|| Progress {
             settings: self.settings.clone(),
             code: self.code.clone(),
             paths,
-            packed: self.copy.join("progress.tar"),
-            from: json!({"worker": self.job["machine"], "job": self.job["job"],
-                "attempt": self.job["attempt"]}),
+            packed: self.errand.copy.join("progress.tar"),
+            worker: self.errand.worker.clone(),
+            attempt: (self.errand.order.job, self.errand.order.attempt),
         })
     }
 
@@ -92,7 +95,7 @@ impl Runner {
         let status = Command::new(program)
             .args(args)
             .current_dir(folder)
-            .env("T3CODE_PROJECT_ROOT", self.text("project")?)
+            .env("T3CODE_PROJECT_ROOT", &self.errand.order.project)
             .env("T3CODE_WORKTREE_PATH", &self.code)
             .stdin(Stdio::null())
             .status();
@@ -106,8 +109,8 @@ impl Runner {
     }
 
     fn set_up(&self) -> Res<Option<ExitStatus>> {
-        let ready = self.copy.join("ready");
-        if self.job["source"].is_null() || ready.exists() {
+        let ready = self.errand.copy.join("ready");
+        if self.errand.order.source.is_none() || ready.exists() {
             return Ok(None);
         }
         let script = match code::setup_script(&self.code) {
@@ -131,8 +134,10 @@ impl Runner {
     }
 
     fn save_results(&self, begun: SystemTime) -> Res<Option<String>> {
-        let named = self.job["source"]["out"].as_array().into_iter().flatten();
-        let mut paths: Vec<&str> = named.filter_map(Value::as_str).collect();
+        let Some(source) = &self.errand.order.source else {
+            return Ok(None);
+        };
+        let mut paths: Vec<&str> = source.out.iter().map(String::as_str).collect();
         paths.retain(|path| {
             let made = self.code.join(path).symlink_metadata().is_ok();
             if !made {
@@ -163,13 +168,13 @@ impl Runner {
         } else {
             format!("{} MB is too large to send", total / MB)
         };
-        let kept = Path::new(self.text("kept")?);
+        let kept = &self.errand.kept;
         for path in &paths {
             let to = kept.join(path);
             std::fs::create_dir_all(to.parent().ok_or("bad path")?)?;
             std::fs::rename(self.code.join(path), to)?;
         }
-        let machine = self.text("machine")?;
+        let machine = &self.errand.worker;
         eprintln!(
             "caribou: {why}, so it stays on {machine} in {}",
             kept.display()
@@ -177,9 +182,9 @@ impl Runner {
         Ok(None)
     }
 
-    fn blame_machine(&self) -> Res<Option<Value>> {
-        let gpu = self.job["booked"]["vram_mb"].as_u64() > Some(0);
-        let free = disk_free_mb(&self.copy).unwrap_or(u64::MAX);
+    fn blame_machine(&self) -> Res<Option<Report>> {
+        let gpu = self.errand.order.booked.vram_mb > 0;
+        let free = disk_free_mb(&self.errand.copy).unwrap_or(u64::MAX);
         let why = if free < self.settings.disk_reserve_mb {
             "its machine's disk is nearly full"
         } else if gpu && !gpu_answers() {
@@ -188,10 +193,13 @@ impl Runner {
             return Ok(None);
         };
         eprintln!("caribou: {why}, so this attempt does not count");
-        Ok(Some(json!({"why": why})))
+        Ok(Some(Report {
+            why: Some(why.into()),
+            ..Report::default()
+        }))
     }
 
-    fn run(&self) -> Res<Value> {
+    fn run(&self) -> Res<Report> {
         let scope = Arc::new(Scope::own()?);
         let peak = Arc::new(AtomicU64::new(0));
         let (sampled, scope_again) = (peak.clone(), scope.clone());
@@ -209,17 +217,16 @@ impl Runner {
             if !killed && let Some(blame) = self.blame_machine()? {
                 return Ok(blame);
             }
-            return Ok(json!({"exit": status.code(), "out_of_memory": self.note_memory(killed)}));
+            return Ok(Report {
+                exit: status.code().map(i64::from),
+                out_of_memory: self.note_memory(killed),
+                ..Report::default()
+            });
         }
-        let folder = self
-            .code
-            .join(self.job["source"]["folder"].as_str().unwrap_or(""));
-        let words: Vec<&str> = self.job["command"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
+        let order = &self.errand.order;
+        let inside = order.source.as_ref().map_or("", |s| &s.folder);
+        let folder = self.code.join(inside);
+        let words: Vec<&str> = order.command.iter().map(String::as_str).collect();
 
         std::fs::create_dir_all(&folder)?;
         let resumed = progress.as_ref().map_or(Ok(false), Progress::restore)?;
@@ -248,17 +255,21 @@ impl Runner {
             eprintln!("caribou: the results are lost: {e}");
             None
         });
-        Ok(
-            json!({"exit": status.code(), "out_of_memory": self.note_memory(killed),
-            "result": result, "run_ms": (!resumed).then_some(run_ms), "cpu_ms": cpu_ms,
-            "peak_mb": peak.load(Ordering::Relaxed).div_ceil(MB),
-            "busy_percent": (busy_after - busy) * 100 / (total_after - total).max(1)}),
-        )
+        Ok(Report {
+            exit: status.code().map(i64::from),
+            out_of_memory: self.note_memory(killed),
+            why: None,
+            result,
+            run_ms: (!resumed).then_some(run_ms),
+            cpu_ms: Some(cpu_ms),
+            peak_mb: Some(peak.load(Ordering::Relaxed).div_ceil(MB)),
+            busy_percent: Some((busy_after - busy) * 100 / (total_after - total).max(1)),
+        })
     }
 
     fn note_memory(&self, killed: bool) -> bool {
         if killed {
-            let booked = &self.job["booked"]["ram_mb"];
+            let booked = self.errand.order.booked.ram_mb;
             eprintln!("caribou: stopped for using more memory than it booked ({booked} MB)");
         }
         killed
@@ -267,18 +278,16 @@ impl Runner {
 
 /// What it leaves in `report` is how the worker learns it finished.
 pub fn run(settings: &Settings, order: &Path, report: &Path) -> Res<()> {
-    let job: Value = serde_json::from_str(&std::fs::read_to_string(order)?)?;
-    let copy = PathBuf::from(job["copy"].as_str().ok_or("the job has no copy")?);
+    let errand: Errand = serde_json::from_str(&std::fs::read_to_string(order)?)?;
     let runner = Runner {
         settings: settings.clone(),
-        code: copy.join("code"),
-        copy,
-        job,
+        code: errand.copy.join("code"),
+        errand,
     };
     let done = runner
         .run()
         .inspect_err(|_| eprintln!("caribou: this attempt could not finish"))?;
     let partial = report.with_extension("partial");
-    std::fs::write(&partial, done.to_string())?;
+    std::fs::write(&partial, serde_json::to_string(&done)?)?;
     Ok(std::fs::rename(partial, report)?)
 }

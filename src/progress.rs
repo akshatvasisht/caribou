@@ -1,7 +1,8 @@
 use crate::folder::delete;
 use crate::machine::{disk_free_mb, measure};
-use crate::wire::{self, MB, Res, STALLED, Settings};
-use serde_json::{Value, json};
+use crate::protocol::{Attempt, Done, Load, Loaded, Request, Save, Saved};
+use crate::wire::{self, Answer, MB, Res, STALLED, Settings};
+use serde::de::DeserializeOwned;
 use std::fs::File;
 use std::io::{BufReader, Error, ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -29,7 +30,8 @@ pub struct Progress {
     pub code: PathBuf,
     pub paths: Vec<String>,
     pub packed: PathBuf,
-    pub from: Value,
+    pub worker: String,
+    pub attempt: Attempt,
 }
 
 impl Progress {
@@ -70,12 +72,9 @@ impl Progress {
         Ok(())
     }
 
-    fn ask(&self, kind: &str, bytes: u64) -> Res<(BufReader<TcpStream>, Value)> {
+    fn open<T: DeserializeOwned>(&self, request: &Request) -> Res<(BufReader<TcpStream>, T)> {
         let stream = wire::connect(&self.settings)?;
-        let mut request = self.from.clone();
-        request["do"] = kind.into();
-        request["bytes"] = bytes.into();
-        wire::write_message(&stream, &request)?;
+        wire::write_request(&stream, request)?;
         let mut input = BufReader::new(stream);
         let reply = wire::read_reply(&mut input)?;
         input.get_ref().set_read_timeout(Some(STALLED))?;
@@ -84,8 +83,9 @@ impl Progress {
     }
 
     fn receive(&self) -> Res<bool> {
-        let (input, reply) = self.ask("load", 0)?;
-        let Some(bytes) = reply["bytes"].as_u64() else {
+        let job = self.attempt.0;
+        let (input, Loaded { bytes: Some(bytes) }) = self.open(&Request::Load(Load { job }))?
+        else {
             return Ok(false);
         };
         check_room(&self.code, self.settings.disk_reserve_mb, bytes * 2)?;
@@ -95,9 +95,17 @@ impl Progress {
 
     fn send(&self) -> Res<()> {
         let bytes = self.packed.metadata()?.len();
-        let (mut input, _) = self.ask("save", bytes)?;
+        let (job, attempt) = self.attempt;
+        let save = Request::Save(Save {
+            worker: self.worker.clone(),
+            job,
+            attempt,
+            bytes,
+            received: PathBuf::new(),
+        });
+        let (mut input, Done {}) = self.open(&save)?;
         copy_all(File::open(&self.packed)?, input.get_ref(), bytes)?;
-        match wire::read_reply(&mut input)?["saved"] == true {
+        match wire::read_reply::<Saved>(&mut input)?.saved {
             true => Ok(()),
             false => Err("this attempt was given up".into()),
         }
@@ -154,20 +162,18 @@ pub struct Shelf {
 }
 
 impl Shelf {
-    fn file(&self, job: &Value) -> PathBuf {
+    fn file(&self, job: i64) -> PathBuf {
         self.folder.join(format!("{job}.progress"))
     }
 
-    /// Only `keep` makes it count.
-    pub fn receive(&self, request: &Value, input: &mut BufReader<TcpStream>) -> Res<PathBuf> {
-        let job = request["job"].as_u64().ok_or("job missing")?;
-        let bytes = request["bytes"].as_u64().ok_or("bytes missing")?;
+    pub fn receive(&self, save: &mut Save, input: &mut BufReader<TcpStream>) -> Res<()> {
+        let (job, bytes) = (save.job, save.bytes);
         if let Err(e) = check_room(&self.folder, self.reserve_mb, bytes) {
             let why = format!("on the coordinator: {e}");
-            wire::write_message(input.get_ref(), &json!({"error": why}))?;
+            Answer::refusal(&why).send(input.get_ref())?;
             return Err(e);
         }
-        wire::write_message(input.get_ref(), &json!({}))?;
+        wire::write_reply(input.get_ref(), &Done {})?;
         input.get_ref().set_read_timeout(Some(STALLED))?;
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
         let part = self.folder.join(format!("{job}.{}.part", now.as_nanos()));
@@ -177,29 +183,30 @@ impl Shelf {
         done.inspect_err(|_| {
             let _ = std::fs::remove_file(&part);
         })?;
-        Ok(part)
+        save.received = part;
+        Ok(())
     }
 
-    pub fn send(&self, request: &Value, stream: &TcpStream) -> Res<()> {
-        let Ok(file) = File::open(self.file(&request["job"])) else {
-            return wire::write_message(stream, &json!({}));
+    pub fn send(&self, load: &Load, stream: &TcpStream) -> Res<()> {
+        let Ok(file) = File::open(self.file(load.job)) else {
+            return wire::write_reply(stream, &Loaded { bytes: None });
         };
         stream.set_write_timeout(Some(STALLED))?;
         let bytes = file.metadata()?.len();
-        wire::write_message(stream, &json!({"bytes": bytes}))?;
+        wire::write_reply(stream, &Loaded { bytes: Some(bytes) })?;
         copy_all(file, stream, bytes)
     }
 
-    pub fn keep(&self, job: &Value, part: &Path) -> Res<()> {
-        Ok(std::fs::rename(part, self.file(job))?)
+    pub fn keep(&self, save: &Save) -> Res<()> {
+        Ok(std::fs::rename(&save.received, self.file(save.job))?)
     }
 
-    pub fn forget(&self, job: &Value) {
+    pub fn forget(&self, job: i64) {
         let _ = std::fs::remove_file(self.file(job));
     }
 
-    pub fn tidy(&self, open: &[&Value]) -> Res<()> {
-        let wanted: Vec<PathBuf> = open.iter().map(|job| self.file(job)).collect();
+    pub fn tidy(&self, open: &[i64]) -> Res<()> {
+        let wanted: Vec<PathBuf> = open.iter().map(|job| self.file(*job)).collect();
         for entry in std::fs::read_dir(&self.folder)? {
             let path = entry?.path();
             let ours = path

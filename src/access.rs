@@ -60,7 +60,7 @@ impl Access {
         }
     }
 
-    pub fn refusal(&self, caller: &Value, request: &Value) -> Option<String> {
+    pub fn refusal(&self, caller: &Value, worker: Option<&str>) -> Option<String> {
         let Access::Tailscale { owner } = self else {
             return None;
         };
@@ -69,7 +69,8 @@ impl Access {
             return Some("this is not one of the owner's devices".into());
         }
         let name = worker_name(caller);
-        let speaks_for = request["worker"].as_str().unwrap_or(&name);
-        (speaks_for != name).then(|| format!("the worker on this machine must be called {name}"))
+        worker
+            .is_some_and(|worker| worker != name)
+            .then(|| format!("the worker on this machine must be called {name}"))
     }
 }
