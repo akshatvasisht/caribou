@@ -23,7 +23,7 @@ use protocol::{
 use std::ffi::OsString;
 use std::io::Write;
 use std::num::NonZeroU32;
-use wire::{NOT_THE_COMMAND, Res, Settings, call, insist};
+use wire::{NOT_THE_COMMAND, Res, SECOND_MS, Settings, call, insist};
 
 const USAGE: &str = "usage:
   caribou run [--cores N] [--ram-mb N] [--vram-mb N] [--in PATH] [--out PATH] [--resume PATH]
@@ -169,6 +169,18 @@ fn run(settings: &Settings, args: &[String]) -> Res<i32> {
     Ok(worst)
 }
 
+/// The last line, so that `2>&1 | tail` still shows what the exit code was.
+fn show_end(job: &Job) {
+    let took = job
+        .run_ms
+        .map(|ms| format!(" in {} s", ms / SECOND_MS as i64));
+    let exit = job.exit.map(|code| format!(", exit code {code}"));
+    let last = job.last_attempt.as_ref().filter(|how| **how != job.state);
+    let last = last.map(|how| format!(", last attempt: {how}"));
+    let more: String = [took, exit, last].into_iter().flatten().collect();
+    eprintln!("caribou: job {} {}{more}", job.job, job.state);
+}
+
 fn attach(settings: &Settings, id: i64, key: Option<String>, before: &mut Brought) -> Res<i32> {
     let mut seen = Follow {
         job: id,
@@ -195,9 +207,7 @@ fn attach(settings: &Settings, id: i64, key: Option<String>, before: &mut Brough
         shown.flush()?;
         if job.closed && text.is_empty() {
             bring_back(settings, &job, before)?;
-            if job.state != "completed" {
-                eprintln!("caribou: job {id} {}", job.state);
-            }
+            show_end(&job);
             return Ok(match (job.state.as_str(), job.exit) {
                 ("completed" | "failed", Some(code)) => code as i32,
                 _ => NOT_THE_COMMAND,

@@ -157,8 +157,8 @@ machine, a machine before the pool. Say what failed in `caribou status`.
 - **Git carries both ways,** through one store on the coordinator's host. Code out: a snapshot including uncommitted
   changes, so a job can start with the submitter's machine off. Results back: what `--out` names, to the same place
   in the submitter's project. If the submitter is away it waits for `attach`.
-- A result over a size limit stays on its machine and Caribou prints where. Output over it is not kept. Submodules and
-  Git LFS files are sent whole, so no machine needs access to where they come from.
+- A result over a size limit stays on its machine and Caribou prints where. Output over it loses its middle, not its
+  end. Submodules and Git LFS files are sent whole, so no machine needs access to where they come from.
 - **Edits are never lost:** a result does not replace a file of the sent code that was edited here since.
 - **Data outside the project is never moved:** `--in` limits the job to machines that have it. Workers look for a path
   when a job asks, so there is no list to keep true, and any storage or network works.

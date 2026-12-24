@@ -133,6 +133,7 @@ impl Runner {
         })
     }
 
+    /// Python keeps what it prints to itself until it ends, and if it is killed that is lost.
     fn command(&self, words: &[&str], folder: &Path) -> Res<ExitStatus> {
         let (program, args) = words.split_first().ok_or("no command given")?;
         let status = Command::new(program)
@@ -140,6 +141,7 @@ impl Runner {
             .current_dir(folder)
             .env("T3CODE_PROJECT_ROOT", &self.errand.order.project)
             .env("T3CODE_WORKTREE_PATH", &self.code)
+            .env("PYTHONUNBUFFERED", "1")
             .stdin(Stdio::null())
             .status();
         status.or_else(|e| {
@@ -323,8 +325,10 @@ impl Runner {
     }
 }
 
-/// What it leaves in `report` is how the worker learns it finished.
+/// What it leaves in `report` is how the worker learns it finished. Its output stays open for reading here too: if
+/// the worker dies, a command that prints would else be stopped by a signal and taken for one that failed.
 pub fn run(settings: &Settings, order: &Path, report: &Path) -> Res<()> {
+    let _reader = std::fs::File::open("/proc/self/fd/1")?;
     std::fs::write("/proc/self/oom_score_adj", KILLED_FIRST)?;
     let errand: Errand = serde_json::from_str(&std::fs::read_to_string(order)?)?;
     let runner = Runner {
@@ -332,9 +336,11 @@ pub fn run(settings: &Settings, order: &Path, report: &Path) -> Res<()> {
         code: errand.copy.join("code"),
         errand,
     };
-    let done = runner
-        .run()
-        .inspect_err(|_| eprintln!("caribou: this attempt could not finish"))?;
+    let done = runner.run().unwrap_or_else(|e| {
+        let why = format!("could not finish: {e}");
+        eprintln!("caribou: {why}");
+        Outcome::failed(&why, Measured::default())
+    });
     let partial = report.with_extension("partial");
     std::fs::write(&partial, serde_json::to_string(&done)?)?;
     Ok(std::fs::rename(partial, report)?)

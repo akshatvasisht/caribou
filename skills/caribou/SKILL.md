@@ -15,7 +15,8 @@ output. Run quick commands, and ones that change this machine or need its runnin
   so if no machine has it.
 - **Environment variables are not sent.** Put them in the command: `caribou run -- env NAME=value COMMAND`. Never put
   a secret there: commands are kept and shown in `caribou status`. Read it from a file on the machine.
-- **Errors and output come back together,** both on standard output.
+- **Errors and output come back together,** both on standard output. To read only the end, add `2>&1 | tail -c 4000`:
+  the last line has the exit code. `caribou status JOB` shows the end again.
 - **Nothing comes back unless named:** `--out PATH` for each file or folder it makes.
 - **Exit code 125 is not the command's.** The code may be fine: read the reason Caribou printed. If it was memory,
   run again with a higher `--ram-mb`.

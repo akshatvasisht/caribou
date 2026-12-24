@@ -126,6 +126,22 @@ fn listen_for_news(settings: Settings, worker: String, news: Arc<AtomicBool>) {
     }
 }
 
+/// Keeps what fits, and of the rest only the end, where a command says what went wrong.
+fn keep_both_ends(mut output: impl Read, log: &mut File, most: u64) -> std::io::Result<()> {
+    if std::io::copy(&mut output.by_ref().take(most), log)? < most {
+        return Ok(());
+    }
+    writeln!(
+        log,
+        "\ncaribou: the output is over {most} bytes, so of the rest only the end is kept"
+    )?;
+    let mut end = Vec::new();
+    while output.by_ref().take(OUTPUT_BYTES).read_to_end(&mut end)? > 0 {
+        end.drain(..end.len().saturating_sub(OUTPUT_BYTES as usize));
+    }
+    log.write_all(&end)
+}
+
 fn worker_unit(name: &str) -> String {
     format!("caribouworker-{name}.service")
 }
@@ -366,15 +382,7 @@ impl Worker {
         println!("job {} attempt {}: started", attempt.0, attempt.1);
         let most = self.settings.largest_transfer_mb * MB;
         let writing = std::thread::spawn(move || {
-            let kept = std::io::copy(&mut (&mut output).take(most), &mut log);
-            let said = match kept {
-                Ok(kept) if kept == most => writeln!(
-                    log,
-                    "\ncaribou: the output is over {most} bytes, so the rest is not kept"
-                ),
-                kept => kept.map(drop),
-            };
-            if let Err(e) = said {
+            if let Err(e) = keep_both_ends(&mut output, &mut log, most) {
                 println!("job {} attempt {}: output lost: {e}", attempt.0, attempt.1);
             }
             let _ = std::io::copy(&mut output, &mut std::io::sink());

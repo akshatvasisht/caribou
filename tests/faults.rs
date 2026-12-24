@@ -522,12 +522,22 @@ fn a_frozen_worker_takes_its_jobs_down_and_comes_back() {
 }
 
 #[test]
+fn a_job_that_prints_while_its_worker_dies_is_tried_again() {
+    let pool = Pool::start();
+    let job = pool.submit_script("test $CARIBOU_ATTEMPT = 1 || yes");
+    pool.wait("start", |p| p.status(job).contains("tail: y"));
+    pool.signal_worker(0, "KILL");
+    pool.wait_for(job, "completed");
+}
+
+#[test]
 fn a_job_over_its_memory_is_stopped_without_hurting_others() {
     let pool = Pool::with(json!({"cores": 2}));
     let neighbour = pool.submit(&["--", "sleep", "3"]);
-    let greedy = pool.submit(&["--", "python3", "-c", "x = bytearray(300 * 1024 * 1024)"]);
+    let script = "print('said'); x = bytearray(300 * 1024 * 1024)";
+    let greedy = pool.submit(&["--", "python3", "-c", script]);
     let status = pool.wait_for(greedy, "out of memory");
-    assert!(status.contains("more memory than it booked (64 MB)"));
+    assert!(status.contains("said\ncaribou: stopped for using more memory than it booked (64 MB)"));
     let learned = status.contains("fails: 0") && status.contains("peak_mb: 64");
     assert!(learned, "{status}");
     assert!(pool.wait_for(neighbour, "completed").contains("fails: 0"));
@@ -666,12 +676,13 @@ fn a_git_error_is_not_taken_for_a_folder_without_git() {
 }
 
 #[test]
-fn output_past_the_limit_is_not_kept() {
+fn of_output_past_the_limit_only_the_end_is_kept() {
     let pool = Pool::start();
-    let job = pool.submit_script("yes | head -c 3000000; exit 3");
+    let job = pool.submit_script("yes | head -c 3000000; echo why; exit 3");
     assert!(pool.wait_for(job, "failed").contains("exit: 3"));
     let output = read(pool.output(job));
-    assert!(output.ends_with("the rest is not kept\n") && output.len() < 1_100_000);
+    assert!(output.contains("only the end is kept\ny\n") && output.ends_with("y\nwhy\n"));
+    assert!(output.len() < 1_200_000);
 }
 
 #[test]
@@ -868,6 +879,11 @@ fn run_sends_the_code_as_it_is_and_brings_results_back() {
     let (code, shown, said) = pool.run_in(&folder.join("part"), &args);
     let expected = "setting up\nnew\nfile\nuntracked\ncache\npart\nt3.json\n1\n";
     assert_eq!((code, shown.as_str()), (3, expected), "{said}");
+    let last = said.lines().last().unwrap_or_default();
+    assert!(
+        last.starts_with("caribou: job 1 failed in ") && last.ends_with(" s, exit code 3"),
+        "{said}"
+    );
     let blamed = "outcome = 'failed' AND (SELECT fault FROM attempts) = 'job'";
     assert_eq!(pool.count(blamed), 1);
     assert_eq!(read(folder.join("made/deep/result")), "1\r\n");
@@ -969,6 +985,17 @@ fn a_copy_that_cannot_be_cleaned_does_not_stop_the_next_job() {
     pool.wait("trash to be deleted", |p| {
         std::fs::read_dir(p.kept(0, "trash")).is_ok_and(|mut d| d.next().is_none())
     });
+}
+
+#[test]
+fn an_attempt_that_cannot_finish_says_why() {
+    let pool = Pool::start();
+    let broken = "case \"$*\" in *' fetch '*) echo broken on purpose >&2; exit 1; esac";
+    pool.fake("git", &format!("{broken}; exec /usr/bin/git \"$@\""));
+    let job = pool.submit_from("", &pool.project(), &["--", "true"]);
+    let shown = pool.wait_for(job, "waiting to try again");
+    let why = "last_attempt: could not finish: git fetch: broken on purpose";
+    assert!(shown.contains(why), "{shown}");
 }
 
 #[test]
