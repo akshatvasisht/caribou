@@ -23,8 +23,7 @@ const SCHEMA: &str = "
   CREATE INDEX IF NOT EXISTS jobs_owed ON jobs (result) WHERE result IS NOT NULL AND delivered = 0;
   CREATE INDEX IF NOT EXISTS jobs_closed ON jobs (closed);
   CREATE INDEX IF NOT EXISTS jobs_alike ON jobs (project, command);
-  CREATE INDEX IF NOT EXISTS jobs_same ON jobs (tree, command) WHERE tree IS NOT NULL;
-  CREATE INDEX IF NOT EXISTS jobs_turns ON jobs (submitter, closed);";
+  CREATE INDEX IF NOT EXISTS jobs_same ON jobs (tree, command) WHERE tree IS NOT NULL;";
 
 pub const BROKEN: &str = "broken-database-";
 const DATABASE: &str = "caribou.db";

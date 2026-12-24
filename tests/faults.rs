@@ -1839,7 +1839,7 @@ fn a_silent_machine_loses_its_job_when_its_lease_ends() {
     let pool = Pool::coordinator(&[], 1000);
     pool.pretend(0, 4);
     let old_lease = pool.tell("renew", 0, json!({"running": [], "lease": 60_000}));
-    assert_eq!(old_lease["join"], true);
+    assert_eq!(old_lease, Value::Null);
     let begun = Instant::now();
     let job = pool.submit(&["--", "true"]);
     assert_eq!(pool.placed(job), Some(0));
@@ -1854,12 +1854,11 @@ fn a_silent_machine_loses_its_job_when_its_lease_ends() {
 }
 
 #[test]
-fn the_kernel_is_told_whose_turn_it_is_and_who_is_overdue() {
+fn the_kernel_is_told_who_sent_a_job_and_whether_it_is_overdue() {
     let pool = Pool::coordinator(&[], 60);
     pool.pretend(0, 1);
     let submit = |thread: &str| pool.submit_from(thread, &pool.dir, &["--", "true"]);
     let running = submit("a");
-    pool.cancel(submit("b"));
     let old = submit("b");
     sleep(2100);
     pool.beat(0, json!([[running, 0]]));
@@ -1871,7 +1870,6 @@ fn the_kernel_is_told_whose_turn_it_is_and_who_is_overdue() {
     };
     assert!(b["job"] == old && a["job"] == new && b["who"] != a["who"]);
     let number = |of: &Value, what: &str| of[what].as_u64().unwrap();
-    assert!(0 < number(b, "since") && number(b, "since") < number(a, "since"));
     let overdue =
         |ask| number(ask, "submitted") + number(&facts, "patience") <= number(&facts, "now");
     assert!(

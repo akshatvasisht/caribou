@@ -117,8 +117,8 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
 
 `Order.lean` is the rule. What it cannot say is why:
 
-- Threads take turns, so one with many jobs cannot block the rest. Within a thread, quick jobs go first, so few wait
-  for a long one, and new commands before those, so their time becomes known.
+- Threads take turns, so one with many jobs cannot block the rest. In each turn, what has waited longest for its length
+  goes first: quick jobs soon, a long one in the end, and new commands before both, so their time becomes known.
 - Booked capacity decides what fits, and real use only chooses between machines that fit. An estimate never stops a
   job, and a job waits for a faster machine only to finish sooner.
 - No margins or tuned numbers: those tried did no better, or worse, on varied jobs.

@@ -53,10 +53,10 @@ def c (cores gpu : Nat) : Res (Fin 3) := fun i => if i = 0 then cores else if i 
 def machine (n cores gpu : Nat) : Event (Fin 3) := .join ⟨n, c cores gpu, .up⟩
 def work (j cores : Nat) : Event (Fin 3) := .submit ⟨j, c cores 0, fun _ => 0, 0⟩
 def after (es : List (Event (Fin 3))) : State (Fin 3) := es.foldl (step 100) State.empty
-def ask (j : Nat) (who := 0) (since := 0) (submitted := 1000) (only : Option (List Nat) := none)
+def ask (j : Nat) (who := 0) (submitted := 1000) (only : Option (List Nat) := none)
     (runs : List (Nat × List Nat) := []) (failed : List Nat := []) (lost := false)
     (erred : List Nat := []) : Ask :=
-  ⟨j, who, since, submitted, only, failed.map (⟨·, 100, lost⟩), erred, runs⟩
+  ⟨j, who, submitted, only, failed.map (⟨·, 100, lost⟩), erred, runs⟩
 /-- Placed jobs whose submitters alone matter. -/
 def of (who : List Nat) : List Going := who.map (⟨99, ·, 0, []⟩)
 def idle (n : Nat) : Seen := ⟨n, 0, 0, none, none⟩
@@ -77,14 +77,17 @@ def books (learned : Res (Fin 3)) :=
 #guard books (c 16 12) = [16, 12, 0]
 #guard books (c 16 18) = [4, 18, 0]
 
--- One submitter with many jobs does not block another, and a tie goes to who has waited longest.
+-- One submitter with many jobs does not block another.
 #guard (inTurn (facts [ask 1, ask 2, ask 3 1, ask 4 1])).map (·.2.job) = [1, 3, 2, 4]
 #guard (inTurn (facts [ask 1, ask 2, ask 3 1] (going := of [0]))).map (·.2.job) = [3, 1, 2]
-#guard (inTurn (facts [ask 1 0 9, ask 2 1 5])).map (·.2.job) = [2, 1]
--- A submitter's own jobs go shortest first, by the machine where they are fastest, and new ones before
--- those. Another submitter's turn does not move.
-def long (j time : Nat) (who := 0) := ask j who (runs := [(1, []), (2, [1, time, 9999])])
-#guard (inTurn (facts [long 1 9, long 2 7, ask 3, long 4 1, long 5 900 1])).map (·.2.job) = [3, 5, 4, 2, 1]
+-- In one turn the shortest goes first, by the machine where it is fastest, and new commands before those.
+-- Another submitter's turn does not move.
+def long (j time : Nat) (who := 0) (submitted := 990) :=
+  ask j who submitted (runs := [(1, []), (2, [1, time, 9999])])
+#guard (inTurn (facts [long 1 9, long 2 7, ask 3 (submitted := 990), long 4 2, long 5 900 1])).map (·.2.job)
+    = [3, 5, 4, 2, 1]
+-- One that has waited long goes before a shorter one that has not.
+#guard (inTurn (facts [long 1 9 (submitted := 900), long 2 2 1])).map (·.2.job) = [1, 2]
 -- A smaller job uses what an older one cannot, until the older one is overdue.
 #guard placed (facts [ask 2, ask 3]) [machine 1 4 0, work 1 1, .place 1 [(1, c 1 0)], work 2 4, work 3 1]
     = [(1, [1]), (3, [1])]

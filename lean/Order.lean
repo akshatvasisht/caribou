@@ -19,11 +19,10 @@ structure Failure where
   time : Nat
   lost : Bool
 
-/-- What the caller knows about a waiting job. `since` is when its submitter's last job closed. -/
+/-- What the caller knows about a waiting job. -/
 structure Ask where
   job : Nat
   who : Nat
-  since : Nat
   submitted : Nat
   /-- The machines it may use, if not all. -/
   only : Option (List Nat)
@@ -83,9 +82,6 @@ def turns : List Nat → List Ask → List (Nat × Ask)
   | _, [] => []
   | placed, a :: rest => (placed.count a.who, a) :: turns (a.who :: placed) rest
 
-def before (x y : Nat × Ask) : Bool :=
-  decide (x.1 < y.1 ∨ (x.1 = y.1 ∧ x.2.since ≤ y.2.since))
-
 /-- Times are sorted, so this is the median. -/
 def median (times : List Nat) : Nat := times.getD (times.length / 2) 0
 
@@ -94,10 +90,14 @@ time becomes known. -/
 def usual (a : Ask) : Nat :=
   (((a.runs.map (·.2)).filter (!·.isEmpty)).map median).min?.getD 0
 
-/-- A submitter's own jobs go shortest first, so that few wait for a long one. `asks` is oldest first,
-and equals stay in that order. -/
+/-- It has waited longer for its length. So quick jobs go first, and no stream of them holds up a long one
+for ever. -/
+def moreDue (f : Facts ι) (x y : Ask) : Bool :=
+  decide ((f.now - y.submitted) * max 1 (usual x) ≤ (f.now - x.submitted) * max 1 (usual y))
+
+/-- `asks` is oldest first, and equals stay in that order. -/
 def inTurn (f : Facts ι) : List (Nat × Ask) :=
-  (turns (f.going.map (·.who)) (f.asks.mergeSort fun x y => decide (usual x ≤ usual y))).mergeSort before
+  (turns (f.going.map (·.who)) (f.asks.mergeSort (moreDue f))).mergeSort fun x y => decide (x.1 ≤ y.1)
 
 theorem turns_jobs : ∀ (asks : List Ask) (placed : List Nat), (turns placed asks).map (·.2) = asks
   | [], _ => rfl
@@ -105,14 +105,13 @@ theorem turns_jobs : ∀ (asks : List Ask) (placed : List Nat), (turns placed as
 
 /-- **Nobody is left out.** -/
 theorem inTurn_perm (f : Facts ι) : ((inTurn f).map (·.2)).Perm f.asks := by
-  refine ((List.mergeSort_perm _ before).map (·.2)).trans ?_
+  refine ((List.mergeSort_perm (turns _ _) _).map (·.2)).trans ?_
   rw [turns_jobs]
   exact List.mergeSort_perm _ _
 
 /-- **Turns are kept.** Nobody's next job goes ahead of someone who has had fewer turns. -/
 theorem inTurn_sorted (f : Facts ι) : (inTurn f).Pairwise fun x y => x.1 ≤ y.1 := by
-  have := List.pairwise_mergeSort (le := before) (by grind [before]) (by grind [before])
-  exact (this _).imp (by grind [before])
+  exact (List.pairwise_mergeSort (by grind) (by grind) _).imp of_decide_eq_true
 
 /-! ## What to book -/
 

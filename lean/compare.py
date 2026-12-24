@@ -31,15 +31,12 @@ class Kernel:
         exe = os.path.join(HERE, ".lake/build/bin/cariboukernel")
         self.process = subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.state = {"nodes": [], "queue": [], "alloc": [], "next": 0, "clock": 0}
-        self.since = {}
         for n, cores in cores_of.items():
             cap = {"cores": cores, "ram_mb": JOBS, "vram_mb": 0, "local": JOBS}
             self.tell(0, {"type": "join", "node": {"id": n, "cap": cap, "mode": "up"}})
     def stop(self):
         self.process.stdin.close()
         self.process.wait()
-    def closed(self, now, who):
-        self.since[who] = int(now * 1000)
     def tell(self, now, event):
         for a in self.state["alloc"]:
             for part in a["parts"]:
@@ -49,7 +46,7 @@ class Kernel:
         self.process.stdin.flush()
         self.state = json.loads(self.process.stdout.readline())["state"]
     def place(self, now, waiting, running, runs):
-        asks = [{"job": j["id"], "who": j["who"], "since": self.since.get(j["who"], 0), "only": None, "failures": [], "erred": [],
+        asks = [{"job": j["id"], "who": j["who"], "only": None, "failures": [], "erred": [],
                  "submitted": int(j["at"] * 1000),
                  "runs": [[m, sorted(int(s * 1000) for s in runs[j["command"], m])]
                           for m in self.cores_of if (j["command"], m) in runs]} for j in waiting]
@@ -71,7 +68,6 @@ class RoundRobin:
         self.cores_of = cores_of
     def tell(self, now, event):
         pass
-    closed = tell
     def stop(self):
         pass
     def place(self, now, waiting, running, runs):
@@ -98,7 +94,6 @@ def simulate(policy, jobs, slower, known={}):
             runs[key] = (runs.get(key, []) + [seconds])[-SETTINGS["learn_from_runs"]:]
             took.append(now - job["at"])
             policy.tell(now, {"type": "complete", "job": n, "attempt": 0})
-            policy.closed(now, job["who"])
         else:
             job = coming.pop()
             now = job["at"]

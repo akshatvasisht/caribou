@@ -319,30 +319,28 @@ impl Coordinator {
 
     fn facts(&self) -> Res<Facts> {
         let mut open = self.db.prepare(
-            "SELECT id, dense_rank() OVER (ORDER BY submitter),
-               coalesce((SELECT max(closed) FROM jobs WHERE submitter = mine.submitter), 0), submitted, placed,
-               machine, paths FROM jobs AS mine WHERE closed IS NULL ORDER BY id",
+            "SELECT id, dense_rank() OVER (ORDER BY submitter), submitted, placed, machine, paths
+             FROM jobs WHERE closed IS NULL ORDER BY id",
         )?;
         let (mut asks, mut going) = (Vec::new(), Vec::new());
         let mut rows = open.query([])?;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
-            let paths: Vec<String> = serde_json::from_str(&row.get::<_, String>(6)?)?;
+            let paths: Vec<String> = serde_json::from_str(&row.get::<_, String>(5)?)?;
             let mut runs = self.runs_like(id)?;
             if let Some(alloc) = self.state.alloc.iter().find(|a| a.spec.id == id) {
                 going.push(Going {
                     job: id,
                     who: row.get(1)?,
-                    placed: row.get(4)?,
+                    placed: row.get(3)?,
                     runs: runs.remove(&alloc.node()).unwrap_or_default(),
                 });
             } else {
                 asks.push(Waiting {
                     job: id,
                     who: row.get(1)?,
-                    since: row.get(2)?,
-                    submitted: row.get(3)?,
-                    only: self.may_use(row.get(5)?, &paths),
+                    submitted: row.get(2)?,
+                    only: self.may_use(row.get(4)?, &paths),
                     failures: self.failures_of(id)?,
                     erred: self.erred(id)?,
                     runs: runs.into_iter().collect(),

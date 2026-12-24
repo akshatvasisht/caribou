@@ -132,7 +132,6 @@ pub struct Facts {
 pub struct Waiting {
     pub job: i64,
     pub who: i64,
-    pub since: i64,
     pub submitted: i64,
     pub only: Option<Vec<i64>>,
     pub failures: Vec<Failure>,
