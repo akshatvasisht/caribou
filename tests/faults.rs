@@ -2186,8 +2186,12 @@ fn a_report_that_is_always_refused_keeps_no_machine_away() {
         script.pool.signal_worker(0, "KILL");
         Value::Null
     });
-    script.answer("output", |_| json!({"error": "broken on purpose"}));
-    script.answer("join", |_| Value::Null);
+    let joins = (0..20).any(|_| {
+        let (mut stream, request) = script.next_request();
+        let _ = writeln!(stream, "{}", json!({"error": "broken on purpose"}));
+        request["do"] == "join"
+    });
+    assert!(joins);
 }
 
 #[test]
