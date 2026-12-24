@@ -81,7 +81,7 @@ def of (who : List Nat) : List Going := who.map (⟨99, ·, 0, []⟩)
 def idle (n : Nat) : Seen := ⟨n, 0, 0, none, none⟩
 def facts (asks : List Ask) (seen := [idle 1, idle 2]) (now := 1000) (going : List Going := [])
     (trouble : List (Nat × Nat × Nat) := []) : Facts (Fin 3) :=
-  { asks, going, seen, trouble, cores := 0, gpu := 1, ram := 2, now, step := 10, margin := 21
+  { asks, going, seen, trouble, cores := 0, gpu := 1, ram := 2, now, step := 10
     silence := 60, leastDisk := 5, patience := 100, pause := 10, tooMany := 100, mostLost := 5
     rest := 500 }
 def placed (f : Facts (Fin 3)) (es : List (Event (Fin 3))) :=
@@ -104,15 +104,10 @@ def books (gave : Fin 3 → Option Nat) (learned : Res (Fin 3)) (only : Option N
 #guard (inTurn (facts [ask 1, ask 2, ask 3 1, ask 4 1])).map (·.2.job) = [1, 3, 2, 4]
 #guard (inTurn (facts [ask 1, ask 2, ask 3 1] (going := of [0]))).map (·.2.job) = [3, 1, 2]
 #guard (inTurn (facts [ask 1 0 9, ask 2 1 5])).map (·.2.job) = [2, 1]
--- A submitter's own jobs go shortest first, where they are fastest, and new ones before those. One that
--- would finish long after the others starts at once. Another submitter's turn does not move.
+-- A submitter's own jobs go shortest first, by the machine where they are fastest, and new ones before
+-- those. Another submitter's turn does not move.
 def long (j time : Nat) (who := 0) := ask j who (runs := [(1, []), (2, [1, time, 9999])])
-#guard (inTurn (facts [long 1 9, long 2 7, ask 3, long 4 1, long 5 900 1])).map (·.2.job) = [5, 3, 4, 2, 1]
-#guard (inTurn (facts [long 1 7, long 2 15, long 3 3])).map (·.2.job) = [2, 1, 3]
-#guard (inTurn (facts [long 1 7, long 2 14, long 3 3])).map (·.2.job) = [3, 1, 2]
-#guard (inTurn (facts [long 1 1, long 2 60, long 3 9])).map (·.2.job) = [2, 3, 1]
-#guard (inTurn (facts [long 1 90, long 2 90, long 3 60, long 4 1])).map (·.2.job) = [4, 3, 1, 2]
-#guard (inTurn (facts [long 1 10, long 2 5, long 3 8 1, long 4 8 1])).map (·.2.job) = [1, 3, 2, 4]
+#guard (inTurn (facts [long 1 9, long 2 7, ask 3, long 4 1, long 5 900 1])).map (·.2.job) = [3, 5, 4, 2, 1]
 -- A smaller job uses what an older one cannot, until the older one is overdue.
 #guard placed (facts [ask 2, ask 3]) [machine 1 4 0, work 1 1, .place 1 [(1, c 1 0)], work 2 4, work 3 1]
     = [(1, [1]), (3, [1])]
@@ -143,16 +138,15 @@ def long (j time : Nat) (who := 0) := ask j who (runs := [(1, []), (2, [1, time,
     = [(1, [1])]
 /-- Why each job still waits after filling. -/
 def told (f : Facts (Fin 3)) (es : List (Event (Fin 3))) :=
-  let (s, w) := fill 100 f (after es)
-  reasons f s w
+  let (s, goals) := fill 100 f (after es)
+  reasons f s goals
 #guard told (facts [ask 1 (only := some 1), ask 2, ask 4 (failed := [1])] (now := 109))
     [machine 1 1 0, machine 2 4 0, work 1 2, work 2 5, work 4 2] = [(1, .tooBig), (2, .tooBig), (4, .pausing)]
 #guard told (facts [ask 2 (submitted := 300), ask 3])
     [machine 2 4 0, work 1 4, .place 1 [(2, c 4 0)], work 2 2, work 3 2] = [(2, .next 2), (3, .room)]
--- Past runs decide when they differ enough.
+-- Past runs decide.
 def past (a b : List Nat) := facts [ask 1 (runs := [(2, a), (1, b)])]
 #guard placed (past [10] [4]) (two ++ [work 1 1]) = [(1, [1])]
-#guard placed (past [10] [9]) (two ++ [work 1 1]) = [(1, [2])]
 #guard placed (past [5, 10, 30] [4, 7, 90]) (two ++ [work 1 1]) = [(1, [1])]
 -- A machine never tried comes first among the least busy, but not ahead of them. One where the
 -- command was tried and never finished comes after one where it did.
@@ -162,30 +156,62 @@ def only2 := [(2, [10])]
 #guard placed (past [] [4]) (two ++ [work 1 1]) = [(1, [1])]
 #guard placed (past [] []) (two ++ [work 1 1]) = [(1, [2])]
 
--- Job 0 fills machine 1, which is twice as fast. Job 1 waits for it only if it should end in time.
-def behind (ran : Nat) (usual : List Nat) (asks := [ask 1 (runs := [(1, [1000]), (2, [2000])])]) :=
-  (fill 100 (facts asks (going := [⟨0, 0, 1000 - ran, usual⟩]))
-    (after (two ++ [work 0 4, .place 0 [(1, c 4 0)], work 1 1, work 2 1]))).2.map fun w => (w.job, w.node)
-#guard behind 0 [600] = [(1, 1)]
-#guard behind 0 [700] = []
+-- Job 0 is on machine 1, which is faster for the rest, and machine 2 is free. A job waits for machine 1
+-- only if it should finish sooner there.
+def twice := ask 1 (runs := [(1, [1000]), (2, [2000])])
+def busy (first cores ran : Nat) (usual : List Nat) (asks : List Ask) :=
+  (facts asks (going := [⟨0, 0, 1000 - ran, usual⟩]),
+    two ++ [work 0 first, .place 0 [(1, c first 0)], work 1 cores, work 2 cores])
+def behind (ran : Nat) (usual : List Nat) (asks := [twice]) (first := 4) (cores := 1) : List (Nat × Nat) :=
+  let (f, es) := busy first cores ran usual asks
+  (told f es).filterMap fun
+    | (j, .behind n) => some (j, n)
+    | _ => none
+#guard behind 0 [900] = [(1, 1)]
+#guard behind 0 [1000] = []
 #guard behind 900 [100, 1500, 9000] = []
 #guard behind 900 [1400, 1500, 1600] = [(1, 1)]
 -- One that has outlasted every past run may take as long again. With no past runs nobody can say.
 #guard behind 600 [100] = [(1, 1)]
-#guard behind 700 [100] = []
-#guard behind 0 [] = []
+#guard behind 1000 [100] = []
+#guard behind 500 [] = []
+-- A job that needs the whole machine waits for all of it.
+#guard behind 0 [1000] [ask 1 (runs := [(1, [1000]), (2, [1500])])] (first := 1) (cores := 4) = []
+-- What is running counts even where there is still room.
+#guard placed (busy 2 1 0 [1000] [ask 1 (runs := [(1, [1000]), (2, [1400])])]).1
+    (busy 2 1 0 [1000] []).2 = [(0, [1]), (1, [2])]
 -- A job about to end on another machine gives back no room on this one.
-#guard (fill 100 (facts [ask 2 (runs := [(1, [1000]), (2, [2000])])]
-    (going := [⟨0, 0, 1000, [5000]⟩, ⟨1, 0, 1000, [10]⟩]))
-    (after (two ++ [work 0 4, .place 0 [(1, c 4 0)], work 1 1, .place 1 [(2, c 1 0)], work 2 1]))).2.isEmpty
--- Those waiting already count, and so does being overdue or never having run on the free machine.
+#guard (plan (facts [ask 2 (runs := [(1, [1000]), (2, [1500])])]
+    (going := [⟨0, 0, 1000, [1000]⟩, ⟨1, 0, 1000, [10]⟩])) none
+    (after (two ++ [work 0 1, .place 0 [(1, c 1 0)], work 1 1, .place 1 [(2, c 1 0)], work 2 4]))).map
+    (fun g => (g.node, g.done)) = [(2, 1510)]
+-- Jobs already planned for a machine count, by how much of it they take.
 def fast (j : Nat) := ask j (runs := [(1, [100]), (2, [300])])
-#guard behind 0 [100] [fast 1, fast 2] = [(1, 1)]
-#guard behind 0 [10] [fast 1, fast 2] = [(2, 1), (1, 1)]
+#guard behind 0 [100] [fast 1, fast 2] = [(1, 1), (2, 1)]
+#guard placed (busy 4 4 0 [100] [fast 1, fast 2]).1 (busy 4 4 0 [100] []).2 = [(0, [1]), (2, [2])]
+#guard spread (facts []) ⟨1, c 4 8, .up⟩ (c 2 8) 100 = 100
+#guard spread (facts []) ⟨1, fun _ => 4, .up⟩ (fun i => if i = 2 then 4 else 1) 100 = 100
+-- An overdue job does not wait, nor does one that never ran or never finished on the free machine.
 #guard behind 0 [10] [ask 1 (submitted := 300) (runs := [(1, [100]), (2, [900])])] = []
 #guard behind 0 [10] [ask 1 (runs := [(1, [100])])] = []
+#guard behind 0 [10] [ask 1 (runs := [(1, [100]), (2, [])])] = []
+-- Nor does any job wait for a machine where it never finished, or one it may not use.
 #guard behind 0 [10] [ask 1 (runs := [(1, []), (2, [900])])] = []
 #guard behind 0 [10] [ask 1 (only := some 2) (runs := [(1, [100]), (2, [900])])] = []
+-- Machines are chosen longest job first, whatever order the jobs start in.
+#guard (plan (facts [fast 1, fast 2, ask 3 (runs := [(1, [1000]), (2, [2000])])]) none
+    (after (two ++ [work 1 4, work 2 4, work 3 4]))).map (fun g => (g.job, g.node, g.done))
+    = [(3, 1, 1000), (1, 2, 300), (2, 2, 600)]
+-- A job uses room nobody planned to use yet, if it finishes there no later than planned.
+def spare (slow : Nat) := placed (facts [ask 2 (runs := [(1, [9000]), (2, [2000])]),
+      ask 3 (runs := [(1, [300]), (2, [slow])])]
+    (going := [⟨0, 0, 1000, [600]⟩, ⟨1, 0, 1000, [1000]⟩]))
+    (two ++ [work 0 4, .place 0 [(1, c 4 0)], work 1 2, .place 1 [(2, c 2 0)], work 2 4, work 3 1])
+#guard spare 900 = [(0, [1]), (1, [2]), (3, [2])]
+#guard spare 901 = [(0, [1]), (1, [2])]
+-- With no room anywhere, that is the reason given.
+#guard told (facts [twice] (going := [⟨0, 0, 1000, [9]⟩])) [machine 1 4 0, work 0 4, .place 0 [(1, c 4 0)], work 1 1]
+    = [(1, .room)]
 
 -- A job goes elsewhere after a failure, waiting for room there, but not for a machine that has none
 -- to give. With nowhere else to go it runs where it failed.
@@ -221,13 +247,5 @@ def bad (jobs now : Nat) :=
 #guard placed (bad 3 1500) (two ++ [work 1 1]) = [(1, [2])]
 #guard placed (bad 2 1499) (two ++ [work 1 1]) = [(1, [2])]
 #guard placed (bad 3 1499) [machine 2 4 0, work 1 1] = [(1, [2])]
-
--- A 15% win does not justify leaving the default, a 30% win does, and no options means wait.
-example : Plan.pick 21 id [100, 85] = some 100 := by decide
-example : Plan.pick 21 id [100, 85, 70] = some 70 := by decide
-example : Plan.pick 21 id [] = none := by decide
--- Two equal machines: overlapping requests run twice as fast split, one at a time gains nothing.
-example : (Plan.pick 0 (fun xs => xs.foldl max 0) (Plan.splits 2 10)) = some [5, 5] := by decide
-example : (Plan.pick 0 List.sum (Plan.splits 2 10)).map List.sum = some 10 := by decide
 
 end Scenario

@@ -1140,7 +1140,7 @@ fn a_command_goes_where_it_finished_soonest_before() {
     );
     busy([0, 40, 80]);
     pool.submit(&["--on", &pool.name(2), "--cores", "4", "--", "sleep"]);
-    assert_eq!(run("build", slow_first), 0, "10% is within the margin");
+    assert_eq!(run("build", slow_first), 1, "the faster of the two left");
     busy([0, 0, 80]);
     let first = finish_one(&pool, &["--", "new"], |_| json!({"exit": 1, "run_ms": 10}));
     let finishes = || {

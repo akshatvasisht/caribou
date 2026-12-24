@@ -72,8 +72,7 @@ instance : FromJson (Facts Kind) := ⟨fun j => do
   return {
     asks := ← get j "asks", going := ← get j "going", seen := ← get j "seen"
     trouble := ← get j "trouble", cores := Config.cores, gpu := Config.vram, ram := Config.ram
-    now := ← get j "now", step := ← get j "step", margin := Config.margin
-    silence := ← get j "silence", leastDisk := ← get j "leastDisk", patience := ← get j "patience"
+    now := ← get j "now", step := ← get j "step", silence := ← get j "silence", leastDisk := ← get j "leastDisk", patience := ← get j "patience"
     pause := ← get j "pause", tooMany := ← get j "tooMany", mostLost := ← get j "mostLost"
     rest := ← get j "rest" }⟩
 
@@ -103,41 +102,18 @@ def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind ×
   | "fail" => run (.fail (← get j "job") (← get j "attempt"))
   | "fill" =>
     let f : Facts Kind ← get j "facts"
-    let (s, waiting) := fill coordinatorLease f s
+    let (s, goals) := fill coordinatorLease f s
     return (s, [
-      ("waiting", toJson (reasons f s waiting)),
+      ("waiting", toJson (reasons f s goals)),
       ("resting", toJson ((s.nodes.map (·.id)).filter (resting f))),
       ("silent", toJson ((s.nodes.filter (!answers f ·)).map (·.id)))])
   | t => throw s!"unknown event {t}"
-
-/-- `pick` over a list of costs, returning the position of the winner. -/
-def pickIndex (margin : Nat) (costs : List Nat) : Option Nat :=
-  (Plan.pick margin (·.1) costs.zipIdx).map (·.2)
-
-/-- Machines in pipeline order. A stage costs `fixed + perLayer × layers`, or nothing if unused.
-`stream` is one request at a time, where stages add up. Otherwise many requests overlap and the
-slowest stage sets the pace. -/
-def split (layers : Nat) (perLayer fixed maxLayers : List Nat) (stream : Bool) :
-    Option (List Nat × Nat) :=
-  let stages (xs : List Nat) := (xs.zip (perLayer.zip fixed)).map fun (n, p, f) =>
-    if n = 0 then 0 else f + p * n
-  let cost (xs : List Nat) := if stream then (stages xs).sum else (stages xs).foldl max 0
-  let ok := (Plan.splits perLayer.length layers).filter fun xs =>
-    (xs.zip maxLayers).all fun (n, m) => decide (n ≤ m)
-  (Plan.pick 0 cost ok).map fun xs => (xs, cost xs)
 
 def handle (j : Json) : Except String Json := do
   if let .ok _ := j.getObjVal? "config" then
     return .mkObj [("kinds", toJson kinds), ("workerLease", toJson workerLease),
       ("coordinatorLease", toJson coordinatorLease), ("stopTime", toJson stopTime),
       ("heartbeat", toJson heartbeat)]
-  if let .ok p := j.getObjVal? "pick" then
-    return .mkObj [("index", toJson (pickIndex (← get p "margin") (← get p "costs")))]
-  if let .ok p := j.getObjVal? "split" then
-    let ms : List Json ← get p "machines"
-    let r := split (← get p "layers") (← ms.mapM (get · "perLayer")) (← ms.mapM (get · "fixed"))
-      (← ms.mapM (get · "maxLayers")) (← get p "stream")
-    return .mkObj [("layers", toJson (r.map (·.1))), ("cost", toJson (r.map (·.2)))]
   let before : State Kind ← match j.getObjVal? "state" with
     | .ok .null | .error _ => pure .empty
     | .ok v => fromJson? v

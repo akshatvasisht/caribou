@@ -1,5 +1,4 @@
 import Kernel
-import Perf
 
 /-!
 # Who goes next, and where
@@ -62,7 +61,6 @@ structure Facts (ι : Type) where
   now : Nat
   /-- Loads closer than this count as equal. -/
   step : Nat
-  margin : Nat
   /-- A machine quiet for longer gets no new work. -/
   silence : Nat
   leastDisk : Nat
@@ -94,40 +92,10 @@ time becomes known. -/
 def usual (a : Ask) : Nat :=
   (((a.runs.map (·.2)).filter (!·.isEmpty)).map median).min?.getD 0
 
-/-- Splits jobs, longest first, into those to start at once and the rest. A submitter's longest job starts
-at once if it takes long enough next to all its others spread over the machines: started last, it would
-finish long after them. `stopped` are the submitters whose longest job left was not. -/
-def leaders (machines : Nat) : List Nat → List Ask → List Ask × List Ask
-  | _, [] => ([], [])
-  | stopped, a :: rest =>
-    if !stopped.contains a.who && decide (0 < usual a) &&
-        decide (3 * ((rest.filter (·.who == a.who)).map usual).sum ≤ usual a * machines) then
-      let (first, others) := leaders machines stopped rest
-      (a :: first, others)
-    else
-      let (first, others) := leaders machines (a.who :: stopped) rest
-      (first, a :: others)
-
-/-- After those, a submitter's jobs go shortest first, so that few wait for a long one. -/
-def ownOrder (machines : Nat) (asks : List Ask) : List Ask :=
-  let (first, others) := leaders machines [] (asks.mergeSort fun x y => decide (usual x ≤ usual y)).reverse
-  first ++ others.reverse
-
-/-- `asks` is oldest first, and equals stay in that order. -/
+/-- A submitter's own jobs go shortest first, so that few wait for a long one. `asks` is oldest first,
+and equals stay in that order. -/
 def inTurn (f : Facts ι) : List (Nat × Ask) :=
-  (turns (f.going.map (·.who)) (ownOrder f.seen.length f.asks)).mergeSort before
-
-theorem leaders_perm (machines : Nat) : ∀ (asks : List Ask) (stopped : List Nat),
-    ((leaders machines stopped asks).1 ++ (leaders machines stopped asks).2).Perm asks
-  | [], _ => .refl _
-  | a :: rest, stopped => by
-    unfold leaders; split
-    · exact (leaders_perm machines rest stopped).cons a
-    · exact List.perm_middle.trans ((leaders_perm machines rest _).cons a)
-
-theorem ownOrder_perm (machines : Nat) (asks : List Ask) : (ownOrder machines asks).Perm asks :=
-  ((List.reverse_perm _).append_left _).trans <| (leaders_perm machines _ []).trans <|
-    (List.reverse_perm _).trans (List.mergeSort_perm _ _)
+  (turns (f.going.map (·.who)) (f.asks.mergeSort fun x y => decide (usual x ≤ usual y))).mergeSort before
 
 theorem turns_jobs : ∀ (asks : List Ask) (placed : List Nat), (turns placed asks).map (·.2) = asks
   | [], _ => rfl
@@ -137,7 +105,7 @@ theorem turns_jobs : ∀ (asks : List Ask) (placed : List Nat), (turns placed as
 theorem inTurn_perm (f : Facts ι) : ((inTurn f).map (·.2)).Perm f.asks := by
   refine ((List.mergeSort_perm _ before).map (·.2)).trans ?_
   rw [turns_jobs]
-  exact ownOrder_perm _ _
+  exact List.mergeSort_perm _ _
 
 /-- **Turns are kept.** Nobody's next job goes ahead of someone who has had fewer turns. -/
 theorem inTurn_sorted (f : Facts ι) : (inTurn f).Pairwise fun x y => x.1 ≤ y.1 := by
@@ -357,20 +325,23 @@ def ranked (f : Facts ι) (s : State ι) (q : Spec ι) (nodes : List (Node ι)) 
 
 def past (a : Ask) (nd : Node ι) : List Nat := (a.runs.find? (·.1 == nd.id)).elim [] (·.2)
 
-/-- The machine to try first: the least busy one with room, unless past runs say another finishes
-sooner by more than the margin. Of machines as busy as that one, one never tried comes first, or a
-command that ran on one idle machine would never learn that another is faster. -/
+/-- The command has not run there, so nobody knows how fast it would be. -/
+def untried (a : Ask) (nd : Node ι) : Bool := a.runs.all (·.1 != nd.id)
+
+/-- The machine to try first: the one with room where past runs were shortest, else the least busy. Of
+machines as busy as that one, one never tried comes first, or a command that ran on one idle machine would
+never learn that another is faster. -/
 def favourite (f : Facts ι) (s : State ι) (a : Ask) (q : Spec ι)
     (nodes : List (Node ι)) : Option (Node ι) :=
   let free := nodes.filter fun nd => decide (Res.le (Res.add (need q) (load s.alloc nd.id)) nd.cap)
-  let untried (nd : Node ι) := a.runs.all (·.1 != nd.id)
   let timed := free.filter fun nd => !(past a nd).isEmpty
-  (free.find? fun nd => untried nd && free.head?.any (nicer f s q nd ·)).or
-    ((Plan.pick f.margin (fun nd => median (past a nd)) timed).or free.head?)
+  (free.find? fun nd => untried a nd && free.head?.any (nicer f s q nd ·)).or
+    ((timed.minOn? fun nd => median (past a nd)).or free.head?)
 
-def arrange (f : Facts ι) (kept : Option (Nat × Nat)) (s : State ι) (a : Ask) (q : Spec ι) :
-    List Nat :=
-  let nodes := ranked f s q (able f kept s.nodes a q)
+/-- The machines to try, in order, of those `may` allows. -/
+def arrange (f : Facts ι) (kept : Option (Nat × Nat)) (may : Node ι → Bool) (s : State ι) (a : Ask)
+    (q : Spec ι) : List Nat :=
+  let nodes := ranked f s q ((able f kept s.nodes a q).filter may)
   ((favourite f s a q nodes).toList ++ nodes).map (·.id)
 
 theorem favourite_mem {f : Facts ι} {s : State ι} {a : Ask} {q : Spec ι} {nodes : List (Node ι)}
@@ -378,13 +349,14 @@ theorem favourite_mem {f : Facts ι} {s : State ι} {a : Ask} {q : Spec ι} {nod
   simp only [favourite, Option.or_eq_some_iff] at h
   rcases h with h | ⟨_, h | ⟨_, h⟩⟩
   · exact (List.mem_filter.mp (List.mem_of_find?_eq_some h)).1
-  · exact (List.mem_filter.mp (List.mem_filter.mp (Plan.pick_mem h)).1).1
+  · exact (List.mem_filter.mp (List.mem_filter.mp (List.minOn?_mem h)).1).1
   · exact (List.mem_filter.mp (List.mem_of_head? h)).1
 
 /-- **Ranking changes the order and nothing else.** -/
-theorem mem_arrange {f : Facts ι} {k : Option (Nat × Nat)} {s : State ι} {a : Ask} {q : Spec ι}
-    {n : Nat} : n ∈ arrange f k s a q ↔ ∃ nd ∈ able f k s.nodes a q, nd.id = n := by
-  have hperm := List.mergeSort_perm (able f k s.nodes a q) (nicer f s q)
+theorem mem_arrange {f : Facts ι} {k : Option (Nat × Nat)} {may : Node ι → Bool} {s : State ι} {a : Ask}
+    {q : Spec ι} {n : Nat} :
+    n ∈ arrange f k may s a q ↔ ∃ nd ∈ (able f k s.nodes a q).filter may, nd.id = n := by
+  have hperm := List.mergeSort_perm ((able f k s.nodes a q).filter may) (nicer f s q)
   constructor
   · intro h
     obtain ⟨nd, hnd, e⟩ := List.mem_map.mp h
@@ -395,96 +367,89 @@ theorem mem_arrange {f : Facts ι} {k : Option (Nat × Nat)} {s : State ι} {a :
   · rintro ⟨nd, hnd, e⟩
     exact List.mem_map.mpr ⟨nd, List.mem_append_right _ (hperm.symm.subset hnd), e⟩
 
-/-! ## Whether to wait for a machine that is busy -/
+/-! ## The plan
+
+Where a job goes decides when the last one ends, and the order on each machine decides how long the
+average one waits. So machines are chosen longest job first, and jobs then start shortest first. -/
 
 /-- How much longer a placed job should take: the usual time of the past runs that took longer than it
 has so far. One that has outlasted them all may take as long again. -/
-def left (now : Nat) (g : Going) : Option Nat :=
+def left (now : Nat) (g : Going) : Nat :=
   let ran := now - g.placed
   let longer := g.runs.filter (ran < ·)
-  if g.runs.isEmpty then none
-  else if longer.isEmpty then some ran
-  else some (median longer - ran)
+  if longer.isEmpty then ran else median longer - ran
 
-/-- The placed jobs that should still be there after `t`. -/
-def still (f : Facts ι) (s : State ι) (t : Nat) : List (Alloc ι) :=
-  s.alloc.filter fun al => !f.going.any fun g => g.job == al.spec.id && (left f.now g).any (· ≤ t)
-
-/-- How soon a machine with no room for the job should have it. -/
+/-- When a machine should have room for the job, or `none` if work whose length nobody knows is in the way. -/
 def opens (f : Facts ι) (s : State ι) (q : Spec ι) (nd : Node ι) : Option Nat :=
-  if Res.le (Res.add (need q) (load s.alloc nd.id)) nd.cap then none else
-  ((f.going.filterMap (left f.now)).mergeSort (fun x y => decide (x ≤ y))).find? fun t =>
-    decide (Res.le (Res.add (need q) (load (still f s t) nd.id)) nd.cap)
+  let ends := f.going.filter (!·.runs.isEmpty) |>.map fun g => (g.job, left f.now g)
+  (0 :: (ends.map (·.2)).mergeSort (fun x y => decide (x ≤ y))).find? fun t =>
+    let still := s.alloc.filter fun al => !ends.any fun (j, e) => j == al.spec.id && decide (e ≤ t)
+    decide (Res.le (Res.add (need q) (load still nd.id)) nd.cap)
 
-/-- A job left waiting for a machine, and how long it should run there. -/
-structure Wait where
+/-- `time` on part of a machine, as time on all of it: the largest part it takes of any one kind counts. -/
+def spread (f : Facts ι) (nd : Node ι) (part : Res ι) (time : Nat) : Nat :=
+  let of (i : ι) := (part i * time + nd.cap i - 1) / nd.cap i
+  max (of f.cores) (max (of f.gpu) (of f.ram))
+
+/-- How long a machine needs for what is placed on it. -/
+def backlog (f : Facts ι) (s : State ι) (nd : Node ι) : Nat :=
+  (f.going.map fun g => ((s.alloc.find? (·.spec.id == g.job)).elim 0 fun al =>
+    spread f nd (partLoad al.parts nd.id) (left f.now g))).sum
+
+/-- A job, the machine planned for it, and how soon it should finish there. -/
+structure Goal where
   job : Nat
   node : Nat
-  run : Nat
+  done : Nat
 
-/-- The machine to wait for: with no room now, but expected to finish the job sooner than the best one
-with room by more than the margin. `ahead` are the jobs already waiting, counted one after another. -/
-def waits (f : Facts ι) (kept : Option (Nat × Nat)) (ahead : List Wait) (s : State ι) (a : Ask) :
-    Option Wait := do
+/-- The machine that should finish the job first, where `later` says how soon each is done with what it
+already has, and how much longer the job keeps it. A job with a machine to try out gets none, nor does an
+overdue one, which takes whatever is free. -/
+def goal (f : Facts ι) (kept : Option (Nat × Nat)) (s : State ι) (later : List (Nat × Nat)) (a : Ask) :
+    Option (Goal × Nat) := do
   guard !overdue f a
   let q ← specOf s a
   let nodes := ranked f s q (able f kept s.nodes a q)
-  let here ← favourite f s a q nodes
-  guard !(past a here).isEmpty
-  nodes.findSome? fun nd => do
-    guard !(past a nd).isEmpty
-    let room ← opens f s q nd
-    let queued := ((ahead.filter (·.node == nd.id)).map (·.run)).sum
-    let run := median (past a nd)
-    guard ((room + queued + run) * (100 + f.margin) ≤ median (past a here) * 100)
-    return ⟨a.job, nd.id, run⟩
+  guard (nodes.all (!untried a ·))
+  let done (nd : Node ι) :=
+    max ((later.lookup nd.id).getD 0) ((opens f s q nd).getD 0) + median (past a nd)
+  let nd ← (nodes.filter fun nd => !(past a nd).isEmpty && (opens f s q nd).isSome).minOn? done
+  return (⟨a.job, nd.id, done nd⟩, spread f nd (need q) (median (past a nd)))
 
-theorem guard_some {p : Prop} [Decidable p] {u : Unit} : (guard p : Option Unit) = some u ↔ p := by
-  by_cases h : p <;> simp [guard, h]
+def aim (f : Facts ι) (kept : Option (Nat × Nat)) (s : State ι) :
+    List Ask → List (Nat × Nat) → List Goal
+  | [], _ => []
+  | a :: rest, later =>
+    match goal f kept s later a with
+    | none => aim f kept s rest later
+    | some (g, more) =>
+      g :: aim f kept s rest (later.map fun (n, t) => (n, if n = g.node then t + more else t))
 
-/-- **A job waits only where it should finish sooner,** by more than the margin, and never once it is
-overdue. -/
-theorem waits_sooner {f : Facts ι} {k : Option (Nat × Nat)} {ahead : List Wait} {s : State ι}
-    {a : Ask} {w : Wait} (h : waits f k ahead s a = some w) :
-    overdue f a = false ∧ ∃ q here nd room, specOf s a = some q ∧
-      here ∈ able f k s.nodes a q ∧ past a here ≠ [] ∧
-      nd ∈ able f k s.nodes a q ∧ nd.id = w.node ∧ past a nd ≠ [] ∧ opens f s q nd = some room ∧
-      (room + median (past a nd)) * (100 + f.margin) ≤ median (past a here) * 100 := by
-  simp only [waits, Option.bind_eq_bind, Option.bind_eq_some_iff, guard_some] at h
-  obtain ⟨_, ho, q, hq, here, hh, _, hp, h⟩ := h
-  obtain ⟨nd, hnd, h⟩ := List.exists_of_findSome?_eq_some h
-  simp only [Option.bind_eq_some_iff, guard_some] at h
-  obtain ⟨_, hr, room, hroom, _, hle, hw⟩ := h
-  have hsub := (List.mergeSort_perm (able f k s.nodes a q) (nicer f s q)).subset
-  refine ⟨by simpa using ho, q, here, nd, room, hq, hsub (favourite_mem hh), by simpa using hp,
-    hsub hnd, ?_, by simpa using hr, hroom, Nat.le_trans (Nat.mul_le_mul_right _ (by omega)) hle⟩
-  have := Option.some.inj hw
-  rw [← this]
+def plan (f : Facts ι) (kept : Option (Nat × Nat)) (s : State ι) : List Goal :=
+  aim f kept s (f.asks.mergeSort fun x y => decide (usual y ≤ usual x))
+    (s.nodes.map fun nd => (nd.id, backlog f s nd))
 
-/-- **What it waits for is room that running jobs are expected to give back.** -/
-theorem opens_room {f : Facts ι} {s : State ι} {q : Spec ι} {nd : Node ι} {t : Nat}
-    (h : opens f s q nd = some t) : ¬ Fits s q nd ∧
-      Res.le (Res.add (need q) (load (still f s t) nd.id)) nd.cap := by
-  unfold opens at h
-  split at h
-  · exact absurd h (by simp)
-  · rename_i hn
-    exact ⟨hn, by simpa using List.find?_some h⟩
+def goalOf (goals : List Goal) (a : Ask) : Option Goal := goals.find? (·.job == a.job)
+
+def planned (goals : List Goal) (a : Ask) (nd : Node ι) : Bool :=
+  (goalOf goals a).all (·.node == nd.id)
+
+/-- Running it on this machine now should end later than the plan does. -/
+def slower (goals : List Goal) (a : Ask) (nd : Node ι) : Bool :=
+  (goalOf goals a).any fun g => g.node != nd.id && decide (g.done < median (past a nd))
 
 /-! ## Filling -/
 
-def serve (L : Nat) (f : Facts ι) (kept : Option (Nat × Nat)) (s : State ι) (a : Ask) : State ι :=
+def serve (L : Nat) (f : Facts ι) (kept : Option (Nat × Nat)) (may : Ask → Node ι → Bool)
+    (s : State ι) (a : Ask) : State ι :=
   match specOf s a with
   | none => s
-  | some q => tryJob L a.job (arrange f kept s a q) s
+  | some q => tryJob L a.job (arrange f kept (may a) s a q) s
 
-def serveAll (L : Nat) (f : Facts ι) (kept : Option (Nat × Nat)) :
-    List Ask → List Wait → State ι → State ι × List Wait
-  | [], ahead, s => (s, ahead)
-  | a :: rest, ahead, s =>
-    match waits f kept ahead s a with
-    | some w => serveAll L f kept rest (w :: ahead) s
-    | none => serveAll L f kept rest ahead (serve L f kept s a)
+def serveAll (L : Nat) (f : Facts ι) (kept : Option (Nat × Nat)) (may : Ask → Node ι → Bool) :
+    List Ask → State ι → State ι
+  | [], s => s
+  | a :: rest, s => serveAll L f kept may rest (serve L f kept may s a)
 
 def giveUp (s : State ι) (asks : List Ask) : State ι := asks.foldl (fun s a => doCancel s a.job) s
 
@@ -495,10 +460,13 @@ def onlyTried (f : Facts ι) (s : State ι) : State ι := giveUp s (f.asks.filte
 /-- The machine kept clear while filling, and for which job. -/
 def kept (f : Facts ι) (s : State ι) : Option (Nat × Nat) := promise (trying f) (onlyTried f s)
 
-/-- Closes the jobs that were tried too often and places the others. Also says which are left waiting
-for a machine that should finish them sooner. -/
-def fill (L : Nat) (f : Facts ι) (s : State ι) : State ι × List Wait :=
-  serveAll L (trying f) (kept f s) ((inTurn (trying f)).map (·.2)) [] (onlyTried f s)
+/-- Closes the jobs that were tried too often and places the others: first where the plan says, then on
+what is left, unless that is slower. Also returns the plan. -/
+def fill (L : Nat) (f : Facts ι) (s : State ι) : State ι × List Goal :=
+  let (f, k, s) := (trying f, kept f s, onlyTried f s)
+  let goals := plan f k s
+  let asks := (inTurn f).map (·.2)
+  (serveAll L f k (fun a nd => !slower goals a nd) asks (serveAll L f k (planned goals) asks s), goals)
 
 /-- Why a job is still waiting. -/
 inductive Why
@@ -509,51 +477,48 @@ inductive Why
   | room
   deriving DecidableEq, Repr
 
-def why (f : Facts ι) (s : State ι) (waiting : List Wait) (a : Ask) (q : Spec ι) : Why :=
+def why (f : Facts ι) (s : State ι) (goals : List Goal) (a : Ask) (q : Spec ι) : Why :=
+  let held := s.nodes.any fun nd => suits f s.nodes a q nd && slower goals a nd &&
+    decide (Res.le (Res.add (need q) (load s.alloc nd.id)) nd.cap)
   if !s.nodes.isEmpty && s.nodes.all fun nd => !couldRun a q nd then .tooBig
   else if pausing f a then .pausing
-  else match (promise f s).filter (·.1 == a.job), waiting.find? (·.job == a.job) with
+  else match (promise f s).filter (·.1 == a.job), (goalOf goals a).filter fun _ => held with
     | some (_, n), _ => .next n
-    | none, some w => .behind w.node
+    | none, some g => .behind g.node
     | none, none => .room
 
-def reasons (f : Facts ι) (s : State ι) (waiting : List Wait) : List (Nat × Why) :=
-  f.asks.filterMap fun a => (specOf s a).map fun q => (a.job, why f s waiting a q)
+def reasons (f : Facts ι) (s : State ι) (goals : List Goal) : List (Nat × Why) :=
+  f.asks.filterMap fun a => (specOf s a).map fun q => (a.job, why f s goals a q)
 
-theorem serve_mono (L : Nat) (f : Facts ι) (k : Option (Nat × Nat)) (s : State ι) (a : Ask) :
-    (serve L f k s a).nodes = s.nodes ∧ (serve L f k s a).queue.Sublist s.queue ∧
-    s.alloc.Sublist (serve L f k s a).alloc := by
+theorem serve_mono (L : Nat) (f : Facts ι) (k : Option (Nat × Nat)) (may : Ask → Node ι → Bool)
+    (s : State ι) (a : Ask) :
+    (serve L f k may s a).nodes = s.nodes ∧ (serve L f k may s a).queue.Sublist s.queue ∧
+    s.alloc.Sublist (serve L f k may s a).alloc := by
   unfold serve; split
   · exact ⟨rfl, .refl _, .refl _⟩
   · exact tryJob_mono ..
 
-theorem serveAll_mono (L : Nat) (f : Facts ι) (k : Option (Nat × Nat)) :
-    ∀ (asks : List Ask) (ahead : List Wait) (s : State ι),
-      (serveAll L f k asks ahead s).1.nodes = s.nodes ∧
-      (serveAll L f k asks ahead s).1.queue.Sublist s.queue ∧
-      s.alloc.Sublist (serveAll L f k asks ahead s).1.alloc
-  | [], _, _ => ⟨rfl, .refl _, .refl _⟩
-  | a :: rest, ahead, s => by
-    unfold serveAll; split
-    · exact serveAll_mono L f k rest _ s
-    · have h1 := serve_mono L f k s a
-      have h2 := serveAll_mono L f k rest ahead (serve L f k s a)
-      exact ⟨h2.1.trans h1.1, h2.2.1.trans h1.2.1, h1.2.2.trans h2.2.2⟩
+theorem serveAll_mono (L : Nat) (f : Facts ι) (k : Option (Nat × Nat)) (may : Ask → Node ι → Bool) :
+    ∀ (asks : List Ask) (s : State ι),
+      (serveAll L f k may asks s).nodes = s.nodes ∧
+      (serveAll L f k may asks s).queue.Sublist s.queue ∧
+      s.alloc.Sublist (serveAll L f k may asks s).alloc
+  | [], _ => ⟨rfl, .refl _, .refl _⟩
+  | a :: rest, s => by
+    have h1 := serve_mono L f k may s a
+    have h2 := serveAll_mono L f k may rest (serve L f k may s a)
+    exact ⟨h2.1.trans h1.1, h2.2.1.trans h1.2.1, h1.2.2.trans h2.2.2⟩
 
 theorem serve_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (f : Facts ι)
-    (k : Option (Nat × Nat)) (a : Ask) : Inv (serve L f k s a) := by
+    (k : Option (Nat × Nat)) (may : Ask → Node ι → Bool) (a : Ask) : Inv (serve L f k may s a) := by
   unfold serve; split
   · exact h
   · exact tryJob_inv L hL _ _ s h
 
-theorem serveAll_inv (L : Nat) (hL : 0 < L) (f : Facts ι) (k : Option (Nat × Nat)) :
-    ∀ (asks : List Ask) (ahead : List Wait) (s : State ι), Inv s →
-      Inv (serveAll L f k asks ahead s).1
-  | [], _, _, h => h
-  | a :: rest, ahead, s, h => by
-    unfold serveAll; split
-    · exact serveAll_inv L hL f k rest _ s h
-    · exact serveAll_inv L hL f k rest ahead _ (serve_inv h L hL f k a)
+theorem serveAll_inv (L : Nat) (hL : 0 < L) (f : Facts ι) (k : Option (Nat × Nat))
+    (may : Ask → Node ι → Bool) : ∀ (asks : List Ask) (s : State ι), Inv s → Inv (serveAll L f k may asks s)
+  | [], _, h => h
+  | a :: rest, _, h => serveAll_inv L hL f k may rest _ (serve_inv h L hL f k may a)
 
 omit [DecidableRel (@Res.le ι)] in
 theorem giveUp_inv : ∀ (asks : List Ask) (s : State ι), Inv s → Inv (giveUp s asks)
@@ -562,7 +527,7 @@ theorem giveUp_inv : ∀ (asks : List Ask) (s : State ι), Inv s → Inv (giveUp
 
 /-- Filling is safe whatever the caller reports. -/
 theorem fill_inv {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L) (f : Facts ι) :
-    Inv (fill L f s).1 := serveAll_inv L hL _ _ _ _ _ (giveUp_inv _ s h)
+    Inv (fill L f s).1 := serveAll_inv L hL _ _ _ _ _ (serveAll_inv L hL _ _ _ _ _ (giveUp_inv _ s h))
 
 omit [DecidableRel (@Res.le ι)] in
 theorem giveUp_mono : ∀ (asks : List Ask) (s : State ι),
@@ -590,17 +555,14 @@ theorem tryJob_ids (L j : Nat) : ∀ (ns : List Nat) (s : State ι), (tryJob L j
       · exact .refl _
       · exact doPlace_ids ..
 
-theorem serveAll_ids (L : Nat) (f : Facts ι) (k : Option (Nat × Nat)) :
-    ∀ (asks : List Ask) (ahead : List Wait) (s : State ι),
-      (serveAll L f k asks ahead s).1.ids.Perm s.ids
-  | [], _, _ => .refl _
-  | a :: rest, ahead, s => by
-    unfold serveAll; split
-    · exact serveAll_ids L f k rest _ s
-    · refine (serveAll_ids L f k rest ahead _).trans ?_
-      unfold serve; split
-      · exact .refl _
-      · exact tryJob_ids ..
+theorem serveAll_ids (L : Nat) (f : Facts ι) (k : Option (Nat × Nat)) (may : Ask → Node ι → Bool) :
+    ∀ (asks : List Ask) (s : State ι), (serveAll L f k may asks s).ids.Perm s.ids
+  | [], _ => .refl _
+  | a :: rest, s => by
+    refine (serveAll_ids L f k may rest _).trans ?_
+    unfold serve; split
+    · exact .refl _
+    · exact tryJob_ids ..
 
 omit [DecidableRel (@Res.le ι)] in
 theorem gaveUp_false {f : Facts ι} {a : Ask} : gaveUp f a = false ↔
@@ -614,7 +576,8 @@ never dropped, and one at either limit is never tried again. -/
 theorem fill_closes (L : Nat) (f : Facts ι) (s : State ι) (j : Nat) :
     j ∈ (fill L f s).1.ids ↔ j ∈ s.ids ∧ ∀ a ∈ f.asks, a.job = j →
       (a.failures.filter (!·.lost)).length < f.tooMany ∧ (a.failures.filter (·.lost)).length < f.mostLost := by
-  have h1 : j ∈ (fill L f s).1.ids ↔ j ∈ (onlyTried f s).ids := (serveAll_ids L _ _ _ _ _).mem_iff
+  have h1 : j ∈ (fill L f s).1.ids ↔ j ∈ (onlyTried f s).ids :=
+    ((serveAll_ids L _ _ _ _ _).trans (serveAll_ids L _ _ _ _ _)).mem_iff
   rw [h1, onlyTried, giveUp_ids]
   refine and_congr_right fun _ => ⟨fun h a ha e => ?_, fun h a ha e => ?_⟩
   · exact gaveUp_false.mp (by cases hg : gaveUp f a with
@@ -623,88 +586,103 @@ theorem fill_closes (L : Nat) (f : Facts ι) (s : State ι) (j : Nat) :
   · obtain ⟨ha, hg⟩ := List.mem_filter.mp ha
     simp [gaveUp_false.mpr (h a ha e)] at hg
 
-/-- At some point while filling, the job was better off waiting. -/
-def ChoseToWait (f : Facts ι) (k : Option (Nat × Nat)) (s : State ι) (a : Ask) : Prop :=
-  ∃ ahead s' w, s'.nodes = s.nodes ∧ waits f k ahead s' a = some w
+theorem serveAll_blocked (L : Nat) (hL : 0 < L) (f : Facts ι) (k : Option (Nat × Nat))
+    (may : Ask → Node ι → Bool) : ∀ (asks : List Ask) (s : State ι), Inv s → ∀ a ∈ asks,
+      ∀ q ∈ (serveAll L f k may asks s).queue, q.id = a.job →
+      ∀ nd ∈ able f k s.nodes a q, may a nd = true → ¬ Fits (serveAll L f k may asks s) q nd
+  | [], _, _, _, ha, _, _, _, _, _, _ => by simp at ha
+  | b :: rest, s, h, a, ha, q, hq, hqa, nd, hnd, hmay => by
+    have h1 := serve_mono L f k may s b
+    have h2 := serveAll_mono L f k may rest (serve L f k may s b)
+    rcases List.mem_cons.mp ha with rfl | ha
+    · intro hf
+      have hq1 := h2.2.1.subset hq
+      have hqs := h1.2.1.subset hq1
+      have hspec : specOf s a = some q := by
+        unfold specOf
+        cases hfind : s.queue.find? (·.id == a.job) with
+        | none =>
+          have := List.find?_eq_none.mp hfind q hqs
+          simp [hqa] at this
+        | some q' =>
+          have e : q'.id = a.job := by simpa using List.find?_some hfind
+          rw [queue_unique h (List.mem_of_find?_eq_some hfind) hqs (e.trans hqa.symm)]
+      have hserve : serve L f k may s a = tryJob L a.job (arrange f k (may a) s a q) s := by
+        unfold serve; rw [hspec]
+      rw [hserve] at hq1
+      have hup : nd.mode = Mode.up := by
+        have := (List.mem_filter.mp hnd).2
+        simp only [Bool.and_eq_true] at this
+        have := suits_open this.1.1
+        simp only [canTake, ready, Bool.and_eq_true] at this
+        exact eq_of_beq this.1.1.1
+      refine tryJob_blocked L a.job h _ q hq1 hqa nd (List.mem_filter.mp hnd).1
+        (mem_arrange.mpr ⟨nd, List.mem_filter.mpr ⟨hnd, hmay⟩, rfl⟩) hup ?_
+      rw [← hserve]
+      exact hf.anti h2.2.2
+    · exact serveAll_blocked L hL f k may rest _ (serve_inv h L hL f k may b) a ha q hq hqa nd
+        (by rw [h1.1]; exact hnd) hmay
 
-theorem serveAll_idle (L : Nat) (hL : 0 < L) (f : Facts ι) (k : Option (Nat × Nat)) :
-    ∀ (asks : List Ask) (ahead : List Wait) (s : State ι), Inv s → ∀ a ∈ asks,
-      ∀ q ∈ (serveAll L f k asks ahead s).1.queue, q.id = a.job →
-      ∀ nd ∈ able f k s.nodes a q,
-        ¬ Fits (serveAll L f k asks ahead s).1 q nd ∨ ChoseToWait f k s a
-  | [], _, _, _, _, ha, _, _, _, _, _ => by simp at ha
-  | b :: rest, ahead, s, h, a, ha, q, hq, hqa, nd, hnd => by
-    unfold serveAll at hq ⊢
-    split at hq
-    · rename_i w hw
-      rcases List.mem_cons.mp ha with rfl | ha
-      · exact .inr ⟨ahead, s, w, rfl, hw⟩
-      · exact serveAll_idle L hL f k rest _ s h a ha q hq hqa nd hnd
-    · have h1 := serve_mono L f k s b
-      have h2 := serveAll_mono L f k rest ahead (serve L f k s b)
-      rcases List.mem_cons.mp ha with rfl | ha
-      · refine .inl fun hf => ?_
-        have hq1 := h2.2.1.subset hq
-        have hqs := h1.2.1.subset hq1
-        have hspec : specOf s a = some q := by
-          unfold specOf
-          cases hfind : s.queue.find? (·.id == a.job) with
-          | none =>
-            have := List.find?_eq_none.mp hfind q hqs
-            simp [hqa] at this
-          | some q' =>
-            have e : q'.id = a.job := by simpa using List.find?_some hfind
-            rw [queue_unique h (List.mem_of_find?_eq_some hfind) hqs (e.trans hqa.symm)]
-        have hserve : serve L f k s a = tryJob L a.job (arrange f k s a q) s := by
-          unfold serve; rw [hspec]
-        rw [hserve] at hq1
-        have hup : nd.mode = Mode.up := by
-          have := (List.mem_filter.mp hnd).2
-          simp only [Bool.and_eq_true] at this
-          have := suits_open this.1.1
-          simp only [canTake, ready, Bool.and_eq_true] at this
-          exact eq_of_beq this.1.1.1
-        refine tryJob_blocked L a.job h _ q hq1 hqa nd (List.mem_filter.mp hnd).1
-          (mem_arrange.mpr ⟨nd, hnd, rfl⟩) hup ?_
-        rw [← hserve]
-        exact hf.anti h2.2.2
-      · have := serveAll_idle L hL f k rest ahead _ (serve_inv h L hL f k b) a ha q hq hqa nd
-          (by rw [h1.1]; exact hnd)
-        rcases this with h | ⟨x, s', w, hs, hw⟩
-        · exact .inl h
-        · exact .inr ⟨x, s', w, hs.trans h1.1, hw⟩
-
-/-- **A machine is left idle only to finish sooner.** After filling, a job still waiting fits on none
-of the machines it may use, or `waits_sooner` says why it was better off waiting. -/
+/-- **A machine is left idle only to finish sooner.** After filling, a job still waiting fits on none of
+the machines it may use, except where it should end later than on the machine planned for it. -/
 theorem fill_idle_only_to_finish_sooner {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L)
     (f : Facts ι) {a : Ask} (ha : a ∈ f.asks) {q : Spec ι} (hq : q ∈ (fill L f s).1.queue)
     (hqa : q.id = a.job) {nd : Node ι} (hnd : nd ∈ able f (kept f s) s.nodes a q) :
-    ¬ Fits (fill L f s).1 q nd ∨ ChoseToWait (trying f) (kept f s) s a := by
+    ¬ Fits (fill L f s).1 q nd ∨ slower (fill L f s).2 a nd = true := by
   have hn : (onlyTried f s).nodes = s.nodes := (giveUp_mono _ s).1
   have hg : gaveUp f a = false := by
     cases hg : gaveUp f a with
     | false => rfl
     | true =>
-      have hq := (serveAll_mono L _ _ _ _ _).2.1.subset hq
+      have hq := (serveAll_mono L _ _ _ _ _).2.1.subset ((serveAll_mono L _ _ _ _ _).2.1.subset hq)
       have := ((giveUp_ids q.id _ s).mp (List.mem_append_left _ (List.mem_map_of_mem hq))).2 a
         (List.mem_filter.mpr ⟨ha, hg⟩)
       exact absurd hqa.symm this
   have ht : a ∈ (inTurn (trying f)).map (·.2) :=
     (inTurn_perm (trying f)).symm.subset (List.mem_filter.mpr ⟨ha, by simp [hg]⟩)
-  rcases serveAll_idle L hL (trying f) (kept f s) _ [] _ (giveUp_inv _ s h) a ht q hq hqa nd
-    (by rw [show (giveUp s _).nodes = s.nodes from hn]; exact hnd) with h | ⟨x, s', w, hs, hw⟩
-  · exact .inl h
-  · exact .inr ⟨x, s', w, hs.trans hn, hw⟩
+  cases hs : slower (fill L f s).2 a nd with
+  | true => exact .inr rfl
+  | false =>
+    refine .inl (serveAll_blocked L hL (trying f) (kept f s) _ _ _
+      (serveAll_inv L hL _ _ _ _ _ (giveUp_inv _ s h)) a ht q hq hqa nd ?_ (by simp [← hs, fill]))
+    rw [(serveAll_mono L _ _ _ _ _).1, show (giveUp s _).nodes = s.nodes from hn]; exact hnd
+
+theorem guard_some {p : Prop} [Decidable p] {u : Unit} : (guard p : Option Unit) = some u ↔ p := by
+  by_cases h : p <;> simp [guard, h]
+
+theorem aim_none {f : Facts ι} {k : Option (Nat × Nat)} {s : State ι} {a : Ask} (ho : overdue f a = true) :
+    ∀ (asks : List Ask) (later : List (Nat × Nat)), (∀ b ∈ asks, b.job = a.job → b = a) →
+      goalOf (aim f k s asks later) a = none
+  | [], _, _ => rfl
+  | b :: rest, later, h => by
+    have ih := fun l => aim_none (k := k) (s := s) ho rest l fun c hc => h c (List.mem_cons_of_mem _ hc)
+    unfold aim
+    split
+    · exact ih _
+    · rename_i g more hgoal
+      simp only [goal, Option.bind_eq_bind, Option.bind_eq_some_iff, guard_some] at hgoal
+      obtain ⟨_, hb, q, _, _, _, nd, _, he⟩ := hgoal
+      have hj : g.job = b.job := by
+        have := (Prod.mk.inj (Option.some.inj he)).1
+        rw [← this]
+      have : (g.job == a.job) = false := by
+        rw [hj]
+        refine beq_eq_false_iff_ne.mpr fun e => ?_
+        rw [h b (by simp) e, ho] at hb
+        simp at hb
+      simp only [goalOf, List.find?_cons, this]
+      exact ih _
 
 /-- **Nothing usable is left idle for an overdue job,** so waiting to finish sooner has a limit. -/
 theorem fill_leaves_nothing_idle_when_overdue {s : State ι} (h : Inv s) (L : Nat) (hL : 0 < L)
-    (f : Facts ι) {a : Ask} (ha : a ∈ f.asks) (ho : a.submitted + f.patience ≤ f.now) {q : Spec ι}
+    (f : Facts ι) {a : Ask} (ha : a ∈ f.asks) (hu : ∀ b ∈ f.asks, b.job = a.job → b = a)
+    (ho : a.submitted + f.patience ≤ f.now) {q : Spec ι}
     (hq : q ∈ (fill L f s).1.queue) (hqa : q.id = a.job) {nd : Node ι}
-    (hnd : nd ∈ able f (kept f s) s.nodes a q) : ¬ Fits (fill L f s).1 q nd :=
-  (fill_idle_only_to_finish_sooner h L hL f ha hq hqa hnd).resolve_right
-    fun ⟨_, _, _, _, hw⟩ => by
-      have := (waits_sooner hw).1
-      simp only [overdue, decide_eq_false_iff_not] at this
-      exact this ho
+    (hnd : nd ∈ able f (kept f s) s.nodes a q) : ¬ Fits (fill L f s).1 q nd := by
+  refine (fill_idle_only_to_finish_sooner h L hL f ha hq hqa hnd).resolve_right ?_
+  have : goalOf (fill L f s).2 a = none :=
+    aim_none (f := trying f) (decide_eq_true ho) _ _ fun b hb =>
+      hu b (List.mem_filter.mp ((List.mergeSort_perm _ _).subset hb)).1
+  simp [slower, this]
 
 end Pool
