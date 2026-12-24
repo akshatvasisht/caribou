@@ -1606,6 +1606,29 @@ fn a_repeated_command_books_what_it_used() {
 }
 
 #[test]
+fn copies_of_a_command_that_still_wait_hide_nothing_about_it() {
+    let pool = Pool::coordinator(&[], 1);
+    pool.pretend(0, 1);
+    let first = pool.submit(&["--", "a"]);
+    pool.beat(0, json!([]));
+    let waiting = [(); 11].map(|()| pool.submit(&["--", "a"]));
+    let report = json!({"type": "complete", "job": first, "attempt": 0, "exit": 0, "run_ms": 1000, "peak_mb": 200, "cpu_ms": 100});
+    pool.tell("ended", 0, report);
+    let facts = pool.facts();
+    let asks = facts["asks"].as_array().unwrap();
+    assert!(asks.len() >= waiting.len() - 1);
+    assert!(
+        asks.iter().all(|a| a["runs"] == json!([[1, [1000]]])),
+        "{facts}"
+    );
+    pool.submit(&["--", "a"]);
+    let booked: i64 = pool.query(
+        "SELECT json_extract(value, '$.demand.ram_mb') FROM state, json_each(state.json, '$.queue') ORDER BY key DESC",
+    );
+    assert_eq!(booked, 260);
+}
+
+#[test]
 fn the_coordinator_comes_back_by_itself_even_with_a_broken_database() {
     let mut pool = Pool::start();
     let go = pool.dir.join("go");

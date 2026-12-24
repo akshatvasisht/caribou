@@ -440,9 +440,9 @@ impl Coordinator {
         let most = self.settings.learn_from_runs;
         let mut query = self.db.prepare(
             "SELECT machine, how = 'completed', run_ms FROM (SELECT id FROM jobs WHERE (project, command) =
-               (SELECT project, command FROM jobs WHERE id = ?1) ORDER BY id DESC LIMIT ?2)
+               (SELECT project, command FROM jobs WHERE id = ?1) AND closed IS NOT NULL ORDER BY closed DESC LIMIT ?2)
              JOIN attempts ON job = id WHERE fault = 'job' AND (how <> 'completed' OR run_ms IS NOT NULL)
-             ORDER BY job DESC",
+             ORDER BY ended DESC",
         )?;
         let limit = most * 2 * self.state.nodes.len() as u64;
         let mut runs: HashMap<i64, Vec<u64>> = HashMap::new();
@@ -463,7 +463,8 @@ impl Coordinator {
     fn used_before(&self, request: &Submit) -> Res<(Amounts, Option<Vec<i64>>)> {
         let mut query = self.db.prepare(
             "SELECT max(peak_mb), CAST(max((cpu_ms + run_ms - 1) / run_ms) AS INTEGER), json_group_array(DISTINCT machine) FROM
-               (SELECT id FROM jobs WHERE project = ?1 AND command = ?2 ORDER BY id DESC LIMIT ?3)
+               (SELECT id FROM jobs WHERE project = ?1 AND command = ?2 AND closed IS NOT NULL
+                ORDER BY closed DESC LIMIT ?3)
              JOIN attempts ON job = id",
         )?;
         let recent = self.settings.learn_from_runs as i64;
