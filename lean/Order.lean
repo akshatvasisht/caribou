@@ -201,15 +201,11 @@ def specOf (s : State ι) (a : Ask) : Option (Spec ι) := s.queue.find? (·.id =
 def answers (f : Facts ι) (nd : Node ι) : Bool :=
   f.seen.any fun m => m.node == nd.id && decide (m.quiet ≤ f.silence)
 
-/-- Its owner is away, and it was heard from not long ago. -/
-def ready (f : Facts ι) (nd : Node ι) : Bool := nd.mode == .up && answers f nd
-
 /-- Programs outside the pool leave room for this job, if no other runs there. -/
 def hasMemory (f : Facts ι) (q : Spec ι) (nd : Node ι) : Bool :=
   f.seen.all fun m => m.node != nd.id || m.ram.all (decide <| q.demand f.ram ≤ ·)
 def hasDisk (f : Facts ι) (nd : Node ι) : Bool :=
   f.seen.all fun m => m.node != nd.id || m.disk.all (decide <| f.leastDisk ≤ ·)
-def hasRoom (f : Facts ι) (q : Spec ι) (nd : Node ι) : Bool := hasMemory f q nd && hasDisk f nd
 
 /-- Why a machine takes no new work, however little is booked on it. -/
 inductive Shut
@@ -222,11 +218,6 @@ def shut (f : Facts ι) (q : Spec ι) (nd : Node ι) : Option Shut :=
   else if !hasDisk f nd then some .disk
   else if !hasMemory f q nd then some .memory
   else none
-
-omit [DecidableRel (@Res.le ι)] in
-/-- What it says is what decides. -/
-theorem shut_none {f : Facts ι} {q : Spec ι} {nd : Node ι} :
-    shut f q nd = none ↔ (ready f nd && hasRoom f q nd) = true := by grind [shut, ready, hasRoom]
 
 def overdue (f : Facts ι) (a : Ask) : Bool := decide (a.submitted + f.patience ≤ f.now)
 
@@ -256,11 +247,19 @@ def doubtful (f : Facts ι) (a : Ask) (nd : Node ι) : Bool :=
   there.any (!·.lost) || there.length > 1 || a.erred.contains nd.id || resting f nd.id
 
 def canTake (f : Facts ι) (a : Ask) (q : Spec ι) (nd : Node ι) : Bool :=
-  ready f nd && couldRun a q nd && hasRoom f q nd
+  couldRun a q nd && (shut f q nd).isNone
 
-/-- Open to this job, and not doubtful unless every machine open to it is. -/
-def suits (f : Facts ι) (nodes : List (Node ι)) (a : Ask) (q : Spec ι) (nd : Node ι) : Bool :=
-  canTake f a q nd && (!doubtful f a nd || !nodes.any fun m => canTake f a q m && !doubtful f a m)
+def prefer (p : Node ι → Bool) (nodes : List (Node ι)) : List (Node ι) :=
+  if nodes.any p then nodes.filter p else nodes
+
+/-- The machines that can take the job now, and doubtful ones only if all of those are. -/
+def suited (f : Facts ι) (nodes : List (Node ι)) (a : Ask) (q : Spec ι) : List (Node ι) :=
+  prefer (!doubtful f a ·) (nodes.filter (canTake f a q))
+
+theorem mem_suited {f : Facts ι} {nodes : List (Node ι)} {a : Ask} {q : Spec ι} {nd : Node ι} :
+    nd ∈ suited f nodes a q ↔ (nd ∈ nodes ∧ canTake f a q nd = true) ∧
+      (doubtful f a nd = true → ∀ m ∈ nodes, canTake f a q m = true → doubtful f a m = true) := by
+  unfold suited prefer; split <;> grind
 
 /-- **No job waits for ever because of its failures.** -/
 theorem wait_le (pause n : Nat) : wait pause n ≤ pause * 64 := by
@@ -273,13 +272,16 @@ theorem wait_le (pause n : Nat) : wait pause n ≤ pause * 64 := by
 /-- `kept` is the promise. -/
 def able (f : Facts ι) (kept : Option (Nat × Nat)) (nodes : List (Node ι)) (a : Ask) (q : Spec ι) :
     List (Node ι) :=
-  nodes.filter fun nd => suits f nodes a q nd && !pausing f a &&
-    kept.all fun (j, m) => m != nd.id || j == a.job
+  (suited f nodes a q).filter fun nd => !pausing f a && kept.all fun (j, m) => m != nd.id || j == a.job
 
 /-- **A promised machine takes no other work,** so an overdue job cannot be starved. -/
 theorem promised_is_kept {f : Facts ι} {j m : Nat} {nodes : List (Node ι)} {a : Ask} {q : Spec ι}
     {nd : Node ι} (h : nd ∈ able f (some (j, m)) nodes a q) (hm : nd.id = m) : a.job = j := by
   grind [able]
+
+theorem mem_able {f : Facts ι} {k : Option (Nat × Nat)} {nodes : List (Node ι)} {a : Ask} {q : Spec ι}
+    {nd : Node ι} (h : nd ∈ able f k nodes a q) : nd ∈ nodes ∧ canTake f a q nd = true :=
+  (mem_suited.mp (List.mem_filter.mp h).1).1
 
 /-- **A job goes only where it was allowed to,** to a machine that still answers, and never where outside
 work has left too little memory or disk. -/
@@ -288,18 +290,18 @@ theorem able_allowed {f : Facts ι} {k : Option (Nat × Nat)} {nodes : List (Nod
     (∀ ns, a.only = some ns → nd.id ∈ ns) ∧ (∃ m ∈ f.seen, m.node = nd.id ∧ m.quiet ≤ f.silence) ∧
     ∀ m ∈ f.seen, m.node = nd.id →
       (∀ ram, m.ram = some ram → q.demand f.ram ≤ ram) ∧ ∀ disk, m.disk = some disk → f.leastDisk ≤ disk := by
-  grind [able, suits, canTake, ready, answers, couldRun, mayUse, hasRoom, hasMemory, hasDisk]
+  grind [mem_able h, canTake, shut, answers, couldRun, mayUse, hasMemory, hasDisk]
 
 /-- **A doubtful machine is the last resort:** it is used only if every machine open to the job is. -/
 theorem doubt_is_kept {f : Facts ι} {k : Option (Nat × Nat)} {nodes : List (Node ι)} {a : Ask}
     {q : Spec ι} {nd : Node ι} (h : nd ∈ able f k nodes a q) (hd : doubtful f a nd = true) :
-    ∀ m ∈ nodes, canTake f a q m = true → doubtful f a m = true := by grind [able, suits]
+    ∀ m ∈ nodes, canTake f a q m = true → doubtful f a m = true := by grind [able, mem_suited]
 
 /-- **Doubt never strands a job.** If any machine is open to it, some machine will have it. -/
 theorem never_stranded {f : Facts ι} {nodes : List (Node ι)} {a : Ask} {q : Spec ι} {nd : Node ι}
     (hm : nd ∈ nodes) (ho : canTake f a q nd = true) (hp : pausing f a = false) :
     able f none nodes a q ≠ [] := by
-  simp only [able, ne_eq, List.filter_eq_nil_iff, suits]; grind
+  simp only [able, ne_eq, List.filter_eq_nil_iff, mem_suited]; grind
 
 /-! ## Which of those machines is best -/
 
@@ -395,9 +397,6 @@ def backlog (f : Facts ι) (s : State ι) (nd : Node ι) : Nat :=
   (f.going.map fun g => ((s.alloc.find? (·.spec.id == g.job)).elim 0 fun al =>
     spread f nd (sum (· == nd.id) al.parts) (left f.now g))).sum
 
-def prefer (p : Node ι → Bool) (nodes : List (Node ι)) : List (Node ι) :=
-  if nodes.any p then nodes.filter p else nodes
-
 /-- The oldest overdue job that some machine can run, and the machine kept clear for it: the one with the least work
 left. Nothing is kept clear where programs outside the pool leave too little room, as that would only stop the
 others. It is chosen anew each time, or a job there that hangs could hold up the overdue one for ever. -/
@@ -405,8 +404,7 @@ def promise (f : Facts ι) (s : State ι) : Option (Nat × Nat) :=
   f.asks.findSome? fun a => do
     guard (overdue f a && !pausing f a)
     let q ← specOf s a
-    let able := s.nodes.filter (canTake f a q) |> prefer (!doubtful f a ·) |> prefer (!wastesGpu f q ·)
-    let nd ← able.minOn? (backlog f s)
+    let nd ← (prefer (!wastesGpu f q ·) (suited f s.nodes a q)).minOn? (backlog f s)
     return (a.job, nd.id)
 
 /-- A job, the machine planned for it, and how soon it should finish there. -/
@@ -492,8 +490,7 @@ inductive Why
   deriving DecidableEq, Repr
 
 def why (f : Facts ι) (s : State ι) (goals : List Goal) (a : Ask) (q : Spec ι) : Why :=
-  let held := s.nodes.any fun nd => suits f s.nodes a q nd && slower goals a nd &&
-    decide (Fits s q nd)
+  let held := (suited f s.nodes a q).any fun nd => slower goals a nd && decide (Fits s q nd)
   let could := s.nodes.filter (couldRun a q)
   let closed := could.filterMap fun nd => (shut f q nd).map (nd.id, ·)
   if !s.nodes.isEmpty && could.isEmpty then .tooBig
@@ -597,9 +594,9 @@ theorem serveAll_blocked (L : Nat → Nat) (hL : ∀ t, 0 < L t) (f : Facts ι) 
         grind [specOf, queue_unique]
       have hserve : serve L f k may s a = tryJob L q (arrange f k (may a) s a q) s := by simp [serve, hspec]
       rw [hserve] at hq1
-      refine tryJob_blocked L q h _ hq1 nd (List.mem_filter.mp hnd).1
+      refine tryJob_blocked L q h _ hq1 nd (mem_able hnd).1
         (mem_arrange.mpr ⟨nd, List.mem_filter.mpr ⟨hnd, by simp [hmay, spared_anti (h1.2.2.trans h2.2.2) hsp]⟩,
-          rfl⟩) (by grind [able, suits, canTake, ready]) ?_
+          rfl⟩) (by grind [mem_able hnd, canTake, shut]) ?_
       rw [← hserve]
       exact hf.anti h2.2.2
     · exact serveAll_blocked L hL f k may rest _ (serve_inv h L hL f k may b) a ha q hq hqa nd
