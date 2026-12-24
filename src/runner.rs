@@ -2,7 +2,7 @@ use crate::code;
 use crate::folder;
 use crate::machine::{disk_free_mb, gpu_answers, machine_time, measure};
 use crate::progress::Progress;
-use crate::protocol::{Measured, Order, Outcome, Report};
+use crate::protocol::{Measured, Order, Outcome, Report, Source};
 use crate::wire::{MB, NOT_THE_COMMAND, Res, Settings};
 use serde::{Deserialize, Serialize};
 use std::os::unix::process::ExitStatusExt;
@@ -112,13 +112,15 @@ impl Runner {
             self.empty()?;
             return Ok(std::fs::create_dir_all(&self.code)?);
         };
-        if let Err(e) = code::check_out(&self.settings, &self.code, source) {
-            eprintln!("caribou: starting this copy afresh: {e}");
-            let _ = std::fs::remove_file(self.errand.copy.join("ready"));
-            self.empty()?;
-            code::check_out(&self.settings, &self.code, source)?;
-        }
-        Ok(())
+        let arrived = code::check_out(&self.settings, &self.code, source);
+        arrived.or_else(|e| self.start_over(source, &e))
+    }
+
+    fn start_over(&self, source: &Source, why: &dyn std::fmt::Display) -> Res<()> {
+        eprintln!("caribou: starting this copy afresh: {why}");
+        let _ = std::fs::remove_file(self.errand.copy.join("ready"));
+        self.empty()?;
+        code::check_out(&self.settings, &self.code, source)
     }
 
     fn progress(&self) -> Option<Progress> {
@@ -154,9 +156,9 @@ impl Runner {
     }
 
     fn set_up(&self) -> Res<bool> {
-        if self.errand.order.source.is_none() {
+        let Some(source) = &self.errand.order.source else {
             return Ok(true);
-        }
+        };
         let script = match code::setup_script(&self.code) {
             Ok(script) => script,
             Err(e) => {
@@ -168,7 +170,10 @@ impl Runner {
         if std::fs::read_to_string(&ready).is_ok_and(|done| done == script) {
             return Ok(true);
         }
-        code::start_afresh(&self.code)?;
+        let _ = std::fs::remove_file(&ready);
+        if let Err(e) = code::start_afresh(&self.code) {
+            self.start_over(source, &e)?;
+        }
         let status = self.command(&["sh", "-c", &script], &self.code)?;
         if !status.success() {
             eprintln!(

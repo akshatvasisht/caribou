@@ -974,6 +974,11 @@ fn a_copy_that_cannot_be_cleaned_does_not_stop_the_next_job() {
         pool.prints(place, lock, "");
         assert_eq!(pool.run_in(place, &["--", "test", "!", "-e", "left"]).0, 0);
     }
+    let lock = "mkdir cache; echo > cache/file; chmod 555 cache";
+    pool.prints(&folder, lock, "");
+    let setup = json!({"scripts": [{"command": "true", "runOnWorktreeCreate": true}]});
+    write(folder.join("t3.json"), &setup.to_string());
+    assert_eq!(pool.run_in(&folder, &["--", "test", "!", "-e", "cache"]).0, 0);
     pool.prints(&folder, "touch cache", "");
     let args = ["--resume", "cache/save", "--", "echo", "fine"];
     assert_eq!(pool.run_in(&folder, &args).0, 0);
@@ -1206,10 +1211,15 @@ fn a_failed_setup_is_reported_and_tried_again() {
     assert!(shown.contains("the setup script in t3.json failed") && !shown.contains("ran\n"));
     let unknown = ["--no-such-option", "1", "--", "true"];
     assert_eq!(pool.run_in(&folder, &unknown).0, 125);
-    setup("echo ready; echo > one");
+    setup("echo ready; echo > cache");
     pool.prints(&folder, "echo ran", "ready\nran\n");
     pool.prints(&folder, "echo ran", "ran\n");
-    setup("test ! -e one && echo changed");
+    let changed = "test ! -e cache && echo changed";
+    setup(changed);
+    pool.prints(&folder, "echo ran", "changed\nran\n");
+    setup("exit 5");
+    assert_eq!(pool.run_in(&folder, &["--", "true"]).0, 125);
+    setup(changed);
     pool.prints(&folder, "echo ran", "changed\nran\n");
 }
 
