@@ -1,4 +1,4 @@
-use crate::wire::{Res, Settings, now_ms};
+use crate::wire::{MB, MINUTE_MS, Res, Settings, now_ms};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -58,7 +58,7 @@ pub fn largest_gpu_mb() -> Res<u64> {
             if let Ok(bytes) =
                 std::fs::read_to_string(card.path().join("device/mem_info_vram_total"))
             {
-                sizes.push(bytes.trim().parse::<u64>()? >> 20);
+                sizes.push(bytes.trim().parse::<u64>()? / MB);
             }
         }
     }
@@ -115,6 +115,6 @@ pub fn owner_is_here(settings: &Settings) -> Res<bool> {
     }
     let left = text.lines().find_map(|l| l.strip_prefix("IdleSinceHint="));
     let left_ms = left.and_then(|t| t.parse::<u64>().ok()).unwrap_or(0) / 1000;
-    let away = now_ms(1).saturating_sub(left_ms) * settings.time_scale;
-    Ok(away < settings.owner_gone_after_minutes * 60 * 1000)
+    let away = now_ms(1).saturating_sub(left_ms) * settings.time_scale.get();
+    Ok(away < settings.owner_gone_after_minutes * MINUTE_MS)
 }

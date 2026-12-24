@@ -4,7 +4,8 @@ import Perf
 /-!
 # Settings
 
-The only file to edit when tuning. The build fails if the timing is unsafe.
+The resources and the timing that the proofs depend on. The build fails if the timing is unsafe. Every other
+setting is in `defaults.json`.
 -/
 
 namespace Config

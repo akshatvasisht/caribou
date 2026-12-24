@@ -40,16 +40,23 @@ Every machine needs Linux with systemd, and Git. To build, you also need [Rust](
    ```
    (cd lean && lake build)
    cargo install --path .
-   mkdir -p ~/.config/dhole && cp settings.json ~/.config/dhole/
+   mkdir -p ~/.config/dhole
    ```
 
-2. Edit `~/.config/dhole/settings.json`:
+2. Write `~/.config/dhole/settings.json` with these three settings:
 
    | Setting | Value |
    |---|---|
    | `listen` | Address and port of the machine that coordinates, the same on every machine |
    | `kernel` | Full path of `lean/.lake/build/bin/dholekernel` |
    | `data` | A folder for Dhole's own files |
+
+   [defaults.json](defaults.json) has everything else. To change a setting, put it in your file too. For example, this
+   lends six cores of one machine, and gives that machine no work while you are using it:
+
+   ```
+   "machines": { "desktop": { "cores": 6, "yields_to_owner": true } }
+   ```
 
 3. Start it. Both commands keep running in the background:
 

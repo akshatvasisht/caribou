@@ -1,15 +1,15 @@
-use crate::wire::{self, Refused, Res, Settings};
+use crate::wire::{self, Refused, Res, SETTINGS_VARIABLE, STALLED, Settings};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 /// Enough that a link losing half of everything does not cost a finished job its results.
 const TRIES: usize = 12;
-const STALLED: Duration = Duration::from_secs(600);
+
+const SUBMODULE: &str = "160000 ";
 
 /// Large files travel with the code, so that no machine has to reach the server they are kept on.
 const WITHOUT_LFS: [&str; 8] = [
@@ -62,7 +62,7 @@ impl Git<'_> {
             let out = self
                 .command(&["-c", "protocol.ext.allow=always"])
                 .args(args)
-                .env("DHOLE_SETTINGS", &settings.file)
+                .env(SETTINGS_VARIABLE, &settings.file)
                 .stdin(Stdio::null())
                 .output()?;
             if out.status.success() {
@@ -187,7 +187,7 @@ fn write_tree(top: &Path, index: &Path, list: &Path) -> Res<(String, Vec<String>
     for entry in git.run(&["ls-files", "-z", "--stage"])?.split('\0') {
         let Some((_, path)) = entry
             .split_once('\t')
-            .filter(|_| entry.starts_with("160000 "))
+            .filter(|_| entry.starts_with(SUBMODULE))
         else {
             continue;
         };

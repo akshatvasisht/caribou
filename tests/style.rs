@@ -19,3 +19,23 @@ fn comments_are_only_for_items() {
         }
     }
 }
+
+#[test]
+fn times_are_named() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    for entry in std::fs::read_dir(format!("{root}/src")).unwrap() {
+        let path = entry.unwrap().path();
+        for (number, line) in std::fs::read_to_string(&path).unwrap().lines().enumerate() {
+            let literal = line.split("Duration::from_").skip(1).any(|rest| {
+                let value = rest.split_once('(').map_or("", |(_, value)| value);
+                value.starts_with(|c: char| c.is_ascii_digit())
+            });
+            assert!(
+                !literal || line.contains("const "),
+                "{}:{}: give this time a name in a `const`, or use the one there is",
+                path.display(),
+                number + 1
+            );
+        }
+    }
+}

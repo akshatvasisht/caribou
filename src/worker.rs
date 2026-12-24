@@ -1,6 +1,6 @@
 use crate::machine::{disk_free_mb, largest_gpu_mb, machine_time, memory_mb, owner_is_here};
 use crate::service::{self, still_alive, systemctl, tell_systemd};
-use crate::wire::{self, Refused, Res, Settings, Stamp};
+use crate::wire::{self, OUTPUT_BYTES, Refused, Res, SECOND_MS, Settings, Stamp};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -17,7 +17,8 @@ type Attempt = (u64, u64);
 
 const POLL: Duration = Duration::from_millis(100);
 const OWNER_POLL: Duration = Duration::from_secs(1);
-const OUTPUT_BYTES: u64 = 128 * 1024;
+const MAX_CPU_WEIGHT: u64 = 10_000;
+const KILLED: i64 = -1;
 
 struct Worker {
     name: String,
@@ -230,7 +231,7 @@ impl Worker {
     fn free_copy(&self, project: &str) -> Res<PathBuf> {
         let root = self.dir.join("copies");
         std::fs::create_dir_all(&root)?;
-        let unused_days = self.settings.forget_copy_after_days;
+        let unused_days = self.settings.keep_unused_copies_days;
         let mut best: Option<(SystemTime, PathBuf)> = None;
         for copy in entries(&root)? {
             if self.running.values().any(|(_, used)| *used == copy) {
@@ -261,7 +262,7 @@ impl Worker {
         let root = self.dir.join("kept");
         std::fs::create_dir_all(&root)?;
         for old in entries(&root)? {
-            if older_than(&old, self.settings.keep_days, self.scale) {
+            if older_than(&old, self.settings.keep_results_days, self.scale) {
                 self.throw_away(Some(&old))?;
             }
         }
@@ -299,7 +300,7 @@ impl Worker {
             .arg(format!("--property=MemoryMax={}M", booked("ram_mb")?))
             .arg(format!(
                 "--property=CPUWeight={}",
-                (booked("cores")? * 100).min(10000)
+                (booked("cores")? * 100).min(MAX_CPU_WEIGHT)
             ))
             .arg(format!("--property=BindsTo={owner}"))
             .arg(format!("--property=After={owner}"))
@@ -405,7 +406,7 @@ impl Worker {
                 .unwrap_or(json!({"exit": null}));
             let finished = report["exit"].is_i64() || report["out_of_memory"] == true;
             if report["exit"].is_null() {
-                report["exit"] = (-1).into();
+                report["exit"] = KILLED.into();
             }
             self.report(if finished { "complete" } else { "fail" }, attempt, report);
         }
@@ -415,9 +416,10 @@ impl Worker {
     /// A hung worker's jobs must be gone before the coordinator hands them on.
     fn check_hang_limit(&self) -> Res<()> {
         let spare = self.setting("coordinatorLease")? - self.setting("workerLease")?;
-        let needed = self.settings.hang_seconds * 1000 + self.setting("stopTime")?;
+        let needed =
+            self.settings.restart_after_silent_seconds * SECOND_MS + self.setting("stopTime")?;
         if needed > spare {
-            return Err("hang_seconds is too long to be safe".into());
+            return Err("restart_after_silent_seconds is too long to be safe".into());
         }
         Ok(())
     }
@@ -583,7 +585,7 @@ impl Worker {
                     println!("job {} attempt {}: {e}", attempt.0, attempt.1);
                     self.ended.insert(attempt);
                     let why = format!("could not start: {e}");
-                    self.report("fail", attempt, json!({"exit": -1, "why": why}));
+                    self.report("fail", attempt, json!({"exit": KILLED, "why": why}));
                 }
             } else {
                 self.ready.insert(attempt, job);
@@ -640,7 +642,7 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
         name: name.into(),
         settings: settings.clone(),
         dir,
-        scale: settings.time_scale,
+        scale: settings.time_scale.get(),
         config: Value::Null,
         lease: Stamp::now()?,
         last_beat: None,

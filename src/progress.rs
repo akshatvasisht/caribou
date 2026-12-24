@@ -1,17 +1,15 @@
 use crate::machine::{disk_free_mb, measure};
-use crate::wire::{self, Res, Settings};
+use crate::wire::{self, MB, Res, STALLED, Settings};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{BufReader, Error, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime};
-
-const STALLED: Duration = Duration::from_secs(600);
+use std::time::{Instant, SystemTime};
 
 fn check_room(folder: &Path, reserve_mb: u64, bytes: u64) -> Res<()> {
-    if disk_free_mb(folder)? < reserve_mb + (bytes >> 20) {
+    if disk_free_mb(folder)? < reserve_mb + (bytes / MB) {
         return Err("the disk is nearly full".into());
     }
     Ok(())
@@ -142,7 +140,7 @@ impl Progress {
     }
 
     pub fn keep_saving(&self) -> Res<()> {
-        let percent = self.settings.saving_percent;
+        let percent = self.settings.most_time_saving_percent.get();
         let mut last = self.state();
         let (mut saved, mut failed) = (false, false);
         loop {

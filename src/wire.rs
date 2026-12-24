@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -39,10 +40,21 @@ pub fn say_once(told: &mut bool, what: &str) {
     }
 }
 
-const MAX_MESSAGE: u64 = 1 << 20;
-const TIMEOUT: Duration = Duration::from_secs(5);
+pub const TIMEOUT: Duration = Duration::from_secs(5);
 pub const HOLD: Duration = Duration::from_secs(20);
-pub const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+pub const STALLED: Duration = Duration::from_secs(600);
+pub const SECOND_MS: u64 = 1000;
+pub const MINUTE_MS: u64 = 60 * SECOND_MS;
+pub const DAY_MS: u64 = 24 * 60 * MINUTE_MS;
+pub const MB: u64 = 1 << 20;
+
+const MAX_MESSAGE: u64 = MB;
+pub const OUTPUT_BYTES: u64 = 128 * 1024;
+const LONGEST_JSON_ESCAPE: u64 = "\\u0000".len() as u64;
+const _: () = assert!(OUTPUT_BYTES * LONGEST_JSON_ESCAPE < MAX_MESSAGE);
+
+pub const SETTINGS_VARIABLE: &str = "DHOLE_SETTINGS";
+const DEFAULTS: &str = include_str!("../defaults.json");
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,27 +64,29 @@ pub struct Settings {
     pub listen: String,
     pub kernel: PathBuf,
     pub data: PathBuf,
-    pub keep_days: u64,
-    pub forget_copy_after_days: u64,
+    pub keep_results_days: u64,
+    pub keep_unused_copies_days: u64,
     pub largest_result_mb: u64,
-    pub saving_percent: u32,
-    pub give_up_after: u64,
-    pub give_up_after_lost: u64,
-    pub retry_after_seconds: u64,
-    pub machine_rest_minutes: u64,
-    pub clock_error_seconds: u64,
-    pub hang_seconds: u64,
-    pub suspect_after_heartbeats: u64,
-    pub hold_after_minutes: u64,
+    pub most_time_saving_percent: NonZeroU32,
+    pub give_up_after_failures: u64,
+    pub give_up_after_lost_machines: u64,
+    pub first_retry_after_seconds: u64,
+    pub avoid_bad_machine_minutes: u64,
+    pub largest_clock_error_seconds: u64,
+    pub restart_after_silent_seconds: u64,
+    pub avoid_after_missed_heartbeats: u64,
+    pub keep_machine_clear_after_minutes: u64,
     pub ram_reserve_mb: u64,
     pub disk_reserve_mb: u64,
-    pub load_step_percent: u64,
-    pub recent_runs: u64,
+    pub equal_load_within_percent: NonZeroU64,
+    pub learn_from_runs: u64,
     pub spare_memory_percent: u64,
     pub default_job: Needs,
     pub owner_gone_after_minutes: u64,
     pub machines: HashMap<String, Machine>,
-    pub time_scale: u64,
+    /// Tests speed the clock up with this.
+    #[serde(default = "real_time")]
+    pub time_scale: NonZeroU64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -93,25 +107,33 @@ pub struct Machine {
     pub local: Option<u64>,
 }
 
+fn real_time() -> NonZeroU64 {
+    NonZeroU64::MIN
+}
+
 impl Settings {
     pub fn load() -> Res<Settings> {
-        let path = std::env::var("DHOLE_SETTINGS").or_else(|_| {
+        let path = std::env::var(SETTINGS_VARIABLE).or_else(|_| {
             std::env::var("HOME").map(|home| format!("{home}/.config/dhole/settings.json"))
         })?;
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
-        let mut settings: Settings =
+        let mut all: serde_json::Map<String, Value> = serde_json::from_str(DEFAULTS)?;
+        let own: serde_json::Map<String, Value> =
             serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+        all.extend(own);
+        let mut settings: Settings =
+            serde_json::from_value(all.into()).map_err(|e| format!("{path}: {e}"))?;
+        if settings.most_time_saving_percent.get() > 100 {
+            return Err(format!("{path}: most_time_saving_percent is over 100").into());
+        }
         settings.file = Path::new(&path).canonicalize()?;
         let folder = settings.file.parent().unwrap_or(Path::new("/"));
         settings.kernel = folder.join(&settings.kernel);
         settings.data = folder.join(&settings.data);
-        settings.time_scale = settings.time_scale.max(1);
-        settings.load_step_percent = settings.load_step_percent.max(1);
-        settings.saving_percent = settings.saving_percent.clamp(1, 100);
         Ok(settings)
     }
     pub fn pause(&self) -> Duration {
-        Duration::from_millis(1000 / self.time_scale)
+        Duration::from_millis(SECOND_MS / self.time_scale)
     }
 }
 
@@ -140,7 +162,7 @@ impl Stamp {
             wall: wall_ms(),
         })
     }
-    /// Uses whichever clock moved further: either one can stand still while the machine sleeps.
+    /// Either clock can stand still while the machine sleeps.
     pub fn elapsed(&self, scale: u64) -> Res<u64> {
         let now = Stamp::now()?;
         Ok(now
@@ -201,5 +223,23 @@ pub fn read_reply(input: &mut impl BufRead) -> Res<Value> {
     match reply["error"].as_str() {
         Some(e) => Err(Refused(e.into()).into()),
         None => Ok(reply),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Res, Stamp};
+
+    #[test]
+    fn the_clock_that_moved_further_counts() -> Res<()> {
+        let now = Stamp::now()?;
+        for (up, wall) in [(1000, 0), (0, 1000)] {
+            let then = Stamp {
+                up: now.up - up,
+                wall: now.wall - wall,
+            };
+            assert!(then.elapsed(1)? >= 1000);
+        }
+        Ok(())
     }
 }

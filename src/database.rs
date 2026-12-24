@@ -27,6 +27,7 @@ const SCHEMA: &str = "
   CREATE INDEX IF NOT EXISTS jobs_turns ON jobs (submitter, closed);";
 
 pub const BROKEN: &str = "broken-database-";
+const DATABASE: &str = "dhole.db";
 const BACKUP: &str = "dhole-backup.db";
 
 fn schema_number() -> i32 {
@@ -93,7 +94,7 @@ fn restore(data: &Path, now: u64) -> Res<()> {
     };
     drop(db);
     let copy = "dhole-restored.db";
-    for name in files_of(copy).iter().chain(&files_of("dhole.db")) {
+    for name in files_of(copy).iter().chain(&files_of(DATABASE)) {
         let _ = std::fs::remove_file(data.join(name));
     }
     std::fs::copy(data.join(BACKUP), data.join(copy))?;
@@ -104,25 +105,25 @@ fn restore(data: &Path, now: u64) -> Res<()> {
     )?;
     db.execute_batch("DELETE FROM state; DELETE FROM events; PRAGMA journal_mode = DELETE")?;
     db.close().map_err(|(_, e)| e)?;
-    std::fs::rename(data.join(copy), data.join("dhole.db"))?;
+    std::fs::rename(data.join(copy), data.join(DATABASE))?;
     println!("history restored from {BACKUP}");
     Ok(())
 }
 
 pub fn open(data: &Path, now: u64) -> Res<Connection> {
-    if data.join("dhole.db").exists()
-        && let Some(db) = open_or_set_aside(data, "dhole.db")?
+    if data.join(DATABASE).exists()
+        && let Some(db) = open_or_set_aside(data, DATABASE)?
     {
         return Ok(db);
     }
     restore(data, now)?;
-    use_database(&data.join("dhole.db"))
+    use_database(&data.join(DATABASE))
 }
 
 pub fn back_up(data: &Path) -> Res<()> {
     let part = data.join("dhole-backup.part");
     let _ = std::fs::remove_file(&part);
-    let db = Connection::open(data.join("dhole.db"))?;
+    let db = Connection::open(data.join(DATABASE))?;
     db.execute("VACUUM INTO ?1", [part.to_str().ok_or("data folder name")?])?;
     File::open(&part)?.sync_all()?;
     Ok(std::fs::rename(part, data.join(BACKUP))?)

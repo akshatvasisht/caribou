@@ -1,7 +1,7 @@
 use crate::code;
 use crate::machine::{disk_free_mb, gpu_answers, machine_time, measure};
 use crate::progress::Progress;
-use crate::wire::{NOT_THE_COMMAND, Res, Settings};
+use crate::wire::{MB, NOT_THE_COMMAND, Res, Settings};
 use serde_json::{Value, json};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+const NOT_FOUND: i32 = 127;
+const NOT_RUNNABLE: i32 = 126;
 const SAMPLE: Duration = Duration::from_millis(100);
 
 struct Scope(PathBuf);
@@ -88,7 +90,9 @@ impl Runner {
         status.or_else(|e| {
             eprintln!("dhole: {program}: {e}");
             let missing = e.kind() == std::io::ErrorKind::NotFound;
-            Ok(ExitStatus::from_raw((if missing { 127 } else { 126 }) << 8))
+            Ok(ExitStatus::from_raw(
+                (if missing { NOT_FOUND } else { NOT_RUNNABLE }) << 8,
+            ))
         })
     }
 
@@ -138,7 +142,7 @@ impl Runner {
                 eprintln!("dhole: --out {path}: the command left it as an earlier job made it");
             }
         }
-        if total >> 20 < self.settings.largest_result_mb {
+        if total / MB < self.settings.largest_result_mb {
             return Ok(Some(code::send_results(
                 &self.settings,
                 &self.code,
@@ -152,7 +156,7 @@ impl Runner {
             std::fs::rename(self.code.join(path), to)?;
         }
         let machine = self.text("machine")?;
-        let mb = total >> 20;
+        let mb = total / MB;
         eprintln!(
             "dhole: {mb} MB is too large to send, so it stays on {machine} in {}",
             kept.display()
@@ -230,7 +234,7 @@ impl Runner {
         Ok(
             json!({"exit": status.code(), "out_of_memory": self.note_memory(killed),
             "result": result, "run_ms": (!resumed).then_some(run_ms), "cpu_ms": cpu_ms,
-            "peak_mb": peak.load(Ordering::Relaxed).div_ceil(1 << 20),
+            "peak_mb": peak.load(Ordering::Relaxed).div_ceil(MB),
             "busy_percent": (busy_after - busy) * 100 / (total_after - total).max(1)}),
         )
     }

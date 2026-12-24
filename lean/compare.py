@@ -8,7 +8,7 @@ from multiprocessing import Pool
 from statistics import mean
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SETTINGS = json.load(open(os.path.join(HERE, "..", "settings.json")))
+SETTINGS = json.load(open(os.path.join(HERE, "..", "defaults.json")))
 SEEDS, JOBS, COMMANDS = 40, 250, 12
 POLICIES = "round-robin", "kernel"
 
@@ -58,8 +58,8 @@ class Kernel:
         self.tell(now, {"type": "fill", "facts": {
             "asks": asks, "going": going, "trouble": [],
             "seen": [{"node": n, "quiet": 0, "busy": 0, "ram": None, "disk": None} for n in self.cores_of],
-            "step": SETTINGS["load_step_percent"],
-            "patience": SETTINGS["hold_after_minutes"] * 60000,
+            "step": SETTINGS["equal_load_within_percent"],
+            "patience": SETTINGS["keep_machine_clear_after_minutes"] * 60000,
             "now": int(now * 1000), "silence": 0, "leastDisk": 0, "pause": 0, "tooMany": 1, "mostLost": 1,
             "rest": 0}})
         return {a["spec"]["id"]: a["parts"][0]["node"] for a in self.state["alloc"]}
@@ -94,7 +94,7 @@ def simulate(policy, jobs, slower, known={}):
             now, n, seconds = heapq.heappop(ends)
             job, machine, _ = running.pop(n)
             key = job["command"], machine
-            runs[key] = (runs.get(key, []) + [seconds])[-SETTINGS["recent_runs"]:]
+            runs[key] = (runs.get(key, []) + [seconds])[-SETTINGS["learn_from_runs"]:]
             took.append(now - job["at"])
             policy.tell(now, {"type": "complete", "job": n, "attempt": 0})
             policy.closed(now, job["who"])

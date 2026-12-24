@@ -1,4 +1,4 @@
-use crate::wire::{Res, Settings};
+use crate::wire::{Res, SECOND_MS, SETTINGS_VARIABLE, Settings};
 use std::os::unix::net::UnixDatagram;
 use std::process::Command;
 
@@ -29,7 +29,7 @@ pub fn start(settings: &Settings, unit: &str, args: &[&str]) -> Res<()> {
     if ["active", "activating"].contains(&state.trim()) {
         return Err(format!("{unit} is already running").into());
     }
-    let hang = settings.hang_seconds * 1000 / settings.time_scale;
+    let hang = settings.restart_after_silent_seconds * SECOND_MS / settings.time_scale.get();
     let ready = Command::new("systemd-run")
         .args(["--user", "--quiet", "--collect", "--same-dir"])
         .args(["--service-type=notify", "--property=Restart=always"])
@@ -42,8 +42,8 @@ pub fn start(settings: &Settings, unit: &str, args: &[&str]) -> Res<()> {
         .arg(format!("--unit={unit}"))
         .arg(format!("--setenv=PATH={}", std::env::var("PATH")?))
         .arg(format!(
-            "--setenv=DHOLE_SETTINGS={}",
-            &settings.file.display()
+            "--setenv={SETTINGS_VARIABLE}={}",
+            settings.file.display()
         ))
         .arg(std::env::current_exe()?)
         .args(args)

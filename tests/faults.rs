@@ -113,10 +113,10 @@ impl Pool {
             })
             .collect();
         let settings = json!({"listen": format!("127.0.0.1:{port}"), "kernel": KERNEL, "data": "data",
-            "keep_days": 30, "give_up_after": 3, "give_up_after_lost": 10, "retry_after_seconds": 60, "machine_rest_minutes": 10, "clock_error_seconds": 60,
-            "hold_after_minutes": 2, "ram_reserve_mb": 0, "disk_reserve_mb": 0, "load_step_percent": 10, "owner_gone_after_minutes": 1,
-            "recent_runs": 5, "spare_memory_percent": 30, "machines": machines, "suspect_after_heartbeats": 4, "hang_seconds": 80,
-            "forget_copy_after_days": 30, "largest_result_mb": 1, "saving_percent": 50,
+            "keep_results_days": 30, "give_up_after_failures": 3, "give_up_after_lost_machines": 10, "first_retry_after_seconds": 60, "avoid_bad_machine_minutes": 10, "largest_clock_error_seconds": 60,
+            "keep_machine_clear_after_minutes": 2, "ram_reserve_mb": 0, "disk_reserve_mb": 0, "equal_load_within_percent": 10, "owner_gone_after_minutes": 1,
+            "learn_from_runs": 5, "spare_memory_percent": 30, "machines": machines, "avoid_after_missed_heartbeats": 4, "restart_after_silent_seconds": 80,
+            "keep_unused_copies_days": 30, "largest_result_mb": 1, "most_time_saving_percent": 50,
             "default_job": {"cores": 1, "ram_mb": 64, "vram_mb": 0}, "time_scale": scale});
         std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
         let mut pool = Pool {
@@ -731,6 +731,7 @@ fn a_random_mix_of_every_fault_still_finishes_every_job() {
 fn run_sends_the_code_as_it_is_and_brings_results_back() {
     let pool = Pool::start();
     let folder = pool.project();
+    std::fs::write(folder.join(".gitattributes"), "made/** text\n").unwrap();
     let setup = json!({"scripts": [{"name": "Dev", "command": "false"},
         {"name": "Setup", "command": "echo setting up; echo >> cache", "runOnWorktreeCreate": true}]});
     std::fs::write(folder.join("t3.json"), setup.to_string()).unwrap();
@@ -803,6 +804,44 @@ fn submodules_and_large_files_arrive_whole() {
 }
 
 #[test]
+fn a_repeated_submit_is_one_job_and_a_save_cut_off_is_not_kept() {
+    let pool = Pool::coordinator(&[], 1);
+    pretend_machine(
+        &pool,
+        0,
+        json!({"cores": 1, "ram_mb": 100, "local": 1}),
+        json!({}),
+    );
+    let submit = json!({"do": "submit", "command": ["true"], "submitter": "s", "project": "p",
+        "request": "same", "needs": {}, "source": {}});
+    assert_eq!(pool.send(&submit)["job"], 1);
+    assert_eq!(pool.send(&submit)["job"], 1);
+    pool.wait_for("1", "placed");
+    for (sent, kept) in [("cut", json!({})), ("whole", json!({"bytes": 5}))] {
+        let mut stream = TcpStream::connect(format!("127.0.0.1:{}", pool.port)).unwrap();
+        let save =
+            json!({"do": "save", "worker": pool.name(0), "job": 1, "attempt": 0, "bytes": 5});
+        stream.write_all(format!("{save}\n").as_bytes()).unwrap();
+        let mut input = BufReader::new(stream.try_clone().unwrap());
+        input.read_line(&mut String::new()).unwrap();
+        stream.write_all(sent.as_bytes()).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let _ = input.read_line(&mut String::new());
+        assert_eq!(pool.send(&json!({"do": "load", "job": 1})), kept, "{sent}");
+    }
+}
+
+#[test]
+fn a_worker_that_could_hang_past_its_lease_runs_nothing() {
+    let mut pool = Pool::coordinator(&[json!({})], 30);
+    pool.set("restart_after_silent_seconds", 3600.into());
+    pool.worker(0);
+    let job = pool.submit(&["--", "true"]);
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!pool.run(&["status", &job]).1.contains("completed"));
+}
+
+#[test]
 fn a_missing_or_unknown_setting_is_refused_at_once() {
     let pool = Pool::coordinator(&[], 1);
     let path = pool.dir.join("settings.json");
@@ -813,8 +852,8 @@ fn a_missing_or_unknown_setting_is_refused_at_once() {
         String::from_utf8(out.stderr).unwrap()
     };
     let mut missing = whole.clone();
-    missing.as_object_mut().unwrap().remove("largest_result_mb");
-    assert!(refusal(&missing).contains("missing field `largest_result_mb`"));
+    missing.as_object_mut().unwrap().remove("kernel");
+    assert!(refusal(&missing).contains("missing field `kernel`"));
     let mut misspelt = whole;
     misspelt["machines"]["main"] = json!({"core": 2});
     assert!(refusal(&misspelt).contains("unknown field `core`"));
@@ -1051,8 +1090,8 @@ fn an_attempt_that_cannot_start_does_not_end_the_worker() {
 #[test]
 fn unused_copies_and_sent_code_are_deleted() {
     let mut pool = Pool::coordinator(&[json!({})], 30);
-    pool.set("forget_copy_after_days", 0.into());
-    pool.set("keep_days", 0.into());
+    pool.set("keep_unused_copies_days", 0.into());
+    pool.set("keep_results_days", 0.into());
     pool.worker(0);
     let folder = pool.project();
     assert_eq!(pool.run_in(&folder, &["--", "touch", "cache"]).0, 0);
@@ -1329,7 +1368,7 @@ fn a_job_waits_for_a_faster_machine_that_is_nearly_free() {
 #[test]
 fn a_job_stops_waiting_when_the_faster_machine_is_not_freed() {
     let mut pool = Pool::coordinator(&[], 60);
-    pool.restart_with(json!({"hold_after_minutes": 60}));
+    pool.restart_with(json!({"keep_machine_clear_after_minutes": 60}));
     let size = json!({"cores": 1, "ram_mb": 8000, "local": 1});
     for worker in 0..2 {
         pretend_machine(&pool, worker, size.clone(), Value::Null);
@@ -1694,7 +1733,7 @@ fn the_kernel_is_told_whose_turn_it_is_and_who_is_overdue() {
 #[test]
 fn a_job_that_failed_on_one_machine_goes_to_another() {
     let mut pool = Pool::coordinator(&[], 1);
-    pool.restart_with(json!({"retry_after_seconds": 0}));
+    pool.restart_with(json!({"first_retry_after_seconds": 0}));
     let size = json!({"cores": 4, "ram_mb": 8000, "local": 4});
     pretend_machine(&pool, 0, size.clone(), load(0, 8000, 90000));
     pretend_machine(&pool, 1, size, load(90, 8000, 90000));
@@ -1784,7 +1823,7 @@ fn an_unwell_machine_is_blamed_for_an_error() {
 #[test]
 fn a_job_lost_with_its_machine_too_often_is_given_up() {
     let mut pool = Pool::coordinator(&[], 1);
-    pool.restart_with(json!({"retry_after_seconds": 0, "give_up_after_lost": 2}));
+    pool.restart_with(json!({"first_retry_after_seconds": 0, "give_up_after_lost_machines": 2}));
     let join = |joins: u32, mode: &str| {
         pool.send(
             &json!({"do": "join", "joins": joins, "worker": pool.name(0), "mode": mode,

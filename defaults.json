@@ -1,0 +1,22 @@
+{
+  "keep_results_days": 30,
+  "keep_unused_copies_days": 30,
+  "largest_result_mb": 200,
+  "most_time_saving_percent": 10,
+  "default_job": { "cores": 1, "ram_mb": 1024, "vram_mb": 0 },
+  "spare_memory_percent": 30,
+  "learn_from_runs": 5,
+  "ram_reserve_mb": 2048,
+  "disk_reserve_mb": 5120,
+  "give_up_after_failures": 3,
+  "give_up_after_lost_machines": 10,
+  "first_retry_after_seconds": 60,
+  "avoid_bad_machine_minutes": 10,
+  "avoid_after_missed_heartbeats": 4,
+  "keep_machine_clear_after_minutes": 120,
+  "equal_load_within_percent": 10,
+  "restart_after_silent_seconds": 80,
+  "largest_clock_error_seconds": 60,
+  "owner_gone_after_minutes": 10,
+  "machines": {}
+}

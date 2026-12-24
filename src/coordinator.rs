@@ -4,7 +4,9 @@ use crate::database;
 use crate::machine;
 use crate::progress::Shelf;
 use crate::service::{self, still_alive, tell_systemd};
-use crate::wire::{self, DAY_MS, Fatal, Res, Settings};
+use crate::wire::{
+    self, DAY_MS, Fatal, MINUTE_MS, OUTPUT_BYTES, Res, SECOND_MS, Settings, TIMEOUT,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -20,10 +22,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-/// Two of these fit in the time a worker waits for an answer.
 const KERNEL_TIMEOUT: Duration = Duration::from_secs(2);
+const KERNEL_TRIES: u32 = 2;
+const _: () = assert!(KERNEL_TIMEOUT.as_millis() * (KERNEL_TRIES as u128) < TIMEOUT.as_millis());
 const TAIL_BYTES: u64 = 2000;
-const NEWS_BYTES: u64 = 128 * 1024;
+const CLOSED_JOBS_SHOWN: i64 = 20;
 
 struct Kernel {
     path: PathBuf,
@@ -128,7 +131,7 @@ impl Coordinator {
     fn open(settings: &Settings) -> Res<Coordinator> {
         let data = settings.data.clone();
         std::fs::create_dir_all(&data)?;
-        let scale = settings.time_scale;
+        let scale = settings.time_scale.get();
         let db = database::open(&data, wire::now_ms(scale))?;
         let saved: Option<String> = db
             .query_row("SELECT json FROM state", [], |r| r.get(0))
@@ -183,7 +186,7 @@ impl Coordinator {
     fn clock(&self) -> Res<u64> {
         let now = wire::now_ms(self.scale);
         let saved = self.state["clock"].as_u64().unwrap_or(0);
-        let allowed = self.settings.clock_error_seconds * 1000 * self.scale;
+        let allowed = self.settings.largest_clock_error_seconds * SECOND_MS * self.scale;
         if now + allowed < saved {
             return Err(Fatal(
                 "the clock is behind the saved state, so leases would not expire. \
@@ -374,11 +377,11 @@ impl Coordinator {
         let beat = self.config["heartbeat"].as_u64().ok_or("kernel config")?;
         Ok(
             json!({"asks": asks, "going": going, "seen": seen, "trouble": self.machines_in_trouble()?,
-            "now": self.clock()?, "step": self.settings.load_step_percent,
-            "silence": self.settings.suspect_after_heartbeats * beat,
-            "leastDisk": self.settings.disk_reserve_mb, "patience": self.settings.hold_after_minutes * 60 * 1000,
-            "pause": self.settings.retry_after_seconds * 1000, "tooMany": self.settings.give_up_after,
-            "mostLost": self.settings.give_up_after_lost, "rest": self.settings.machine_rest_minutes * 60 * 1000}),
+            "now": self.clock()?, "step": self.settings.equal_load_within_percent,
+            "silence": self.settings.avoid_after_missed_heartbeats * beat,
+            "leastDisk": self.settings.disk_reserve_mb, "patience": self.settings.keep_machine_clear_after_minutes * MINUTE_MS,
+            "pause": self.settings.first_retry_after_seconds * SECOND_MS, "tooMany": self.settings.give_up_after_failures,
+            "mostLost": self.settings.give_up_after_lost_machines, "rest": self.settings.avoid_bad_machine_minutes * MINUTE_MS}),
         )
     }
 
@@ -425,7 +428,7 @@ impl Coordinator {
 
     /// A run that continued from saved progress has no time.
     fn runs_like(&self, job: i64) -> Res<HashMap<i64, Vec<u64>>> {
-        let most = self.settings.recent_runs;
+        let most = self.settings.learn_from_runs;
         let mut query = self.db.prepare(
             "SELECT machine, how = 'completed', run_ms FROM (SELECT id FROM jobs WHERE (project, command) =
                (SELECT project, command FROM jobs WHERE id = ?1) ORDER BY id DESC LIMIT ?2)
@@ -452,7 +455,7 @@ impl Coordinator {
                (SELECT id FROM jobs WHERE project = ?1 AND command = ?2 ORDER BY id DESC LIMIT ?3)
              JOIN attempts ON job = id",
         )?;
-        let recent = self.settings.recent_runs as i64;
+        let recent = self.settings.learn_from_runs as i64;
         let command = request["command"].to_string();
         let (peak, cores): (Option<i64>, Option<i64>) = query
             .query_row(params![request["project"].as_str(), command, recent], |r| {
@@ -547,7 +550,7 @@ impl Coordinator {
                 };
                 self.event(json!({"type": "leave", "node": id}), None)?;
                 if self.in_pool(id) {
-                    let minutes = self.config["coordinatorLease"].as_u64().unwrap_or(0) / 60_000;
+                    let minutes = self.config["coordinatorLease"].as_u64().unwrap_or(0) / MINUTE_MS;
                     return Err(format!(
                         "{name} still has jobs, which may be running there. If it is gone, they are taken \
                          back within {minutes} minutes of its last heartbeat: try again then"
@@ -716,7 +719,7 @@ impl Coordinator {
         let same_attempt = news["attempt"] == request["attempt"];
         let at = request["at"].as_u64().filter(|_| same_attempt).unwrap_or(0);
         let text = match news["attempt"].as_i64() {
-            Some(attempt) => self.read_output(id, attempt, at, NEWS_BYTES)?,
+            Some(attempt) => self.read_output(id, attempt, at, OUTPUT_BYTES)?,
             None => Vec::new(),
         };
         if news["closed"] == false
@@ -802,10 +805,10 @@ impl Coordinator {
              FROM jobs LEFT JOIN attempts ON job = id AND attempt =
                (SELECT max(attempt) FROM attempts WHERE job = id)
              WHERE ?1 = id OR (?1 IS NULL AND (closed IS NULL OR id IN
-               (SELECT id FROM jobs WHERE closed IS NOT NULL ORDER BY closed DESC LIMIT 20)))
+               (SELECT id FROM jobs WHERE closed IS NOT NULL ORDER BY closed DESC LIMIT ?2)))
              ORDER BY id",
         )?;
-        let mut rows = query.query([only])?;
+        let mut rows = query.query([only, Some(CLOSED_JOBS_SHOWN)])?;
         let mut jobs = Vec::new();
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
@@ -851,7 +854,8 @@ impl Coordinator {
     }
 
     fn forget_old_history(&self) -> Res<()> {
-        let cutoff = wire::now_ms(self.scale).saturating_sub(self.settings.keep_days * DAY_MS);
+        let cutoff =
+            wire::now_ms(self.scale).saturating_sub(self.settings.keep_results_days * DAY_MS);
         self.db.execute(
             "DELETE FROM events WHERE now < ?1 AND json_extract(event, '$.type') = 'renew'",
             [cutoff as i64],
@@ -864,7 +868,7 @@ impl Coordinator {
                 std::fs::remove_file(path)?;
             }
         }
-        let old = wire::now_ms(1).saturating_sub(self.settings.keep_days * DAY_MS) / 1000;
+        let old = wire::now_ms(1).saturating_sub(self.settings.keep_results_days * DAY_MS) / 1000;
         for (name, commit, made) in code::stored(&self.store)? {
             still_alive()?;
             if made > old {
@@ -891,8 +895,8 @@ fn serve(
     full: &AtomicBool,
     queue: Sender<(Value, Sender<Value>)>,
 ) -> Res<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
     let caller = access.look_up(stream.peer_addr()?.ip()).inspect_err(|e| {
         println!("a caller got no answer: {e}");
     })?;

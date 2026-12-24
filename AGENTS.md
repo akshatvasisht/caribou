@@ -33,9 +33,10 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
 - Never weaken a theorem, add an axiom, use `sorry`, or turn off `warningAsError` to get a build through. If a proof
   fails, the change is wrong or the owner decides.
 - Change the TLA+ model before the code when a change touches who may run what, leases, joins or attempt numbers.
-- No scheduling rule belongs in Rust, and no setting's value in code: they are in `settings.json` or `Config.lean`.
-- A `///` line is for a constraint the code cannot show, never for what the code does or to excuse a workaround.
-- When a mistake repeats, make it impossible or add a check that fails, rather than a line in this file.
+- No scheduling rule belongs in Rust, and no setting's value in code: they are in `defaults.json`, or in `Config.lean`
+  if a proof needs them.
+- Put a rule where breaking it fails: a type, else a `const` assertion, else a test. A `///` line only says why, where
+  the code cannot. It never says what the code does or excuses a workaround.
 - This file holds rules the code cannot show. No hardware, results, counts, versions or lists of files.
 - Commits: `feat:`, `fix:` or `refactor:`, then a plain sentence in lower case. No credit to an AI.
 
@@ -94,7 +95,7 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
     Processor time is a share, not a cap: a job alone may use the whole machine. GPU memory cannot be capped. Keep
     `ram_reserve_mb` free for the system.
 11. **Worker gone:** jobs stop when their worker dies or hangs, without waiting for the lease. systemd runs the
-    worker, kills it if its main loop goes quiet for `hang_seconds`, and restarts it. That limit plus
+    worker, kills it if its main loop goes quiet for `restart_after_silent_seconds`, and restarts it. That limit plus
     `Config.stopTime` must fit in the gap between the two leases.
 12. **Output:** write each attempt's text to its own file and send new bytes with their position, so a repeat writes
     the same bytes to the same place. The rest goes before the attempt is reported. The coordinator keeps the only
