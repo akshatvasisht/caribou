@@ -428,10 +428,7 @@ pub fn check_git() -> Res<()> {
 /// Reads no attributes, so that results arrive exactly as they were made.
 fn exactly<'a>(git: &Git<'a>) -> Res<Git<'a>> {
     let empty = git.run(&["hash-object", "-w", "-t", "tree", "/dev/null"])?;
-    let mut git = Git {
-        options: Vec::new(),
-        ..*git
-    };
+    let mut git = without_filters(git);
     let source = format!("--attr-source={empty}");
     let more = [&source, "--literal-pathspecs", "-c", "core.autocrlf=false"];
     git.options.extend(more.map(String::from));

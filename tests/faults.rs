@@ -976,7 +976,9 @@ fn ordinary_projects_of_every_shape_arrive() {
     let folder = pool.project();
     let odd = std::ffi::OsStr::from_bytes(b"caf\xe9");
     write(folder.join(odd), "");
-    write(folder.join(".gitattributes"), "secret filter=shift.one\n");
+    for attributes in [".gitattributes", ".git/info/attributes"] {
+        write(folder.join(attributes), "secret filter=shift.one\n");
+    }
     write(folder.join("secret"), "hello\n");
     git(&folder, &["config", "filter.shift.one.clean", "tr a-y b-z"]);
     git(
@@ -985,7 +987,10 @@ fn ordinary_projects_of_every_shape_arrive() {
     );
     git(&folder, &["add", "--all"]);
     git(&folder, &["commit", "--quiet", "-m", "second"]);
-    pool.prints(&folder, "cat secret", "hello\n");
+    let script = "cat secret; echo made > secret";
+    let (_, printed, said) = pool.run_script(&folder, "secret", script);
+    assert_eq!(printed, "hello\n", "{said}");
+    assert_eq!(read(folder.join("secret")), "made\n");
 
     let ignored = folder.join("cache");
     std::fs::remove_file(&ignored).unwrap();
