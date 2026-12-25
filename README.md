@@ -48,7 +48,7 @@ You need Linux with systemd, Git 2.41 or newer, [Rust](https://rustup.rs), and [
    git clone https://github.com/akshatvasisht/caribou && cd caribou
    (cd lean && lake build)
    cargo install --path .
-   loginctl enable-linger   # keep the services running after logout
+   loginctl enable-linger   # start the services at boot and keep them after logout
    ```
 
 2. Create `~/.config/caribou/settings.json` on each machine, with full paths:
@@ -62,7 +62,7 @@ You need Linux with systemd, Git 2.41 or newer, [Rust](https://rustup.rs), and [
    ```
 
    `listen` is the address of the coordinator. For more than one machine, use the coordinator's Tailscale address on all
-   of them.
+   of them. Machines with a Tailscale tag are refused.
 
 3. Start the services. With Tailscale, `NAME` is the machine's Tailscale name, with `_` for each dash.
 
@@ -104,6 +104,10 @@ mkdir -p ~/.claude/skills && ln -s "$PWD/skills/caribou" ~/.claude/skills/caribo
   { "scripts": [{ "name": "Setup", "command": "npm ci", "runOnWorktreeCreate": true }] }
   ```
 
+- **Limits.** A new command gets 1 GB of memory and is stopped if it uses more, unless you pass `--ram-mb`. Later runs
+  book what it used. Cores are a share, not a limit. GPU memory is booked but not enforced.
+- **Docker.** Containers run outside a job's limits, and Caribou does not see what they use. Run them with
+  `docker run --init` and without `-d`, so that they stop with the job.
 - **Exit code 125.** Caribou could not finish the job or fetch its files, and it prints the reason. Any other exit code
   comes from the command.
 
@@ -117,7 +121,7 @@ lends six cores of one machine, and none while someone is using it:
 ```
 
 To apply new settings or an upgrade, stop each service with the `systemctl` command that it printed when it started.
-Then start it again. After a reboot, start the services again. All machines must run the same version.
+Then start it again. All machines must run the same version.
 
 ## Development
 
