@@ -55,13 +55,13 @@ instance : ToJson (State Kind) := ⟨fun s => .mkObj
 instance : FromJson (State Kind) := ⟨fun j => do
   return ⟨← get j "nodes", ← get j "queue", ← get j "alloc", ← get j "next", ← get j "clock"⟩⟩
 
-instance : FromJson (Facts Kind) := ⟨fun j => do
+def facts (now : Nat) (j : Json) : Except String (Facts Kind) := do
   return {
     asks := ← get j "asks", going := ← get j "going", seen := ← get j "seen"
     trouble := ← get j "trouble", cores := Config.cores, gpu := Config.vram, ram := Config.ram, silence := workerLease 0
-    now := ← get j "now", step := ← get j "step", leastDisk := ← get j "leastDisk", patience := ← get j "patience"
+    now, step := ← get j "step", leastDisk := ← get j "leastDisk", patience := ← get j "patience"
     pause := ← get j "pause", tooMany := ← get j "tooMany", mostLost := ← get j "mostLost"
-    rest := ← get j "rest" }⟩
+    rest := ← get j "rest" }
 
 instance : ToJson Shut := ⟨fun
   | .owner => "owner" | .silent => "silent" | .memory => "memory" | .disk => "disk"⟩
@@ -94,7 +94,7 @@ def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind ×
   | "complete" => run (.complete (← get j "job") (← get j "attempt"))
   | "fail" => run (.fail (← get j "job") (← get j "attempt"))
   | "fill" =>
-    let f : Facts Kind ← get j "facts"
+    let f ← facts s.clock (← j.getObjVal? "facts")
     let (s, goals) := fill coordinatorLease f s
     return (s, told ++ [
       ("waiting", toJson (reasons f s goals)),

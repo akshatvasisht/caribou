@@ -360,7 +360,6 @@ impl Coordinator {
             going,
             seen: seen.collect(),
             trouble: self.machines_in_trouble()?,
-            now: self.clock()?,
             step: settings.equal_load_within_percent.get(),
             least_disk: settings.disk_reserve_mb,
             patience: settings.keep_machine_clear_after_minutes * MINUTE_MS,

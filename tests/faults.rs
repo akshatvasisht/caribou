@@ -201,7 +201,7 @@ impl Pool {
     /// What the kernel was last told before it placed anything.
     fn facts(&self) -> Value {
         self.run(&["status"]);
-        let last = "SELECT json_extract(event, '$.facts') FROM events
+        let last = "SELECT json_set(json_extract(event, '$.facts'), '$.now', now) FROM events
             WHERE json_extract(event, '$.type') = 'fill' ORDER BY id DESC";
         serde_json::from_str(&self.query::<String>(last)).unwrap()
     }

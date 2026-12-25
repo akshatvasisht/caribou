@@ -119,7 +119,6 @@ pub struct Facts {
     pub going: Vec<Going>,
     pub seen: Vec<Seen>,
     pub trouble: Vec<(i64, (i64, i64))>,
-    pub now: u64,
     pub step: u64,
     pub least_disk: u64,
     pub patience: u64,
