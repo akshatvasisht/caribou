@@ -973,7 +973,8 @@ impl Coordinator {
             }
             let needed: bool = self.db.query_row(
                 "SELECT EXISTS (SELECT 1 FROM jobs WHERE closed IS NULL AND source ->> 'commit' = ?1)
-                     OR EXISTS (SELECT 1 FROM jobs WHERE result = ?1 AND delivered = 0 AND result IS NOT NULL)",
+                     OR EXISTS (SELECT 1 FROM jobs WHERE result = ?1 AND delivered = 0 AND result IS NOT NULL)
+                     OR EXISTS (SELECT 1 FROM jobs WHERE source ->> 'commit' = ?1 AND delivered = 0 AND result IS NOT NULL)",
                 [&commit],
                 |r| r.get(0),
             )?;

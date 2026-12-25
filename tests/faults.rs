@@ -835,7 +835,7 @@ fn no_query_reads_every_finished_job() {
             let mut words = step.split(' ');
             let [how, table] = [(); 2].map(|()| words.next().unwrap_or(""));
             let first = words.find_map(|word| word.strip_prefix('('));
-            let range = first.is_some_and(|by| by.contains(['<', '>']));
+            let range = first.is_some_and(|by| by.replace("<expr>", "").contains(['<', '>']));
             let all = how == "SCAN" && !table.starts_with('(') && !small.contains(&table)
                 || how == "SEARCH" && range && !query.contains(" LIMIT ");
             assert!(!all, "{step}, in {query}");
@@ -1627,8 +1627,13 @@ fn unused_copies_and_sent_code_are_deleted() {
     let args = ["--out", "made", "--", "sh", "-c", "echo > made"];
     let ended = pool.submit_from("", &folder, &args);
     pool.wait_for(ended, "completed");
+    write(folder.join("part/later"), "");
     pool.submit_from("", &folder, &["--in", "/no/such/path", "--", "true"]);
-    assert_eq!(kept(&mut pool), [1, 1], "a job still needs them");
+    assert_eq!(kept(&mut pool), [2, 1], "a job still needs them");
+    git(&folder, &["prune", "--expire=now"]);
+    let mut attach = pool.command(&["attach", &ended.to_string()]);
+    let (code, _, said) = result(attach.current_dir(&folder));
+    assert_eq!(code, 0, "{said}");
 }
 
 #[test]

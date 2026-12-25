@@ -21,6 +21,8 @@ const SCHEMA: &str = "
   CREATE INDEX IF NOT EXISTS attempts_how ON attempts (machine, how, ended);
   CREATE INDEX IF NOT EXISTS jobs_open ON jobs (id) WHERE closed IS NULL;
   CREATE INDEX IF NOT EXISTS jobs_owed ON jobs (result) WHERE result IS NOT NULL AND delivered = 0;
+  CREATE INDEX IF NOT EXISTS jobs_owed_code ON jobs (source ->> 'commit')
+    WHERE result IS NOT NULL AND delivered = 0;
   CREATE INDEX IF NOT EXISTS jobs_closed ON jobs (closed);
   CREATE INDEX IF NOT EXISTS jobs_alike ON jobs (project, command, closed);
   CREATE INDEX IF NOT EXISTS jobs_same ON jobs (tree, command) WHERE tree IS NOT NULL;";
