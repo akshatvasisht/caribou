@@ -1768,7 +1768,13 @@ fn unused_copies_and_sent_code_are_deleted() {
     let store = pool.dir.join("data/code.git");
     let kept = |pool: &mut Pool| {
         sleep(1000);
-        pool.restart_with(json!({}));
+        pool.kill_coordinator();
+        write(
+            store.join("packed-refs.lock"),
+            "left by a Git that was killed",
+        );
+        pool.restart_coordinator();
+        pool.wait("restart", |p| p.run(&["status"]).0);
         ["refs/code", "refs/results"]
             .map(|kind| git(&store, &["for-each-ref", kind]).lines().count())
     };
@@ -1883,7 +1889,13 @@ fn results_hold_nothing_from_an_earlier_job() {
     let first = "mkdir made; echo > made/a; echo > cache";
     assert_eq!(pool.run_script(&folder, "made", first).0, 0);
     std::fs::remove_dir_all(folder.join("made")).unwrap();
-    write(pool.kept(0, "copies/0/code/.git/caribou-index.lock"), "");
+    for lock in [
+        "caribou-index.lock",
+        "index.lock",
+        "refs/heads/caribou.lock",
+    ] {
+        write(pool.kept(0, "copies/0/code/.git").join(lock), "");
+    }
     let second = "test -e cache && mkdir made && echo > made/b";
     let (code, shown, said) = pool.run_script(&folder, "made", second);
     assert_eq!(code, 0, "{shown}{said}");

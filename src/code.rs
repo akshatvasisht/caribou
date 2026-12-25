@@ -417,12 +417,22 @@ pub fn snapshot(
     Ok((Some(source), there))
 }
 
+/// A Git command that was killed leaves its lock, and every later one that needs it fails.
+fn delete_locks(repository: &Path) -> Res<()> {
+    Command::new("find")
+        .arg(repository)
+        .args(["-name", "*.lock", "-delete"])
+        .output()?;
+    Ok(())
+}
+
 /// Files that Git ignores stay, as they hold packages and build caches. Those where the results go do not, or
 /// an earlier job's results would come back with this one's. Git fetches again what no branch leads to. A
 /// clean-up in the background would be stopped with the job, and leave more behind each time.
 pub fn check_out(settings: &Settings, folder: &Path, source: &Source) -> Res<()> {
     let commit = &source.commit;
     std::fs::create_dir_all(folder)?;
+    delete_locks(&folder.join(".git"))?;
     let git = at(folder);
     git.run(&["init", "--quiet"])?;
     git.run(&["config", "gc.autoDetach", "false"])?;
@@ -455,12 +465,9 @@ fn exactly<'a>(git: &Git<'a>) -> Res<Git<'a>> {
     Ok(git)
 }
 
-/// Git leaves its lock behind when it is killed.
 pub fn send_results(settings: &Settings, folder: &Path, paths: &[&str]) -> Res<String> {
     let index = folder.join(".git/caribou-index");
-    for left in [index.clone(), index.with_extension("lock")] {
-        let _ = std::fs::remove_file(left);
-    }
+    let _ = std::fs::remove_file(&index);
     let git = exactly(&Git {
         index: Some(&index),
         ..at(folder)
@@ -602,6 +609,7 @@ pub fn bring_back<'a>(
 
 pub fn open_store(store: &Path) -> Res<()> {
     std::fs::create_dir_all(store)?;
+    delete_locks(store)?;
     at(store).run(&["init", "--quiet", "--bare"])?;
     Ok(())
 }
