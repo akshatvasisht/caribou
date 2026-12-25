@@ -203,10 +203,10 @@ fn run(settings: &Settings, work: Work) -> Res<i32> {
             "caribou: job {job}. Its last lines: caribou status {job}. To follow it again: caribou attach {job}"
         );
     }
-    let (mut before, mut worst) = (Brought::new(), 0);
-    let several = jobs.len() > 1;
+    let (mut before, mut worst, mut failed) = (Brought::new(), 0, Vec::new());
+    let all = jobs.len();
     for job in jobs {
-        if several {
+        if all > 1 {
             eprintln!("caribou: output of job {job}");
         }
         let code = attach(settings, job, &mut before).unwrap_or_else(|e| {
@@ -214,6 +214,10 @@ fn run(settings: &Settings, work: Work) -> Res<i32> {
             NOT_THE_COMMAND
         });
         worst = std::cmp::max_by_key(worst, code, |code| (*code == NOT_THE_COMMAND, *code));
+        failed.extend((code != 0).then_some(job));
+    }
+    if all > 1 {
+        eprintln!("caribou: {all} jobs, exit code {worst}, failed: {failed:?}");
     }
     Ok(worst)
 }
@@ -251,7 +255,8 @@ fn attach(settings: &Settings, id: i64, before: &mut Brought) -> Res<i32> {
             eprintln!("caribou: attempt {attempt} on {machine}: {ended}");
         }
         told = earlier;
-        if seen.state.as_ref() != Some(&job.state) && !job.closed {
+        let moved = seen.state.as_ref() != Some(&job.state) || seen.attempt != job.attempt;
+        if moved && !job.closed {
             eprintln!("caribou: job {id} {}", job.state);
         }
         let mut shown = std::io::stdout().lock();
@@ -382,7 +387,11 @@ fn status(settings: &Settings, job: Option<i64>, json: bool) -> Res<()> {
         let time = one.placed_seconds_ago.map_or(String::new(), |s| {
             format!(" for {}h {}m", s / 3600, s / 60 % 60)
         });
-        let state = one.state.clone() + &time;
+        let results = match &one.result {
+            Some(_) if !one.delivered => ", results wait for caribou attach",
+            _ => "",
+        };
+        let state = one.state.clone() + &time + results;
         writeln!(out, "job {} {state:<24}  {command}", one.job)?;
         if job.is_some() {
             show_details(&mut out, one)?;

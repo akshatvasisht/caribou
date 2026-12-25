@@ -926,7 +926,10 @@ impl Coordinator {
             Some(Why::Room) if self.state.nodes.is_empty() => {
                 "waiting: no machine has joined yet: run caribou worker on each".into()
             }
-            Some(Why::Room) => "waiting for a machine with room".into(),
+            Some(Why::Room) => match named {
+                Some(id) => format!("waiting for room on {}", self.name(id)?),
+                None => "waiting for a machine with room".into(),
+            },
             None if !self.cannot_place.is_empty() => {
                 format!("waiting: jobs cannot be placed: {}", self.cannot_place)
             }

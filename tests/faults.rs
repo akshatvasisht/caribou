@@ -845,6 +845,20 @@ fn a_late_join_does_not_take_back_running_jobs() {
         shown.contains("placed on") && !shown.contains("attempt 0"),
         "{shown}"
     );
+
+    let mut attach = pool.command(&["attach", &job.to_string()]);
+    let mut attach = attach.stderr(Stdio::piped()).spawn().unwrap();
+    let mut said = BufReader::new(attach.stderr.take().unwrap()).lines();
+    let mut next = || said.next().unwrap().unwrap();
+    let placed = next();
+    assert!(placed.contains("placed on"), "{placed}");
+    let capacity = json!({"cores": 8, "ram_mb": 8000, "local": 8});
+    let join = json!({"joins": 1, "mode": "up", "capacity": capacity, "speed": 1});
+    pool.tell("join", 0, join);
+    assert!(next().contains("attempt 0 on"));
+    pool.cancel(job);
+    assert_eq!(next(), placed, "it started again on the same machine");
+    attach.wait().unwrap();
 }
 
 #[test]
@@ -1047,6 +1061,12 @@ fn a_command_in_parts_runs_once_for_each() {
         echo same > made/same; exit $(({part} % 3 * 2))";
     let (code, shown, said) = parts("made", script);
     assert_eq!((code, &*shown), (4, "part 1\npart 2\npart 3\n"), "{said}");
+    let first: i64 = pool.query("SELECT min(id) FROM jobs");
+    let end = said.lines().last().unwrap();
+    assert!(
+        end.contains(&format!("3 jobs, exit code 4, failed: [{first}, ")),
+        "{said}"
+    );
     for part in ["1", "2", "3"] {
         assert_eq!(read(folder.join("made").join(part)).trim(), part);
     }
@@ -1658,7 +1678,8 @@ fn a_job_outlives_whoever_follows_it() {
     run.kill().unwrap();
     run.wait().unwrap();
     let job = pool.last_job();
-    pool.wait_for(job, "completed");
+    let waits = "completed, results wait for caribou attach";
+    pool.wait_for(job, waits);
     assert!(!made.exists());
 
     pool.kill_coordinator();
@@ -1670,6 +1691,7 @@ fn a_job_outlives_whoever_follows_it() {
     let out = attach.wait_with_output().unwrap();
     assert!(out.status.success() && out.stdout == b"one\ntwo\n");
     assert_eq!(read(&made), "result\n");
+    assert!(!pool.status(job).contains(waits));
 
     write(&made, "edited since");
     assert!(pool.run(&again).0);
@@ -2031,6 +2053,7 @@ fn a_job_can_name_its_machine() {
     let (first, second) = (submit(), submit());
     assert_eq!(pool.placed(first), Some(0));
     assert_eq!(pool.placed(second), None, "it went elsewhere");
+    pool.wait_for(second, &format!("waiting for room on {name}"));
     assert!(!pool.run(&args("3")).0, "it would wait for ever");
     let smaller = json!({"cores": 1, "ram_mb": 8000, "local": 1});
     let join = json!({"joins": 1, "mode": "up", "capacity": smaller, "speed": 1});
