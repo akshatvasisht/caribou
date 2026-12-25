@@ -145,7 +145,8 @@ impl Runner {
             .stdin(Stdio::null())
             .status();
         status.or_else(|e| {
-            eprintln!("caribou: {program}: {e}");
+            let machine = &self.errand.worker;
+            eprintln!("caribou: {program} could not start on {machine}: {e}");
             let missing = e.kind() == std::io::ErrorKind::NotFound;
             Ok(ExitStatus::from_raw(
                 (if missing { NOT_FOUND } else { NOT_RUNNABLE }) << 8,
@@ -285,7 +286,15 @@ impl Runner {
         let status = self.command(&words, &folder, order.booked.vram_mb == 0)?;
         let run_ms = begun.elapsed().as_millis() as u64;
         let cpu_ms = (scope.number("cpu.stat", "usage_usec") - cpu) / 1000;
-        let killed = !status.success() && scope.is_over_its_memory();
+        let over = scope.is_over_its_memory();
+        let killed = !status.success() && over;
+        if over && !killed {
+            eprintln!(
+                "caribou: part of the command was stopped for using more memory than the {} MB booked, so its result \
+                 may be incomplete: run it again with a higher --ram-mb",
+                order.booked.ram_mb
+            );
+        }
         let least = if killed { order.booked.ram_mb } else { 0 };
         let measured = Measured {
             run_ms: (!resumed).then_some(run_ms),
@@ -301,7 +310,9 @@ impl Runner {
         }
         let mut all = true;
         let result = self.save_results(&mut all).unwrap_or_else(|e| {
-            eprintln!("caribou: not brought back: {e}");
+            eprintln!(
+                "caribou: the command ended ({status}), but its results were not brought back: {e}"
+            );
             all = false;
             None
         });

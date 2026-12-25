@@ -220,9 +220,10 @@ fn run(settings: &Settings, work: Work) -> Res<i32> {
 
 /// The last line, so that `2>&1 | tail` still shows what the exit code was.
 fn show_end(job: &Job) {
+    let tries = job.attempts.len();
     let end = match job.attempts.last() {
         Some(last) if last.how == job.state => last.to_string(),
-        Some(last) => format!("{}, last attempt: {last}", job.state),
+        Some(last) => format!("{}, last of {tries} attempts: {last}", job.state),
         None => job.state.clone(),
     };
     eprintln!("caribou: job {} {end}", job.job);
@@ -259,11 +260,11 @@ fn attach(settings: &Settings, id: i64, before: &mut Brought) -> Res<i32> {
         if job.closed && text.is_empty() {
             let exit = job.attempts.last().and_then(|last| last.exit);
             let code = exit.map_or(NOT_THE_COMMAND, |code| code as i32);
-            match bring_back(settings, &job, before) {
-                Err(e) if code != 0 => eprintln!("caribou: {e}"),
-                brought => brought?,
-            }
+            let brought = bring_back(settings, &job, before);
             show_end(&job);
+            let Err(e) = brought else { return Ok(code) };
+            let code = if code == 0 { NOT_THE_COMMAND } else { code };
+            eprintln!("caribou: exit code {code}, and the results are not here: {e}");
             return Ok(code);
         }
         seen = Follow {

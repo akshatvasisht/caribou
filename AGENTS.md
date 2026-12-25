@@ -48,6 +48,7 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
   not broken or go on with an old result.
 - Who submitted is read, never asked: `T3CODE_THREAD_ID` if set, else the project. Both are labels for `status` and
   for taking turns, not proof. A project is its main Git folder, the same for every worktree.
+- An error names what failed and where, says if a job was submitted or ran, and ends with what to do.
 - `forget` is refused while a machine has jobs: cut off is not dead, and they may still run there.
 - `skills/caribou` tells agents in other projects when to use Caribou. Keep it to what `caribou help` cannot say.
 

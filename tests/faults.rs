@@ -612,6 +612,10 @@ fn a_job_that_prints_while_its_worker_dies_is_tried_again() {
 #[test]
 fn a_job_over_its_memory_is_stopped_without_hurting_others() {
     let pool = Pool::with(json!({"cores": 2}));
+    let child = "python3 -c 'bytearray(300 * 1024 * 1024)'; true";
+    let hidden = pool.submit_script(child);
+    let status = pool.wait_for(hidden, "completed");
+    assert!(status.contains("higher --ram-mb"), "{status}");
     let neighbour = pool.submit(&["--", "sleep", "3"]);
     let script = "python3 -c 'print(\"said\"); x = bytearray(300 * 1024 * 1024)'; exit 5";
     let greedy = pool.submit_script(script);
@@ -780,6 +784,8 @@ fn an_unanswered_submit_can_be_repeated_safely() {
     let mut first = String::new();
     let mut asked = BufReader::new(listener.accept().unwrap().0);
     asked.read_line(&mut first).unwrap();
+    let silent = result(&mut pool.command(&["status"])).2;
+    assert!(silent.contains("took too long to answer"), "{silent}");
     drop((asked, listener));
     pool.restart_coordinator();
     let printed = client.wait_with_output().unwrap().stdout;
@@ -1591,6 +1597,11 @@ fn results_never_replace_what_was_edited_while_the_job_ran() {
         let (code, _, said) = attach();
         assert!(
             code == refused && said.contains("part/file has changed here"),
+            "{said}"
+        );
+        assert!(said.contains(&format!(" s, exit code {exit}\n")), "{said}");
+        assert!(
+            said.contains(&format!("\ncaribou: exit code {refused}, ")),
             "{said}"
         );
         assert_eq!(read(folder.join("part/file")), "edited\n");
@@ -2800,7 +2811,7 @@ fn a_kernel_that_hangs_or_refuses_does_not_stop_running_jobs() {
     let waiting = pool.submit(&["--", "true"]);
     let shown = pool.status(waiting);
     assert!(
-        shown.contains("waiting: jobs cannot be placed: kernel: broken on purpose"),
+        shown.contains("waiting: jobs cannot be placed: broken on purpose"),
         "{shown}"
     );
     std::fs::remove_file(refuse).unwrap();

@@ -501,7 +501,8 @@ impl Worker {
 
     fn collect_finished(&mut self) -> Res<()> {
         for (attempt, outcome) in self.stop(|_, job| job.has_ended())? {
-            let killed = || Outcome::failed("killed", Measured::default());
+            let killed =
+                || Outcome::failed("killed, or Caribou did not start it", Measured::default());
             self.report(attempt, outcome.unwrap_or_else(killed));
         }
         Ok(())

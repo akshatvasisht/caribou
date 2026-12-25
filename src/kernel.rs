@@ -262,7 +262,7 @@ impl Kernel {
             }
         };
         match reply["error"].as_str() {
-            Some(e) => Err(format!("kernel: {e}").into()),
+            Some(e) => Err(e.into()),
             None => Ok(serde_json::from_value(reply)?),
         }
     }

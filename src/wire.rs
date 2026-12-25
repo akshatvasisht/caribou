@@ -222,9 +222,12 @@ pub fn read_request(input: &mut impl BufRead) -> Res<Request> {
 
 fn read_message(input: &mut impl BufRead) -> Res<Value> {
     let mut line = String::new();
-    input.read_line(&mut line)?;
+    input.read_line(&mut line).map_err(|e| match e.kind() {
+        ErrorKind::WouldBlock => Error::other("the coordinator took too long to answer"),
+        _ => e,
+    })?;
     if !line.ends_with('\n') {
-        return Err(Error::new(ErrorKind::UnexpectedEof, "incomplete message").into());
+        return Err(Error::new(ErrorKind::UnexpectedEof, "the connection was cut off").into());
     }
     Ok(serde_json::from_str(&line)?)
 }

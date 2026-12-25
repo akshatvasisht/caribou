@@ -77,7 +77,8 @@ impl Git<'_> {
     }
     /// The name of a file need not be valid text.
     fn bytes(&self, args: &[&str]) -> Res<Vec<u8>> {
-        let out = self.command(args).stdin(Stdio::null()).output()?;
+        let out = self.command(args).stdin(Stdio::null()).output();
+        let out = out.map_err(|e| format!("git could not start: {e}"))?;
         if !out.status.success() {
             let said = String::from_utf8_lossy(&out.stderr);
             return Err(format!("git {}: {}", args[0], said.trim()).into());
@@ -98,7 +99,8 @@ impl Git<'_> {
     }
     /// Runs a transfer with the store, waiting for as long as the coordinator does not answer. A try that fails is
     /// repeated without `first`.
-    fn transfer(&self, settings: &Settings, first: &[&str], args: &[&str]) -> Res<()> {
+    fn transfer(&self, settings: &Settings, first: &[&str], args: &[&str], kind: &str) -> Res<()> {
+        let waiting = format!("still trying to {} the {kind}", args[0]);
         let mut told = false;
         let mut tries = 0;
         loop {
@@ -114,12 +116,12 @@ impl Git<'_> {
             }
             match wire::call(settings, &Status { job: Some(0) }) {
                 Ok(reply) if reply.full => {
-                    let why = "waiting: the coordinator's disk is nearly full";
-                    wire::say_once(&mut told, why);
+                    let why = "the coordinator's disk is nearly full";
+                    wire::say_once(&mut told, &format!("{waiting}: {why}"));
                 }
                 Ok(_) => tries += 1,
                 Err(e) if e.is::<Refused>() => return Err(e),
-                Err(e) => wire::say_once(&mut told, &format!("waiting for an answer: {e}")),
+                Err(e) => wire::say_once(&mut told, &format!("{waiting}: {e}")),
             }
             if tries == TRIES {
                 let said = String::from_utf8_lossy(&out.stderr);
@@ -140,7 +142,7 @@ impl Git<'_> {
             &store,
             &refspec,
         ];
-        self.transfer(settings, &["--shallow-file", "/dev/null"], &args)
+        self.transfer(settings, &["--shallow-file", "/dev/null"], &args, kind)
     }
     fn fetch(&self, settings: &Settings, commit: &str, kind: &str) -> Res<()> {
         let (store, name) = (store(), format!("refs/{kind}/{commit}"));
@@ -153,7 +155,7 @@ impl Git<'_> {
             &store,
             &name,
         ];
-        self.transfer(settings, &[], &args)
+        self.transfer(settings, &[], &args, kind)
     }
 }
 
@@ -562,7 +564,7 @@ fn check_parts_agree(git: &Git, commit: &str, out: &[&String], before: &mut Brou
         if other.is_some_and(|other| other != content) {
             let path = String::from_utf8_lossy(path);
             return Err(format!(
-                "another part brought back a different {path}: put {PART} in its name"
+                "another part brought back a different {path}: the command must put {PART} in its name"
             )
             .into());
         }
