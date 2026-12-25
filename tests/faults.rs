@@ -147,6 +147,7 @@ impl Pool {
             port,
             coordinator: None,
         };
+        pool.fake("systemctl", "exec /usr/bin/systemctl \"$@\"");
         pool.restart_with(json!({}));
         pool
     }
@@ -264,7 +265,11 @@ impl Pool {
     fn fake(&self, tool: &str, script: &str) -> PathBuf {
         let path = self.dir.join("bin").join(tool);
         let script = script.replace("DIR", self.dir.to_str().unwrap());
-        write(&path, &format!("#!/bin/sh\n{script}\n"));
+        let until_reboot = match tool {
+            "systemctl" => "case \"$*\" in *able*) set -- --runtime \"$@\";; esac",
+            _ => "",
+        };
+        write(&path, &format!("#!/bin/sh\n{until_reboot}\n{script}\n"));
         std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
         path
     }
@@ -434,11 +439,20 @@ impl Pool {
 impl Drop for Pool {
     fn drop(&mut self) {
         self.kill_coordinator();
-        systemctl(&["stop", &format!("caribouworker-{}w*.service", self.tag)]);
-        systemctl(&["stop", &self.service()]);
-        let pattern = format!("caribou-{}w*.scope", self.tag);
-        systemctl(&["kill", "--signal=KILL", &pattern]);
-        systemctl(&["reset-failed", &pattern]);
+        let workers = format!("caribouworker-{}w*.service", self.tag);
+        let list = [
+            "list-unit-files",
+            "--plain",
+            "--no-legend",
+            &workers,
+            &self.service(),
+        ];
+        for unit in systemctl(&list).lines().filter_map(|l| l.split(' ').next()) {
+            systemctl(&["disable", "--runtime", "--now", unit]);
+        }
+        let jobs = format!("caribou-{}w*.scope", self.tag);
+        systemctl(&["kill", "--signal=KILL", &jobs]);
+        systemctl(&["reset-failed", &jobs, &workers, &self.service()]);
         if !std::thread::panicking() {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
@@ -1998,6 +2012,8 @@ fn the_coordinator_comes_back_by_itself_and_its_jobs_run_on() {
     pool.use_systemd();
     let (done, said) = pool.run(&["coordinator"]);
     assert!(done && said.starts_with("already running"), "{said}");
+    let at_boot = systemctl(&["is-enabled", &pool.service()]);
+    assert_eq!(at_boot.trim(), "enabled-runtime");
     let mut unread = pool.command(&["coordinator"]);
     let mut unread = unread.stdout(Stdio::piped()).spawn().unwrap();
     drop(unread.stdout.take());
@@ -2006,6 +2022,11 @@ fn the_coordinator_comes_back_by_itself_and_its_jobs_run_on() {
     pool.systemd_restarts_it_after("STOP", 2);
     write(&go, "");
     pool.wait_for_first_try(job);
+    systemctl(&["stop", &pool.service()]);
+    pool.restart_coordinator();
+    pool.wait("the port to be taken", |p| p.run(&["status"]).0);
+    let (code, _, said) = result(&mut pool.command(&["coordinator"]));
+    assert!(code == 125 && said.contains("not ready yet"), "{said}");
 }
 
 #[test]

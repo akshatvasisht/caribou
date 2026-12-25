@@ -1077,8 +1077,8 @@ fn clock_was_set() -> bool {
 pub fn start(settings: &Settings) -> Res<()> {
     let port = settings.address()?.port();
     let unit = format!("cariboucoordinator-{port}.service");
-    let files = format!("--property=LimitNOFILE={OPEN_FILES}");
-    service::start(settings, &unit, &["coordinator", "here"], &[&files])
+    let files = format!("LimitNOFILE={OPEN_FILES}");
+    service::start(settings, &unit, &["coordinator", "here"], &files)
 }
 
 pub fn run(settings: &Settings) -> Res<()> {

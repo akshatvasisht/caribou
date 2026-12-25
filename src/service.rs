@@ -40,9 +40,16 @@ pub fn still_alive() -> Res<()> {
     tell_systemd("WATCHDOG=1")
 }
 
-/// systemd starts it again when it ends.
-pub fn start(settings: &Settings, unit: &str, args: &[&str], more: &[&str]) -> Res<()> {
-    let where_to = format!("log: journalctl --user -u {unit}\nstop: systemctl --user stop {unit}");
+/// systemd would take a `%` or a backslash in a unit file for something else.
+pub fn quoted(text: &str) -> String {
+    let text = text.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{}\"", text.replace('%', "%%"))
+}
+
+/// systemd starts it again when it ends, and after a reboot.
+pub fn start(settings: &Settings, unit: &str, args: &[&str], more: &str) -> Res<()> {
+    let where_to =
+        format!("log: journalctl --user -u {unit}\nstop: systemctl --user disable --now {unit}");
     let state = || systemctl(&["is-active", unit]);
     let not_ready = || {
         if state()?.trim() != "activating" {
@@ -67,26 +74,32 @@ pub fn start(settings: &Settings, unit: &str, args: &[&str], more: &[&str]) -> R
         "activating" => return not_ready(),
         _ => {}
     }
-    let ready = Command::new("systemd-run")
-        .args(["--user", "--quiet", "--collect", "--same-dir"])
-        .args(["--service-type=notify", "--property=Restart=always"])
-        .args([
-            "--property=RestartSec=1",
-            "--property=StartLimitIntervalSec=0",
-        ])
-        .args(more)
-        .arg("--property=WatchdogSignal=SIGKILL")
-        .arg(format!("--unit={unit}"))
-        .arg(format!("--setenv=PATH={}", std::env::var("PATH")?))
-        .arg(format!(
-            "--setenv={SETTINGS_VARIABLE}={}",
-            settings.file.display()
-        ))
-        .arg(std::env::current_exe()?)
-        .args(args)
-        .status()?
-        .success();
-    if !ready {
+    let file = settings.data.join(unit);
+    let path = format!("PATH={}", std::env::var("PATH")?);
+    let chosen = format!("{SETTINGS_VARIABLE}={}", settings.file.display());
+    let text = format!(
+        "[Unit]\nStartLimitIntervalSec=0\n[Service]\nType=notify\nRestart=always\nRestartSec=1\n\
+         WatchdogSignal=SIGKILL\n{more}\nEnvironment={}\nEnvironment={}\nWorkingDirectory=-{}/\n\
+         ExecStart={} {}\n[Install]\nWantedBy=default.target\n",
+        quoted(&path),
+        quoted(&chosen),
+        std::env::current_dir()?
+            .display()
+            .to_string()
+            .replace('%', "%%"),
+        quoted(&std::env::current_exe()?.display().to_string()),
+        args.join(" "),
+    );
+    std::fs::create_dir_all(&settings.data)?;
+    std::fs::write(&file, text)?;
+    let ask = |args: &[&str]| {
+        Command::new("systemctl")
+            .args(["--user", "--quiet"])
+            .args(args)
+            .status()
+    };
+    let file = file.to_str().ok_or("the data folder needs a plain name")?;
+    if !ask(&["enable", file])?.success() || !ask(&["start", unit])?.success() {
         return not_ready();
     }
     let said = systemctl(&["show", "--property=StatusText", "--value", unit])?;

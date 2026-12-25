@@ -826,12 +826,9 @@ pub fn run(settings: &Settings, name: &str) -> Res<()> {
         .trim_end()
         .ends_with(&format!("/{unit}"))
     {
-        let me = std::env::current_exe()?;
-        let last = format!(
-            "--property=ExecStopPost=\"{}\" goodbye {name}",
-            me.display()
-        );
-        return service::start(settings, &unit, &["worker", name], &[&last]);
+        let me = std::env::current_exe()?.display().to_string();
+        let last = format!("ExecStopPost={} goodbye {name}", service::quoted(&me));
+        return service::start(settings, &unit, &["worker", name], &last);
     }
     let dir = settings.data.join(name);
     folder::make_private(&dir)?;
