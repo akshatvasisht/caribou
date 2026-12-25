@@ -45,8 +45,8 @@ requests! {
     News => Heard,
     Renew => InPool<Assigned>,
     Output => InPool<Stored>,
-    Ended => InPool<Accepted>,
-    Save => Saved,
+    Ended => InPool<Done>,
+    Save => Done,
     Load => Loaded,
     Git => Done,
 }
@@ -207,11 +207,6 @@ pub struct Save {
     pub received: PathBuf,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct Saved {
-    pub saved: bool,
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Git {
     pub service: String,
@@ -302,11 +297,6 @@ pub struct Ended {
     pub attempt: i64,
     #[serde(flatten)]
     pub outcome: Outcome,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct Accepted {
-    pub accepted: bool,
 }
 
 /// Held open until the worker's jobs are no longer the ones it has seen, or a job needs a path it has not

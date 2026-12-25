@@ -8,10 +8,10 @@ use crate::kernel::{
 use crate::machine;
 use crate::progress::Shelf;
 use crate::protocol::{
-    Accepted, Amounts, Assigned, Attempt, Cancel, Cancelled, Config, Delivered, Done, Ended,
-    Follow, Followed, Forget, Git, Heard, InPool, Job, Join, Joined, Machine, Measured, Mode, News,
-    Order, Outcome, Output, PastAttempt, Renew, Report, Request, Save, Saved, Shown, Status,
-    Stored, Submit, Submitted, Usage, fill_in,
+    Amounts, Assigned, Attempt, Cancel, Cancelled, Config, Delivered, Done, Ended, Follow,
+    Followed, Forget, Git, Heard, InPool, Job, Join, Joined, Machine, Measured, Mode, News, Order,
+    Outcome, Output, PastAttempt, Renew, Report, Request, Save, Shown, Status, Stored, Submit,
+    Submitted, Usage, fill_in,
 };
 use crate::service::{self, still_alive};
 use crate::tool;
@@ -557,11 +557,11 @@ impl Coordinator {
             Request::Output(output) => Answer::reply::<Output>(self.output(&output)?),
             Request::Save(save) => {
                 let node = self.node(&save.worker)?;
-                let saved = self.has_now(node, (save.job, save.attempt));
-                if saved {
-                    self.shelf.keep(&save)?;
+                if !self.has_now(node, (save.job, save.attempt)) {
+                    return Err("this attempt was given up".into());
                 }
-                Answer::reply::<Save>(Saved { saved })
+                self.shelf.keep(&save)?;
+                Answer::reply::<Save>(Done {})
             }
             Request::Status(Status { job }) => Answer::reply::<Status>(self.status(job)?),
             Request::Delivered(Delivered { job }) => {
@@ -625,15 +625,14 @@ impl Coordinator {
         Ok(Some(Assigned { jobs }))
     }
 
-    fn end(&mut self, ended: Ended) -> Res<InPool<Accepted>> {
+    fn end(&mut self, ended: Ended) -> Res<InPool<Done>> {
         let Some(node) = self.heard_from(&ended.worker)? else {
             return Ok(None);
         };
-        if !self.has(node, (ended.job, ended.attempt))? {
-            return Ok(Some(Accepted { accepted: false }));
+        if self.has(node, (ended.job, ended.attempt))? {
+            self.event(&Event::End(ended), None)?;
         }
-        let accepted = self.event(&Event::End(ended), None)?;
-        Ok(Some(Accepted { accepted }))
+        Ok(Some(Done {}))
     }
 
     /// A nearly full disk still takes the start of each output, which is small, or no job that ends could be reported.

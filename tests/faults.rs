@@ -358,7 +358,8 @@ impl Pool {
     fn finish(&self, worker: usize, job: i64, exit: u32, run_ms: u32) {
         let report =
             json!({"type": "complete", "job": job, "attempt": 0, "exit": exit, "run_ms": run_ms});
-        assert_eq!(self.tell("ended", worker, report)["accepted"], true);
+        assert_eq!(self.tell("ended", worker, report), json!({}));
+        assert_eq!(self.count(&format!("id = {job} AND closed > 0")), 1);
     }
     /// Sends saved progress that should have five bytes.
     fn save(&self, worker: usize, job: i64, sent: &str) -> String {
@@ -1514,7 +1515,7 @@ fn a_lost_job_continues_from_the_progress_it_saved() {
     };
     join(&join(&json!(0))["joins"]);
     let late = pool.save(0, job, "later");
-    assert!(late.contains(r#""saved":false"#), "{late}");
+    assert!(late.contains("this attempt was given up"), "{late}");
 
     let end = pool.wait_for(job, "completed");
     assert!(end.contains("began at 7"), "{end}");
@@ -2443,7 +2444,7 @@ impl Script {
                 asked if asked == kind => reply(&request),
                 "news" => continue,
                 "renew" => self.jobs.borrow().clone(),
-                _ => json!({"accepted": true, "later": false}),
+                _ => json!({"later": false}),
             };
             if !answer.is_null() {
                 let _ = stream.write_all(format!("{answer}\n").as_bytes());
@@ -2527,7 +2528,7 @@ fn what_finished_is_reported_even_if_its_worker_is_gone() {
             script.pool.wait("ready", |p| stopped || ready(p));
             json!({"later": true})
         });
-        let report = script.answer("ended", |_| json!({"accepted": true}));
+        let report = script.answer("ended", |_| json!({}));
         assert!(output["text"] == "said\n" && report["exit"] == 3);
         script.answer("join", |_| Value::Null);
     }
@@ -2598,7 +2599,7 @@ fn a_silent_coordinator_delays_a_stop_by_one_request_at_most() {
     script.pool.wait("stop", |_| !script.running());
     assert!(silent.elapsed().as_secs() < 7, "{:?}", silent.elapsed());
     for _ in 0..3 {
-        let report = script.answer("ended", |_| json!({"accepted": true}));
+        let report = script.answer("ended", |_| json!({}));
         let ended = report["job"] == 3;
         assert_eq!(report["type"] == "complete", ended, "{report}");
         assert_eq!(report["lost"] == true, !ended, "{report}");
@@ -2610,7 +2611,7 @@ fn a_worker_never_repeats_an_attempt_and_reports_until_it_is_heard() {
     let script = Script::start();
     let job = script.give(&["true"]);
     let unheard = script.answer("ended", |_| Value::Null);
-    let first = script.answer("ended", |_| json!({"accepted": true}));
+    let first = script.answer("ended", |_| json!({}));
     assert_eq!(unheard, first);
     for _ in 0..4 {
         let beat = script.answer("renew", |_| job.clone());

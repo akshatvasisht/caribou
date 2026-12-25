@@ -1,6 +1,6 @@
 use crate::folder::{check_no_link_above, delete};
 use crate::machine::{disk_free_mb, measure};
-use crate::protocol::{Attempt, Done, Load, Loaded, Request, Save, Saved};
+use crate::protocol::{Attempt, Done, Load, Loaded, Request, Save};
 use crate::wire::{self, Answer, MB, Res, STALLED, Settings};
 use serde::de::DeserializeOwned;
 use std::fs::File;
@@ -101,10 +101,7 @@ impl Progress {
         });
         let (mut input, Done {}) = self.open(&save)?;
         copy_all(File::open(&self.packed)?, input.get_ref(), bytes)?;
-        match wire::read_reply::<Saved>(&mut input)?.saved {
-            true => Ok(()),
-            false => Err("this attempt was given up".into()),
-        }
+        wire::read_reply(&mut input).map(|Done {}| ())
     }
 
     fn state(&self) -> (u64, SystemTime) {
