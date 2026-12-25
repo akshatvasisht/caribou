@@ -328,7 +328,6 @@ impl Worker {
         Ok(copy)
     }
 
-    /// The time keeps them apart when a new database reuses job numbers.
     fn kept(&self, (job, attempt): Attempt) -> Res<PathBuf> {
         let root = self.dir.join("kept");
         std::fs::create_dir_all(&root)?;
@@ -337,7 +336,7 @@ impl Worker {
                 self.throw_away(Some(&old))?;
             }
         }
-        Ok(root.join(format!("{job}-{attempt}-{}", wire::now_ms(1))))
+        Ok(root.join(format!("{job}-{attempt}")))
     }
 
     fn start(&mut self, order: Order) -> Res<()> {
@@ -550,7 +549,7 @@ impl Worker {
         }
     }
 
-    /// Forgets every earlier attempt: they are taken back, and a new database reuses their numbers.
+    /// The coordinator then takes every earlier attempt back.
     fn join(&mut self) -> Res<()> {
         for (attempt, outcome) in self.stop(|_, _| true)? {
             if let Some(outcome) = outcome {

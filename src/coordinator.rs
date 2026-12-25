@@ -151,10 +151,6 @@ impl Coordinator {
             .query_row("SELECT json FROM state", [], |r| r.get(0))
             .optional()?;
         let output = data.join("job-output");
-        if saved.is_none() && output.exists() {
-            let old = data.join(format!("job-output-until-{}", wire::now_ms(1)));
-            std::fs::rename(&output, old)?;
-        }
         std::fs::create_dir_all(&output)?;
         let store = data.join("code.git");
         code::open_store(&store)?;
@@ -677,11 +673,10 @@ impl Coordinator {
         if submit.command.is_empty() {
             return Err("no command given".into());
         }
+        let number = "SELECT max(coalesce(max(id), 0) + 1, ?1) FROM jobs";
         let job: i64 = self
             .db
-            .query_row("SELECT coalesce(max(id), 0) + 1 FROM jobs", [], |r| {
-                r.get(0)
-            })?;
+            .query_row(number, [wire::now_ms(1) as i64], |r| r.get(0))?;
         let mut named = None;
         if let Some(name) = &submit.on {
             named = self.node(name)?;

@@ -319,6 +319,9 @@ impl Pool {
     fn submit_script(&self, script: &str) -> i64 {
         self.submit(&["--", "sh", "-c", script])
     }
+    fn last_job(&self) -> i64 {
+        self.query("SELECT max(id) FROM jobs")
+    }
     fn cancel(&self, job: i64) {
         assert!(self.run(&["cancel", &job.to_string()]).0);
     }
@@ -705,9 +708,12 @@ fn a_slow_link_gets_long_output_through() {
 #[test]
 fn output_that_is_refused_holds_back_no_other_job() {
     let pool = Pool::with(json!({"cores": 2}));
-    std::fs::create_dir(pool.dir.join("data/job-output/1-0.log")).unwrap();
-    pool.submit_script("while echo x; do sleep 0.1; done");
+    let go = pool.dir.join("go");
+    let script = "until [ -e GO ]; do sleep 0.02; done; while echo x; do sleep 0.1; done";
+    let job = pool.submit_script(&script.replace("GO", go.to_str().unwrap()));
     pool.wait_for_start();
+    std::fs::create_dir(pool.output(job)).unwrap();
+    write(&go, "");
     let other = pool.submit(&["--", "true"]);
     pool.wait_for(other, "completed");
 }
@@ -760,9 +766,10 @@ fn an_unanswered_submit_can_be_repeated_safely() {
     drop((asked, listener));
     pool.restart_coordinator();
     let printed = client.wait_with_output().unwrap().stdout;
-    assert_eq!(printed, b"1\n");
+    let job = pool.last_job();
+    assert_eq!(printed, format!("{job}\n").as_bytes());
     let again = pool.send(&serde_json::from_str(&first).unwrap());
-    assert_eq!(again["job"], 1);
+    assert_eq!(again["job"], job);
     assert_eq!(pool.count("true"), 1);
 }
 
@@ -798,7 +805,8 @@ fn killing_the_coordinator_and_kernel_at_any_moment_loses_nothing() {
     for mut client in clients {
         assert!(client.wait().unwrap().success());
     }
-    assert_eq!(assert_no_attempt_ran_twice(&pool), JOBS + JOBS / 4);
+    let killed = pool.count("id % 4 = 0");
+    assert_eq!(assert_no_attempt_ran_twice(&pool), JOBS + killed);
     assert_eq!(pool.count("true"), JOBS);
     pool.kill_coordinator();
     assert_history_gives_saved_state(&pool);
@@ -891,9 +899,8 @@ fn a_random_mix_of_every_fault_still_finishes_every_job() {
     let mut pool = Pool::coordinator(&[json!({"cores": 2}), json!({"cores": 2})], 30);
     let links = [pool.worker_on_a_link(0), pool.worker_on_a_link(1)];
     let (script, folder) = (tracked_script(&pool, 1.0), pool.project());
-    for _ in 0..JOBS {
-        pool.submit_from("", &folder, &["--out", "made", "--", "sh", "-c", &script]);
-    }
+    let args = ["--out", "made", "--", "sh", "-c", &script];
+    let jobs = [(); JOBS].map(|()| pool.submit_from("", &folder, &args));
     let db = pool.db();
     let mut killable = 1;
     for _ in 0..25 {
@@ -920,7 +927,7 @@ fn a_random_mix_of_every_fault_still_finishes_every_job() {
     assert_no_attempt_ran_twice(&pool);
     let completed = pool.count("outcome = 'completed'");
     assert_eq!(completed, JOBS, "{}", pool.run(&["status"]).1);
-    for job in 1..=JOBS {
+    for job in jobs {
         assert!(pool.run(&["attach", &job.to_string()]).0);
         let finished =
             format!("SELECT attempt FROM attempts WHERE job = {job} AND how = 'completed'");
@@ -947,11 +954,13 @@ fn run_sends_the_code_as_it_is_and_brings_results_back() {
     let (code, shown, said) = pool.run_in(&folder.join("part"), &args);
     let expected = "setting up\nnew\nfile\nuntracked\ncache\npart\nt3.json\n1\n";
     assert_eq!((code, shown.as_str()), (3, expected), "{said}");
+    let job = pool.last_job();
     let first = said.lines().next().unwrap_or_default();
-    assert!(first.contains("caribou status 1"), "{said}");
+    assert!(first.contains(&format!("caribou status {job}")), "{said}");
     let last = said.lines().last().unwrap_or_default();
     assert!(
-        last.starts_with("caribou: job 1 failed after ") && last.ends_with(" s, exit code 3"),
+        last.starts_with(&format!("caribou: job {job} failed after "))
+            && last.ends_with(" s, exit code 3"),
         "{said}"
     );
     let blamed = "outcome = 'failed' AND (SELECT fault FROM attempts) = 'job'";
@@ -1236,7 +1245,10 @@ fn results_never_replace_a_link_or_a_folder_with_something_else() {
     assert!(cache.join("deep/notes").exists());
 
     std::fs::remove_dir_all(&cache).unwrap();
-    let (code, _, said) = result(pool.command(&["attach", "2"]).current_dir(&folder));
+    let (code, _, said) = result(
+        pool.command(&["attach", &pool.last_job().to_string()])
+            .current_dir(&folder),
+    );
     assert_eq!(code, 0, "{said}");
     assert!(cache.is_file());
 }
@@ -1250,7 +1262,7 @@ fn results_of_a_deleted_worktree_arrive_at_the_top_of_another() {
     let job = pool.submit_from("", &gone, &args);
     pool.wait_for(job, "completed");
     std::fs::remove_dir_all(&gone).unwrap();
-    let mut attach = pool.command(&["attach", "1"]);
+    let mut attach = pool.command(&["attach", &job.to_string()]);
     assert_eq!(result(attach.current_dir(folder.join("part"))).0, 0);
     assert!(folder.join("made").exists());
 }
@@ -1501,11 +1513,13 @@ fn a_job_outlives_whoever_follows_it() {
     assert_eq!(line, "one\n");
     run.kill().unwrap();
     run.wait().unwrap();
-    pool.wait_for(1, "completed");
+    let job = pool.last_job();
+    pool.wait_for(job, "completed");
     assert!(!made.exists());
 
     pool.kill_coordinator();
-    let mut attach = pool.command(&["attach", "1"]);
+    let again = ["attach", &job.to_string()];
+    let mut attach = pool.command(&again);
     let attach = attach.stdout(Stdio::piped()).spawn().unwrap();
     sleep(300);
     pool.restart_coordinator();
@@ -1514,7 +1528,7 @@ fn a_job_outlives_whoever_follows_it() {
     assert_eq!(read(&made), "result\n");
 
     write(&made, "edited since");
-    assert!(pool.run(&["attach", "1"]).0);
+    assert!(pool.run(&again).0);
     assert_eq!(read(&made), "edited since");
 }
 
@@ -1951,11 +1965,11 @@ fn what_a_command_used_outlasts_cancelled_and_crashed_runs() {
         booked("a", Some(1), 10);
     }
     assert_eq!(booked("a", Some(0), 200), 260, "after runs that crashed");
-    pool.submit(&["--", "other"]);
+    let other = pool.submit(&["--", "other"]);
     for _ in 0..5 {
         pool.cancel(pool.submit(&["--", "a"]));
     }
-    let report = json!({"type": "complete", "job": pool.count("true") - 5, "attempt": 0, "exit": 0, "run_ms": 1000});
+    let report = json!({"type": "complete", "job": other, "attempt": 0, "exit": 0, "run_ms": 1000});
     pool.tell("ended", 0, report);
     assert_eq!(
         booked("a", Some(0), 200),
@@ -2050,7 +2064,7 @@ fn a_broken_database_is_replaced_by_its_backup_or_an_empty_one() {
     pool.wait_for(kept, "completed");
     pool.wait_for(job, "lost with the database");
     let next = pool.submit(&["--", "true"]);
-    assert_eq!(next, 3);
+    assert!(next > job, "a number was given again");
     pool.wait_for(next, "completed");
     sleep(3000);
     assert_eq!(pool.restarts(), "1", "a healthy coordinator was restarted");
@@ -2266,7 +2280,7 @@ fn a_clock_behind_the_saved_state_stops_the_coordinator() {
 }
 
 #[test]
-fn a_new_database_can_reuse_job_numbers() {
+fn a_new_database_does_not_reuse_job_numbers() {
     let mut pool = Pool::with(json!({"cores": 2}));
     let ended = pool.submit(&["--", "echo", "from the lost database"]);
     pool.wait_for(ended, "completed");
@@ -2279,12 +2293,10 @@ fn a_new_database_can_reuse_job_numbers() {
         let _ = std::fs::remove_file(pool.dir.join("data").join(file));
     }
     pool.restart_coordinator();
-    for old in [ended, running] {
-        let new = pool.submit(&["--", "echo", "new"]);
-        assert_eq!(old, new);
-        pool.wait_for(new, "completed");
-        assert_eq!(read(pool.output(new)), "new\n");
-    }
+    let new = pool.submit(&["--", "echo", "new"]);
+    assert!(new > running, "{new} after {ended} and {running}");
+    pool.wait_for(new, "completed");
+    assert_eq!(read(pool.output(new)), "new\n");
 }
 
 #[test]
@@ -2334,22 +2346,24 @@ fn whatever_comes_after_the_lease_the_machine_was_lost() {
     let late = [
         (
             "ended",
-            json!({"type": "complete", "job": 1, "attempt": 0, "exit": 0}),
+            json!({"type": "complete", "attempt": 0, "exit": 0}),
         ),
         (
             "ended",
-            json!({"type": "fail", "job": 1, "attempt": 0, "why": "killed", "lost": false}),
+            json!({"type": "fail", "attempt": 0, "why": "killed", "lost": false}),
         ),
         (
             "join",
             json!({"joins": 1, "mode": "ownerBusy", "capacity": capacity, "speed": 1}),
         ),
-        ("cancel", json!({"job": 1})),
+        ("cancel", json!({})),
     ];
-    let send = |(what, message): (&str, Value)| {
+    let send = |(what, mut message): (&str, Value)| {
         let pool = Pool::coordinator(&[], 60);
         pool.pretend(0, 4);
-        assert_eq!(pool.placed(pool.submit(&["--", "true"])), Some(0));
+        let job = pool.submit(&["--", "true"]);
+        assert_eq!(pool.placed(job), Some(0));
+        message["job"] = job.into();
         let ends = "SELECT json ->> '$.alloc[0].parts[0].deadline' FROM state";
         let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let holds = |ends: i64| now().as_millis() as i64 * 60 <= ends;

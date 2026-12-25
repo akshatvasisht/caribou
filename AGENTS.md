@@ -66,8 +66,8 @@ JAR=/path/to/tla2tools.jar python3 tla/run.py   # after changing the protocol
    `complete` and keep the code. Attempts lost to a machine, a kill or a returning owner are retried, up to a limit
    in the settings. One stopped for using too much memory is finished: say what it booked, and let the submitter run
    it again with more. The kernel fixes a job's needs when it is submitted.
-7. **Lost database:** afterwards job numbers start again from the last backup or from 1, so nothing kept outside the
-   database may be found by job number alone after a `join`.
+7. **Job numbers** are the time of submission in milliseconds, so that a new or restored database never gives one
+   again.
 8. **Queries:** a request may only look at open jobs. Finished ones are kept for good, so any query over all of them
    gets slower every day.
 

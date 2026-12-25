@@ -346,7 +346,7 @@ fn status(settings: &Settings, job: Option<i64>, json: bool) -> Res<()> {
             format!(" for {}h {}m", s / 3600, s / 60 % 60)
         });
         let state = one.state.clone() + &time;
-        writeln!(out, "job {:<5} {state:<24}  {command}", one.job)?;
+        writeln!(out, "job {} {state:<24}  {command}", one.job)?;
         if job.is_some() {
             show_details(&mut out, one)?;
         }
