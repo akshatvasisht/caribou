@@ -42,10 +42,11 @@ MUST_HOLD = [
     ("safety, two jobs, longer leases", dict(jobs=2, worker=3, coord=4)),
     ("nothing stranded, whole machines", dict(spec="Fair", check=LIVE, symm=False)),
     ("nothing stranded, split jobs", dict(spec="Fair", check=LIVE, symm=False, parts=2)),
-    ("safety, requests and replies lost, late or repeated", dict(module="Wire", spec="WSpec")),
-    ("the same, with owners who return and leave", dict(module="Wire", spec="WSpec", tok=1, busy=1, joins=3, symm=False, faults=("owner",))),
+    ("safety, requests and replies lost, late or repeated", dict(module="Wire", spec="WSpec", worker=1, coord=2)),
+    ("the same, longer leases", dict(module="Wire", spec="WSpec", tok=1, joins=1, worker=3, coord=4)),
+    ("the same, with owners who return and leave", dict(module="Wire", spec="WSpec", tok=1, busy=1, joins=3, worker=1, coord=2, symm=False, faults=("owner",))),
     ("the same, with owners and crashes", dict(module="Wire", spec="WSpec", tok=1, joins=1, busy=1, symm=False, faults=("crash", "owner"))),
-    ("the same, for a job in several parts", dict(module="Wire", spec="WSpec", tok=1, joins=1, parts=2)),
+    ("the same, for a job in several parts", dict(module="Wire", spec="WSpec", tok=1, joins=1, parts=2, worker=1, coord=2)),
 ]
 MUST_FAIL = [
     ("heartbeat renews what it did not list", dict(spec="FairRenewAll", check=LIVE, symm=False)),
