@@ -1874,6 +1874,48 @@ fn a_repeated_command_books_what_it_used() {
 }
 
 #[test]
+fn what_a_command_used_outlasts_cancelled_and_crashed_runs() {
+    let pool = Pool::coordinator(&[], 1);
+    pool.pretend(0, 1);
+    let booked = |command: &str, exit: Option<i64>, peak: i64| {
+        let job = pool.submit(&["--", command]);
+        let booked = pool.beat(0, json!([]))["jobs"][0]["booked"]["ram_mb"].clone();
+        let report = json!({"type": "complete", "job": job, "attempt": 0, "exit": exit, "run_ms": 1000, "peak_mb": peak, "cpu_ms": 100});
+        pool.tell("ended", 0, report);
+        booked.as_u64().unwrap()
+    };
+    booked("a", Some(0), 200);
+    for _ in 0..5 {
+        booked("a", Some(1), 10);
+    }
+    assert_eq!(booked("a", Some(0), 200), 260, "after runs that crashed");
+    pool.submit(&["--", "other"]);
+    for _ in 0..5 {
+        pool.cancel(pool.submit(&["--", "a"]));
+    }
+    let report = json!({"type": "complete", "job": pool.count("true") - 5, "attempt": 0, "exit": 0, "run_ms": 1000});
+    pool.tell("ended", 0, report);
+    assert_eq!(
+        booked("a", Some(0), 200),
+        260,
+        "after jobs cancelled before they ran"
+    );
+    booked("b", None, 500);
+    for _ in 0..5 {
+        booked("b", Some(1), 10);
+    }
+    assert_eq!(booked("b", Some(0), 10), 650, "after running out of memory");
+    for _ in 0..5 {
+        booked("b", Some(0), 10);
+    }
+    assert_eq!(
+        booked("b", Some(0), 10),
+        64,
+        "enough runs have finished well since"
+    );
+}
+
+#[test]
 fn copies_of_a_command_that_still_wait_hide_nothing_about_it() {
     let pool = Pool::coordinator(&[], 1);
     pool.pretend(0, 1);

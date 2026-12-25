@@ -442,13 +442,15 @@ impl Coordinator {
         Ok(runs)
     }
 
-    /// What the last runs of a command used. If it needs a path, also where they ran: those machines have it, and
-    /// booking more than any of them has would leave the job waiting for ever.
+    /// What a command used lately. No crashed or cancelled run pushes out one that shows what it needs. If it needs a
+    /// path, also where it ran: booking more than any of those machines has would leave the job waiting for ever.
     fn used_before(&self, request: &Submit) -> Res<(Amounts, Option<Vec<i64>>)> {
         let mut query = self.db.prepare(
             "SELECT max(peak_mb), CAST(max((cpu_ms + run_ms - 1) / run_ms) AS INTEGER), json_group_array(DISTINCT machine) FROM
-               (SELECT id FROM jobs WHERE project = ?1 AND command = ?2 AND closed IS NOT NULL
-                ORDER BY closed DESC LIMIT ?3)
+               (SELECT id FROM (SELECT id FROM jobs WHERE project = ?1 AND command = ?2 AND closed IS NOT NULL
+                  ORDER BY closed DESC LIMIT ?3)
+                UNION SELECT id FROM (SELECT id FROM jobs WHERE project = ?1 AND command = ?2
+                  AND outcome IN ('completed', 'out of memory') ORDER BY closed DESC LIMIT ?3))
              JOIN attempts ON job = id",
         )?;
         let recent = self.settings.learn_from_runs as i64;
