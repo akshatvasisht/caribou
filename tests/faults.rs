@@ -976,10 +976,13 @@ fn ordinary_projects_of_every_shape_arrive() {
     let folder = pool.project();
     let odd = std::ffi::OsStr::from_bytes(b"caf\xe9");
     write(folder.join(odd), "");
-    write(folder.join(".gitattributes"), "secret filter=shift\n");
+    write(folder.join(".gitattributes"), "secret filter=shift.one\n");
     write(folder.join("secret"), "hello\n");
-    git(&folder, &["config", "filter.shift.clean", "tr a-y b-z"]);
-    git(&folder, &["config", "filter.shift.smudge", "tr b-z a-y"]);
+    git(&folder, &["config", "filter.shift.one.clean", "tr a-y b-z"]);
+    git(
+        &folder,
+        &["config", "filter.shift.one.smudge", "tr b-z a-y"],
+    );
     git(&folder, &["add", "--all"]);
     git(&folder, &["commit", "--quiet", "-m", "second"]);
     pool.prints(&folder, "cat secret", "hello\n");

@@ -251,25 +251,16 @@ fn whole(top: &Path, ignored: &[&str]) -> Res<(String, String)> {
     Ok((tree, objects.join(":")))
 }
 
-/// Settings that turn every filter off, and what finds the files that have one. Files travel as they are here,
-/// since the machine that runs the job may not have the filter or the server its large files are kept on.
-fn filters(git: &Git) -> (Vec<String>, Vec<String>) {
+/// Files travel as they are here, since the machine that runs the job may not have the filter or the server its
+/// large files are kept on.
+fn filters(git: &Git) -> Vec<String> {
     let every = r"^filter\..*\.(clean|smudge|process|required)$";
     let keys = git.run(&["config", "--name-only", "--get-regexp", every]);
     let keys = keys.unwrap_or_default();
-    let names: HashSet<&str> = keys
+    let off = keys
         .lines()
-        .filter_map(|key| Some(key.strip_prefix("filter.")?.rsplit_once('.')?.0))
-        .collect();
-    (
-        keys.lines()
-            .flat_map(|key| ["-c".into(), format!("{key}=")])
-            .collect(),
-        names
-            .iter()
-            .map(|name| format!(":(attr:filter={name})"))
-            .collect(),
-    )
+        .flat_map(|key| ["-c".into(), format!("{key}=")]);
+    off.collect()
 }
 
 fn write_tree(
@@ -283,17 +274,16 @@ fn write_tree(
         index: Some(index),
         borrowed: "",
     };
-    let (off, filtered) = filters(&git);
+    let off = filters(&git);
     let off: Vec<&str> = off.iter().map(String::as_str).collect();
-    let filtered: Vec<&str> = filtered.iter().map(String::as_str).collect();
     git.run(&[&off[..], &["add", "--all"]].concat())?;
-    let changed_by_filters = if filtered.is_empty() {
+    let filtered = if off.is_empty() {
         Vec::new()
     } else {
-        git.bytes(&[&["ls-files", "-z", "--"], &filtered[..]].concat())?
+        git.bytes(&["ls-files", "-z", "--", ":(exclude,attr:!filter)"])?
     };
-    if !changed_by_filters.is_empty() {
-        std::fs::write(list, changed_by_filters)?;
+    if !filtered.is_empty() {
+        std::fs::write(list, filtered)?;
         let from = format!("--pathspec-from-file={}", list.display());
         let args = ["--literal-pathspecs", "add", "--renormalize"];
         git.run(&[&off[..], &args[..], &[&from, "--pathspec-file-nul"]].concat())?;
@@ -401,7 +391,7 @@ pub fn check_out(settings: &Settings, folder: &Path, source: &Source) -> Res<()>
     git.run(&["init", "--quiet"])?;
     git.run(&["config", "gc.autoDetach", "false"])?;
     git.fetch(settings, commit, "code")?;
-    let (off, _) = filters(&git);
+    let off = filters(&git);
     let off: Vec<&str> = off.iter().map(String::as_str).collect();
     let args = ["checkout", "--quiet", "--force", "-B", "caribou", commit];
     git.run(&[&off[..], &args].concat())?;
@@ -573,7 +563,7 @@ pub fn bring_back<'a>(
             git.fetch(settings, &source.commit, "code")?;
             git.run(&["read-tree", &source.commit])
         })
-        .and_then(|_| changed(&git, &filters(&git).0))
+        .and_then(|_| changed(&git, &filters(&git)))
         .and_then(|edited| {
             git.run(&["read-tree", commit])?;
             check_nothing_is_replaced(&git)?;
