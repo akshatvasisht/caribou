@@ -570,6 +570,21 @@ fn a_job_that_no_machine_could_ever_run_is_refused() {
     assert!(status.contains("submitter: a-thread") && status.contains(&project));
 }
 
+#[test]
+fn only_a_job_that_books_the_gpu_sees_it() {
+    let pool = Pool::with(json!({"vram_mb": 6000}));
+    let folder = pool.project();
+    let show = "echo ${CUDA_VISIBLE_DEVICES-all}";
+    let setup = json!({"scripts": [{"command": show, "runOnWorktreeCreate": true}]});
+    write(folder.join("t3.json"), &setup.to_string());
+    let (_, shown, said) = pool.run_in(&folder, &["--", "sh", "-c", show]);
+    assert_eq!(shown, "all\n-1\n");
+    assert!(said.contains("GPU hidden"), "{said}");
+    let (_, shown, said) = pool.run_in(&folder, &["--vram-mb", "1", "--", "sh", "-c", show]);
+    assert_eq!(shown, "all\n");
+    assert!(!said.contains("GPU hidden"), "{said}");
+}
+
 /// The job ignores requests to stop, and has a child in another session.
 #[test]
 fn a_frozen_worker_takes_its_jobs_down_and_comes_back() {

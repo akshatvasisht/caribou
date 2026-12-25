@@ -142,7 +142,8 @@ The job history is kept, but you may not be able to go back to the old version.
 ## Limitations
 
 - **Memory.** A new command gets 1 GB and is stopped if it uses more, unless you pass `--ram-mb`.
-- **Cores and GPUs.** Reserved cores are a share, not a limit. GPU memory is reserved but not enforced.
+- **Cores and GPUs.** Reserved cores are a share, not a limit. A job that reserves no GPU memory does not see
+  the GPU through CUDA or ROCm. For one that does, the amount is not enforced.
 - **Docker.** A container runs outside the job's limits. Use `docker run --init` without `-d`, so that it stops with the
   job.
 - **Coordinator.** While it is down no new jobs start, and running ones stop when their leases end.

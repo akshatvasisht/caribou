@@ -93,7 +93,7 @@ struct Work {
     cores: Option<u64>,
     #[arg(long, value_name = "N")]
     ram_mb: Option<u64>,
-    /// GPU memory, which is not learned
+    /// GPU memory, which is not learned. Without it the command sees no GPU
     #[arg(long, value_name = "N")]
     vram_mb: Option<u64>,
     /// What the command reads that Git does not have. A path in the project is sent. For one outside it, only

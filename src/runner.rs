@@ -20,6 +20,8 @@ const CRASHED: i32 = 128;
 const SAMPLE: Duration = Duration::from_millis(100);
 /// When the machine runs out of memory, a job should die before the worker, which would take every job along.
 const KILLED_FIRST: &str = "1000";
+/// AMD's HIP reads it too, but takes an empty one for not set.
+const NO_GPU: (&str, &str) = ("CUDA_VISIBLE_DEVICES", "-1");
 
 pub struct Scope(PathBuf);
 
@@ -131,7 +133,7 @@ impl Runner {
     }
 
     /// Python keeps what it prints to itself until it ends, and if it is killed that is lost.
-    fn command(&self, words: &[&str], folder: &Path) -> Res<ExitStatus> {
+    fn command(&self, words: &[&str], folder: &Path, hide_gpu: bool) -> Res<ExitStatus> {
         let (program, args) = words.split_first().ok_or("no command given")?;
         let status = Command::new(program)
             .args(args)
@@ -139,6 +141,7 @@ impl Runner {
             .env("T3CODE_PROJECT_ROOT", &self.errand.order.project)
             .env("T3CODE_WORKTREE_PATH", &self.code)
             .env("PYTHONUNBUFFERED", "1")
+            .envs(hide_gpu.then_some(NO_GPU))
             .stdin(Stdio::null())
             .status();
         status.or_else(|e| {
@@ -150,6 +153,7 @@ impl Runner {
         })
     }
 
+    /// What it builds is used by later jobs too, which may book the GPU.
     fn set_up(&self) -> Res<bool> {
         let Some(source) = &self.errand.order.source else {
             return Ok(true);
@@ -169,7 +173,7 @@ impl Runner {
         if let Err(e) = code::start_afresh(&self.code) {
             self.start_over(source, &e)?;
         }
-        let status = self.command(&["sh", "-c", &script], &self.code)?;
+        let status = self.command(&["sh", "-c", &script], &self.code, false)?;
         if !status.success() {
             eprintln!(
                 "caribou: the setup script in t3.json failed ({status}), so the command did not run"
@@ -278,7 +282,7 @@ impl Runner {
             std::thread::spawn(move || progress.keep_saving());
         }
         let (begun, cpu) = (Instant::now(), scope.number("cpu.stat", "usage_usec"));
-        let status = self.command(&words, &folder)?;
+        let status = self.command(&words, &folder, order.booked.vram_mb == 0)?;
         let run_ms = begun.elapsed().as_millis() as u64;
         let cpu_ms = (scope.number("cpu.stat", "usage_usec") - cpu) / 1000;
         let killed = !status.success() && scope.is_over_its_memory();

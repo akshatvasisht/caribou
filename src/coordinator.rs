@@ -961,6 +961,11 @@ impl Coordinator {
             };
             if let Some(alloc) = self.state.alloc.iter().find(|a| a.spec.id == id) {
                 job.state = format!("placed on {}", self.name(alloc.node())?);
+                let mut nodes = self.state.nodes.iter();
+                let has_gpu = nodes.any(|n| n.id == alloc.node() && n.cap.vram_mb > 0);
+                if has_gpu && alloc.parts[0].demand.vram_mb == 0 {
+                    job.state += " (GPU hidden without --vram-mb)";
+                }
                 job.attempt = Some(alloc.spec.attempts);
                 let ago = wire::now_ms(self.scale).saturating_sub(alloc.since);
                 job.placed_seconds_ago = Some(ago / SECOND_MS);
