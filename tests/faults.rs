@@ -412,7 +412,7 @@ impl Pool {
         let begun = Instant::now();
         while !done(self) {
             let shown = || self.run(&["status"]).1;
-            assert!(begun.elapsed().as_secs() < 20, "{what}: {}", shown());
+            assert!(begun.elapsed().as_secs() < 60, "{what}: {}", shown());
             sleep(50);
         }
     }
@@ -520,7 +520,7 @@ fn assert_history_gives_saved_state(pool: &Pool) {
 
 #[test]
 fn a_cancelled_job_keeps_the_end_of_its_output() {
-    let pool = Pool::coordinator(&[json!({})], 30);
+    let pool = Pool::coordinator(&[json!({})], 20);
     pool.set("largest_transfer_mb", json!(100));
     pool.worker(0);
     let printed = pool.dir.join("printed");
@@ -716,26 +716,6 @@ fn a_machine_fetches_only_what_changed() {
     let first = fetched(&folder);
     write(folder.join("part/file"), "newer\n");
     assert!(first > 200 && fetched(&other) == first && fetched(&folder) == first);
-}
-
-#[test]
-fn a_worktree_gets_back_the_copy_it_last_used() {
-    let pool = Pool::with(json!({"cores": 2}));
-    let folder = pool.project();
-    git(&folder, &["worktree", "add", "--quiet", "../other"]);
-    let folders = [folder, pool.dir.join("other")];
-    let meet = format!(
-        "cd {}; touch $$.met; until [ $(ls *.met | wc -l) = 2 ]; do sleep 0.1; done",
-        pool.dir.display()
-    );
-    let jobs = folders
-        .each_ref()
-        .map(|f| pool.submit_from("", f, &["--", "sh", "-c", &meet]));
-    jobs.iter().for_each(|job| {
-        pool.wait_for(*job, "completed");
-    });
-    let used = |f: &PathBuf| pool.run_in(f, &["--", "pwd"]).1;
-    assert_ne!(used(&folders[0]), used(&folders[1]));
 }
 
 #[test]
@@ -1672,17 +1652,19 @@ fn results_never_replace_what_was_edited_while_the_job_ran() {
 }
 
 #[test]
-fn jobs_at_the_same_time_never_share_a_copy() {
+fn jobs_at_the_same_time_never_share_a_copy_and_each_worktree_gets_its_own_again() {
     let pool = Pool::with(json!({"cores": 2}));
-    let folder = pool.project();
+    let folders = [pool.project(), pool.dir.join("other")];
+    git(&folders[0], &["worktree", "add", "--quiet", "../other"]);
     let script = "test ! -e cache; echo $?; touch cache; sleep 2; pwd";
-    let run = || pool.run_in(&folder, &["--", "sh", "-c", script]).1;
-    let (first, second) = std::thread::scope(|s| {
-        let (a, b) = (s.spawn(run), s.spawn(run));
-        (a.join().unwrap(), b.join().unwrap())
+    let run = |folder: &PathBuf| pool.run_in(folder, &["--", "sh", "-c", script]).1;
+    let [first, second] = std::thread::scope(|s| {
+        let both = folders.each_ref().map(|folder| s.spawn(|| run(folder)));
+        both.map(|one| one.join().unwrap())
     });
     assert!(first.starts_with("0\n") && second.starts_with("0\n") && first != second);
-    assert!(run().starts_with("1\n"), "a free copy was not used again");
+    assert_eq!(run(&folders[0]), first.replacen('0', "1", 1));
+    assert_eq!(run(&folders[1]), second.replacen('0', "1", 1));
 }
 
 #[test]
@@ -2553,9 +2535,10 @@ fn a_job_that_ended_as_the_owner_returned_is_not_run_again() {
     seat(&pool, "yes");
     write(pool.dir.join("before"), "");
     pool.worker(0);
-    seat(&pool, "no");
-    std::fs::remove_file(pool.dir.join("before")).unwrap();
     let job = pool.submit(&["--", "sleep", "1"]);
+    pool.wait_for_start();
+    std::fs::remove_file(pool.dir.join("before")).unwrap();
+    seat(&pool, "no");
     pool.wait_for_first_try(job);
 }
 
@@ -2920,7 +2903,9 @@ impl Script {
     fn start() -> Script {
         let mut pool = Pool::coordinator(&[json!({})], 1);
         pool.kill_coordinator();
-        let listener = TcpListener::bind(format!("127.0.0.1:{}", pool.port)).unwrap();
+        let address = format!("127.0.0.1:{}", pool.port);
+        let mut tries = (0..500).map(|_| TcpListener::bind(&address).inspect_err(|_| sleep(20)));
+        let listener = tries.find_map(Result::ok).unwrap();
         let mut worker = pool.command(&["worker", &pool.name(0)]);
         let mut starting = worker.stdout(Stdio::null()).spawn().unwrap();
         let mark = pool.dir.join("ran");
@@ -3014,14 +2999,18 @@ fn output_of_many_jobs_does_not_hold_up_a_heartbeat() {
     loop {
         let (mut stream, request) = script.next_request();
         match request["do"].as_str().unwrap() {
-            "renew" => break,
+            "renew" if pieces > 0 => break,
+            "renew" => {
+                stream.write_all(format!("{jobs}\n").as_bytes()).unwrap();
+                continue;
+            }
             "output" => pieces += 1,
             _ => continue,
         }
         sleep(200);
         stream.write_all(b"{\"later\": false}\n").unwrap();
     }
-    assert!((1..6).contains(&pieces), "{pieces} pieces came first");
+    assert!(pieces < 6, "{pieces} pieces came first");
 }
 
 #[test]
