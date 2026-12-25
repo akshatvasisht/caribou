@@ -11,29 +11,36 @@ works from any shell.
 
 ```
 $ caribou run -- cargo test
-caribou: job 6 placed on desktop
+caribou: job 1798182179123 placed on desktop
    Compiling caribou v0.1.0
    ...
 test result: ok. 6 passed; 0 failed
-caribou: job 6 completed after 10 s, exit code 0
+caribou: job 1798182179123 completed after 10 s, exit code 0
 ```
 
 ## Features
 
-- **Job queue for uncommitted code.** Sends your working tree, streams the output, and returns the exit code.
-- **Automatic estimates.** Run time, cores, and memory come from earlier runs of the same command.
-- **Placement by finish time.** Accounts for machine speed, load, and queued work.
-- **Failure recovery.** Jobs on a lost machine are rerun on another one.
+- **Runs uncommitted code.** Sends your working tree, streams the output, and returns the exit code and the files you
+  name.
+- **Places each job where it should finish first.** Accounts for machine speed, load, queued work, and earlier runs of
+  the same command.
+- **Learns what a command needs.** Reserves the cores and memory that earlier runs used, unless you set `--cores`,
+  `--ram-mb`, or `--vram-mb`.
+- **Recovers from failures.** Reruns the jobs of a lost machine on another one, from a checkpoint with `--resume`.
+- **Shares the machines.** Submitters take turns, and `--parts` runs a job array on several machines.
 - **Formal verification.** Proved in Lean: the scheduler never overbooks a machine or loses a job. Model-checked in
-  TLA+: no job runs on two machines at once. The rest is tested.
-
-Also: resource reservations (`--cores`, `--ram-mb`, `--vram-mb`), checkpointing (`--resume`), job arrays (`--parts`),
-and fair sharing between submitters.
+  TLA+: no job runs on two machines at once.
 
 ## Architecture
 
-A **coordinator** on one machine keeps the queue in SQLite and asks the scheduler, a separate Lean program, where each
-job goes. A **worker** on every machine runs the jobs under systemd.
+- **Coordinator.** Runs on one machine. Keeps the queue and history in SQLite, and code and results in a Git repository.
+  The command line and the workers connect only to it. While it is down, running jobs go on until their leases end, and
+  no new ones start.
+- **Scheduler.** A separate Lean program that decides where each job goes. It keeps no state: the coordinator sends it
+  the current state with each event, and saves the new state before acting on it.
+- **Worker.** Runs on every machine that takes jobs, each job in its own systemd scope with a memory limit. Heartbeats
+  renew a lease on every job. A worker that loses contact stops its jobs before their leases end, and only then do they
+  start on another machine.
 
 ## Getting started
 
@@ -88,9 +95,9 @@ mkdir -p ~/.claude/skills && ln -s "$PWD/skills/caribou" ~/.claude/skills/caribo
 | Task | Command |
 |---|---|
 | Submit a job without waiting for it | `caribou submit -- ./train.sh` |
-| Follow a job | `caribou attach 12` |
-| Show the pool, or one job | `caribou status`, `caribou status 12` |
-| Cancel a job | `caribou cancel 12` |
+| Follow a job | `caribou attach JOB` |
+| Show the pool, or one job | `caribou status`, `caribou status JOB` |
+| Cancel a job | `caribou cancel JOB` |
 | Fetch the files that a job makes | `caribou run --out dist -- npm run build` |
 | Send a file that Git ignores | `caribou run --in labels.csv -- ./train.sh` |
 | Use only machines that have a dataset | `caribou run --in /data/images -- ./train.sh` |
