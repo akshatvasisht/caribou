@@ -1,6 +1,8 @@
-"""Gives the same seeded jobs to round-robin and to the kernel. First a steady stream: prints the mean and 95th
-percentile of seconds from submitted to finished. Then batches that fill mixed machines, with run times known
-to 10% or 50%: prints the finish time over the least any schedule could need, and the mean. Fails if the kernel's mean is worse than round-robin's, or if a batch ends more than 5% later.
+"""Gives the same seeded jobs to a simple rule, the fastest machine with room, and to the kernel. First a steady stream
+of repeated commands, each of which suits some machines better than their speed says: prints the mean and 95th percentile
+of seconds from submitted to finished. Then batches that fill mixed machines, with run times known to 10% or 50%: prints
+the finish time over the least any schedule could need, and the mean. Fails if the kernel's mean is worse than the simple
+rule's over all streams together or in a batch, or if a batch ends later.
 Run after changing how a machine is chosen: python3 compare.py"""
 import heapq, json, os, random, subprocess, sys
 from multiprocessing import Pool
@@ -9,20 +11,22 @@ from statistics import mean
 HERE = os.path.dirname(os.path.abspath(__file__))
 SETTINGS = json.load(open(os.path.join(HERE, "..", "defaults.json")))
 SEEDS, JOBS, COMMANDS = 40, 250, 12
-POLICIES = "round-robin", "kernel"
+POLICIES = "fastest", "kernel"
 NOTHING = {"cores": 0, "ram_mb": 0, "vram_mb": 0, "local": 0}
 
 def make_jobs(seed, cores_of, load, slower, spread):
     r = random.Random(seed)
     commands = [(r.choice([20, 60, 120, 300, 900]), r.choice([1, 2, 4, 6])) for _ in range(COMMANDS)]
+    suits = [{1: r.lognormvariate(0, spread), 2: slower * r.lognormvariate(0, spread)} for _ in range(COMMANDS)]
     gap = mean(s * c for s, c in commands) / ((cores_of[1] + cores_of[2] / slower) * load)
     now, jobs = 0, []
     for n in range(1, JOBS + 1):
         now += r.expovariate(1 / gap)
         command = r.randrange(COMMANDS)
         seconds, cores = commands[command]
+        seconds *= r.lognormvariate(0, spread)
         jobs.append({"id": n, "at": now, "command": command, "cores": cores, "who": r.randrange(4),
-                     "seconds": seconds * r.lognormvariate(0, spread)})
+                     "seconds": {m: seconds * times for m, times in suits[command].items()}})
     return jobs
 
 class Kernel:
@@ -62,10 +66,9 @@ class Kernel:
             "rest": 0}})
         return {a["spec"]["id"]: a["parts"][0]["node"] for a in self.state["alloc"]}
 
-class RoundRobin:
-    last = 0
+class Fastest:
     def __init__(self, cores_of, speed):
-        self.cores_of = cores_of
+        self.cores_of, self.speed = cores_of, speed
     def tell(self, now, event):
         pass
     def stop(self):
@@ -77,13 +80,11 @@ class RoundRobin:
         for job in waiting:
             able = [m for m in free if free[m] >= job["cores"]]
             if able:
-                self.last = next((m for m in able if m > self.last), able[0])
-                free[self.last] -= job["cores"]
-                chosen[job["id"]] = self.last
+                machine = chosen[job["id"]] = max(able, key=self.speed.get)
+                free[machine] -= job["cores"]
         return chosen
 
-def simulate(policy, jobs, slower, known={}):
-    """`slower` is how many times longer each machine takes."""
+def simulate(policy, jobs, known={}):
     waiting, running, runs, ends, took, now = [], {}, dict(known), [], [], 0
     coming = list(reversed(jobs))
     while coming or ends:
@@ -105,7 +106,7 @@ def simulate(policy, jobs, slower, known={}):
         for job in [j for j in waiting if j["id"] in chosen]:
             waiting.remove(job)
             running[job["id"]] = job, chosen[job["id"]], now
-            seconds = job["seconds"] * slower[chosen[job["id"]]]
+            seconds = job["seconds"][chosen[job["id"]]]
             heapq.heappush(ends, (now + seconds, job["id"], seconds))
     assert len(took) == len(jobs)
     policy.stop()
@@ -115,7 +116,7 @@ def score(task):
     (cores, slower, load, spread), seed = task
     cores_of = dict(enumerate(cores, 1))
     jobs = make_jobs(seed, cores_of, load, slower, spread)
-    return [simulate(policy(cores_of, {1: 1000, 2: int(1000 / slower)}), jobs, {1: 1, 2: slower}) for policy in (RoundRobin, Kernel)]
+    return [simulate(policy(cores_of, {1: 1000, 2: int(1000 / slower)}), jobs) for policy in (Fastest, Kernel)]
 
 def batch(task):
     (size, error), seed = task
@@ -123,17 +124,16 @@ def batch(task):
     slower = {n: r.choice([1, 1.3, 2, 4]) for n in range(1, r.randint(2, 4) + 1)}
     spread = r.choice([0.5, 1, 1.5])
     usual = {n: 120 * r.lognormvariate(0, spread) for n in range(1, size + 1)}
-    jobs = [{"id": n, "at": 0, "command": n, "cores": 1, "who": 0, "seconds": s * r.lognormvariate(0, error)}
-            for n, s in usual.items()]
+    true = {n: s * r.lognormvariate(0, error) for n, s in usual.items()}
+    jobs = [{"id": n, "at": 0, "command": n, "cores": 1, "who": 0, "seconds": {m: s * times for m, times in slower.items()}}
+            for n, s in true.items()]
     known = {(n, m): [s * times] for n, s in usual.items() for m, times in slower.items()}
-    least = max(sum(j["seconds"] for j in jobs) / sum(1 / t for t in slower.values()),
-                max(j["seconds"] for j in jobs) * min(slower.values()))
-    ran = [simulate(policy(dict.fromkeys(slower, 1), {n: int(1000 / t) for n, t in slower.items()}), jobs, slower, known) for policy in (RoundRobin, Kernel)]
+    least = max(sum(true.values()) / sum(1 / t for t in slower.values()), max(true.values()) * min(slower.values()))
+    ran = [simulate(policy(dict.fromkeys(slower, 1), {n: int(1000 / t) for n, t in slower.items()}), jobs, known) for policy in (Fastest, Kernel)]
     return [(took / ran[0][0], end / least) for took, _, end in ran]
 
 if __name__ == "__main__":
     cases = [(c, s, l, 0.3) for c in ((16, 8), (8, 16)) for s in (1.3, 2, 4) for l in (0.3, 0.85)]
-    failed = False
     with Pool(max(1, os.cpu_count() - 1)) as pool:
         scores = pool.map_async(score, [(c, seed) for c in cases for seed in range(SEEDS)], chunksize=1)
         kinds = [(size, error) for size in (5, 15, 40) for error in (0.1, 0.5)]
@@ -142,18 +142,17 @@ if __name__ == "__main__":
     for n, (cores, slower, load, spread) in enumerate(cases):
         mine = scores[n * SEEDS:(n + 1) * SEEDS]
         means = [[mean(one[p][i] for one in mine) for i in (0, 1)] for p in range(len(POLICIES))]
-        turns, ours = (m[0] for m in means)
-        bad = ours > turns
-        failed |= bad
         print(f"{cores[0]} cores and {cores[1]} {slower}x slower, {load:.0%} busy: "
-              + ", ".join(f"{name} {m:.0f}/{m95:.0f}" for name, (m, m95) in zip(POLICIES, means))
-              + (" TOO SLOW" if bad else ""))
+              + ", ".join(f"{name} {m:.0f}/{m95:.0f}" for name, (m, m95) in zip(POLICIES, means)))
+    together = mean(ours[0] / simple[0] for simple, ours in scores)
+    print(f"all streams: kernel mean {together:.2f} of the fastest machine's" + (" TOO SLOW" if together > 1 else ""))
+    failed = together > 1
     for n, (size, error) in enumerate(kinds):
         mine = batches[n * SEEDS:(n + 1) * SEEDS]
         took, ends = ([mean(one[p][i] for one in mine) for p in range(len(POLICIES))] for i in (0, 1))
-        bad = took[1] > took[0] or ends[1] > ends[0] * 1.05
+        bad = took[1] > took[0] or ends[1] > ends[0]
         failed |= bad
         print(f"{size} at once, times known to {error:.0%}: ends over the least possible "
               + ", ".join(f"{name} {e:.3f}" for name, e in zip(POLICIES, ends))
-              + f"; kernel mean {took[1]:.2f} of round-robin's" + (" TOO SLOW" if bad else ""))
+              + f"; kernel mean {took[1]:.2f} of the fastest machine's" + (" TOO SLOW" if bad else ""))
     sys.exit(failed)
