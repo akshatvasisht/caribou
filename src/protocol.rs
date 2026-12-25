@@ -339,9 +339,10 @@ pub struct Followed {
     pub text: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Status {
     pub job: Option<i64>,
+    pub project: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

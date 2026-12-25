@@ -114,7 +114,11 @@ impl Git<'_> {
             if out.status.success() {
                 return Ok(());
             }
-            match wire::call(settings, &Status { job: Some(0) }) {
+            let no_jobs = Status {
+                job: Some(0),
+                project: None,
+            };
+            match wire::call(settings, &no_jobs) {
                 Ok(reply) if reply.full => {
                     let why = "the coordinator's disk is nearly full";
                     wire::say_once(&mut told, &format!("{waiting}: {why}"));

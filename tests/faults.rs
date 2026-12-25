@@ -881,7 +881,8 @@ fn no_query_reads_every_finished_job() {
             let first = words.find_map(|word| word.strip_prefix('('));
             let range = first.is_some_and(|by| by.replace("<expr>", "").contains(['<', '>']));
             let all = how == "SCAN" && !table.starts_with('(') && !small.contains(&table)
-                || how == "SEARCH" && range && !query.contains(" LIMIT ");
+                || how == "SEARCH" && range && !query.contains(" LIMIT ")
+                || step.ends_with("(project=?)");
             assert!(!all, "{step}, in {query}");
         }
     }
@@ -1998,6 +1999,25 @@ fn a_job_goes_to_the_least_busy_machine_with_room() {
     assert_eq!(place("1"), Some(0), "a full machine was chosen");
     let shown = pool.run(&["status"]).1;
     assert!(shown.contains("90% busy, 8000 MB of memory"), "{shown}");
+}
+
+/// However many jobs of other projects ended since.
+#[test]
+fn status_in_a_project_lists_its_own_jobs() {
+    let pool = Pool::coordinator(&[], 1);
+    pool.pretend(0, 1);
+    let folder = pool.project();
+    let own = pool.submit_from("", &folder, &["--", "true"]);
+    pool.finish(0, own, 0, 1000);
+    for _ in 0..20 {
+        pool.finish(0, pool.submit(&["--", "true"]), 0, 1000);
+    }
+    pool.submit(&["--", "true"]);
+    let shown_in = |folder: &Path| result(pool.command(&["status"]).current_dir(folder)).1;
+    let shown = shown_in(&folder.join("part"));
+    assert!(shown.contains(&format!("job {own} ")) && shown.matches("\njob ").count() == 1);
+    assert!(shown.contains("other projects: 1;"), "{shown}");
+    assert_eq!(shown_in(&pool.dir).matches("\njob ").count(), 21);
 }
 
 #[test]

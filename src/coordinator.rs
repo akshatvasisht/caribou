@@ -553,7 +553,7 @@ impl Coordinator {
             Request::Submit(submit) => Answer::reply::<Submit>(self.submit(&submit)?),
             Request::Cancel(Cancel { job }) => {
                 let cancelled = self.event(&Event::Cancel { job }, None)?;
-                if !cancelled && self.jobs(Some(job))?.is_empty() {
+                if !cancelled && self.jobs(Some(job), None)?.is_empty() {
                     return Err(NO_SUCH_JOB.into());
                 }
                 Answer::reply::<Cancel>(Cancelled { cancelled })
@@ -572,7 +572,7 @@ impl Coordinator {
                 self.shelf.keep(&save)?;
                 Answer::reply::<Save>(Done {})
             }
-            Request::Status(Status { job }) => Answer::reply::<Status>(self.status(job)?),
+            Request::Status(status) => Answer::reply::<Status>(self.status(&status)?),
             Request::Delivered(Delivered { job }) => {
                 self.db
                     .execute("UPDATE jobs SET delivered = 1 WHERE id = ?1", [job])?;
@@ -791,7 +791,7 @@ impl Coordinator {
     }
 
     fn followed(&self, seen: &Follow) -> Res<Option<Followed>> {
-        let job = self.jobs(Some(seen.job))?.pop().ok_or(NO_SUCH_JOB)?;
+        let job = self.jobs(Some(seen.job), None)?.pop().ok_or(NO_SUCH_JOB)?;
         let same_attempt = job.attempt == seen.attempt;
         let at = if same_attempt { seen.at } else { 0 };
         let text = match job.attempt {
@@ -834,7 +834,7 @@ impl Coordinator {
         Ok(found)
     }
 
-    fn status(&self, only: Option<i64>) -> Res<Shown> {
+    fn status(&self, asked: &Status) -> Res<Shown> {
         let mut nodes = Vec::new();
         let drained = self.drained()?;
         for node in &self.state.nodes {
@@ -855,8 +855,8 @@ impl Coordinator {
                 heard_seconds_ago: self.heard.get(&id).map(|t| t.elapsed().as_secs()),
             });
         }
-        let mut jobs = self.jobs(only)?;
-        if let (Some(id), [job]) = (only, jobs.as_mut_slice())
+        let mut jobs = self.jobs(asked.job, asked.project.as_ref())?;
+        if let (Some(id), [job]) = (asked.job, jobs.as_mut_slice())
             && let Some(attempt) = job.attempt
         {
             let path = self.output_file(id, attempt);
@@ -867,10 +867,18 @@ impl Coordinator {
                 job.tail = Some(String::from_utf8_lossy(&tail).into());
             }
         }
+        let mut notes = self.notes()?;
+        if let Some(project) = &asked.project {
+            let others = "SELECT count(*) FROM jobs WHERE closed IS NULL AND project <> ?1";
+            let others: i64 = self.db.query_row(others, [project], |r| r.get(0))?;
+            notes.push(format!(
+                "open jobs of other projects: {others}; to list them: cd / && caribou status"
+            ));
+        }
         Ok(Shown {
             nodes,
             jobs,
-            notes: self.notes()?,
+            notes,
             full: self.disk_full,
         })
     }
@@ -926,7 +934,7 @@ impl Coordinator {
         })
     }
 
-    fn jobs(&self, only: Option<i64>) -> Res<Vec<Job>> {
+    fn jobs(&self, only: Option<i64>, project: Option<&String>) -> Res<Vec<Job>> {
         let mut query = self.db.prepare_cached(
             "SELECT id, command, outcome, submitter, project, source, result, delivered, machine, paths, part,
                (SELECT json_group_array(json_object('attempt', attempt, 'machine', name, 'how', how, 'exit', exit,
@@ -934,12 +942,14 @@ impl Coordinator {
                 FROM attempts JOIN nodes ON nodes.id = attempts.machine WHERE job = jobs.id)
              FROM jobs
              WHERE id IN (SELECT id FROM jobs WHERE id = ?1
-               UNION ALL SELECT id FROM jobs WHERE ?1 IS NULL AND closed IS NULL
-               UNION ALL SELECT * FROM
-                 (SELECT id FROM jobs WHERE ?1 IS NULL AND closed IS NOT NULL ORDER BY closed DESC LIMIT ?2))
+               UNION ALL SELECT id FROM jobs WHERE ?1 IS NULL AND closed IS NULL AND ifnull(project = ?3, TRUE)
+               UNION ALL SELECT * FROM (SELECT id FROM jobs
+                 WHERE ?1 IS NULL AND ?3 IS NULL AND closed IS NOT NULL ORDER BY closed DESC LIMIT ?2)
+               UNION ALL SELECT * FROM (SELECT id FROM jobs
+                 WHERE ?1 IS NULL AND project = ?3 AND closed IS NOT NULL ORDER BY closed DESC LIMIT ?2))
              ORDER BY id",
         )?;
-        let mut rows = query.query([only, Some(CLOSED_JOBS_SHOWN)])?;
+        let mut rows = query.query(params![only, CLOSED_JOBS_SHOWN, project])?;
         let mut jobs = Vec::new();
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;

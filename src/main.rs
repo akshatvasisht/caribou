@@ -51,7 +51,7 @@ enum Do {
     Submit(Work),
     /// Follows a job again. Stopping run or attach does not stop the job
     Attach { job: i64 },
-    /// Shows the machines and jobs, or one job and the end of its output
+    /// Shows the machines and this project's jobs, or outside a project all jobs. Or one job and the end of its output
     Status {
         job: Option<i64>,
         #[arg(long)]
@@ -292,7 +292,7 @@ fn drain(settings: &Settings, machine: String) -> Res<()> {
     call(settings, &Drain { machine, on: true })?;
     let mut told = false;
     loop {
-        let shown = insist(settings, || call(settings, &Status { job: None }))?;
+        let shown = insist(settings, || call(settings, &Status::default()))?;
         let found = shown.nodes.iter().find(|node| node.name == name);
         match found.map(|node| node.mode.as_str()) {
             Some("draining") => wire::say_once(
@@ -353,7 +353,10 @@ fn show_details(out: &mut impl Write, job: &Job) -> Res<()> {
 }
 
 fn status(settings: &Settings, job: Option<i64>, json: bool) -> Res<()> {
-    let shown = call(settings, &Status { job })?;
+    let here = std::env::current_dir().unwrap_or_default();
+    let of_project = job.is_none() && code::top(&here).is_ok();
+    let project = of_project.then(|| code::project(&here));
+    let shown = call(settings, &Status { job, project })?;
     if job.is_some() && shown.jobs.is_empty() {
         return Err("no such job".into());
     }
