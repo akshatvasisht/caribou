@@ -1872,6 +1872,16 @@ fn a_file_that_the_store_has_is_not_sent_again() {
 }
 
 #[test]
+fn commands_started_together_do_not_wait_for_each_other() {
+    let pool = Pool::coordinator(&[], 30);
+    let folder = pool.project();
+    let submit = || pool.submit_from("", &folder, &["--", "true"]);
+    std::thread::scope(|s| (0..8).for_each(|_| drop(s.spawn(submit))));
+    let sent = "SELECT count(DISTINCT source ->> 'commit') FROM jobs";
+    assert_eq!(pool.query::<i64>(sent), 8);
+}
+
+#[test]
 fn a_fetch_from_the_store_is_told_only_what_it_asks_for() {
     let pool = Pool::coordinator(&[], 30);
     let store = format!("ext::{} git %s", env!("CARGO_BIN_EXE_caribou"));

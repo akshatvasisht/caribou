@@ -367,7 +367,8 @@ fn fill_submodules(git: &Git, objects: &mut Vec<String>) -> Res<()> {
     Ok(())
 }
 
-/// The paths are not sent, so only a machine that has them can run this.
+/// The paths are not sent, so only a machine that has them can run this. Two commands started in the same second need
+/// commits of their own, since the store takes one push of a commit at a time.
 pub fn snapshot(
     settings: &Settings,
     folder: &Path,
@@ -399,7 +400,8 @@ pub fn snapshot(
         borrowed: &objects,
         ..at(top_path)
     };
-    let mut args = vec!["commit-tree", &tree, "-m", "caribou"];
+    let message = format!("caribou {}", std::process::id());
+    let mut args = vec!["commit-tree", &tree, "-m", &message];
     let head = git.run(&["rev-parse", "--quiet", "--verify", "HEAD"]);
     let shallow = git.run(&["rev-parse", "--is-shallow-repository"])? == "true";
     if let Ok(head) = &head
