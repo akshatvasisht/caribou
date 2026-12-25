@@ -31,9 +31,9 @@ instance : FromJson (Spec Kind) := ⟨fun j => do
   return ⟨← get j "id", ← get j "demand", ← get j "each", ← get j "attempts"⟩⟩
 
 instance : ToJson (Node Kind) := ⟨fun n => .mkObj
-  [("id", toJson n.id), ("cap", toJson n.cap), ("mode", toJson n.mode)]⟩
+  [("id", toJson n.id), ("cap", toJson n.cap), ("mode", toJson n.mode), ("speed", toJson n.speed)]⟩
 instance : FromJson (Node Kind) := ⟨fun j => do
-  return ⟨← get j "id", ← get j "cap", ← get j "mode"⟩⟩
+  return ⟨← get j "id", ← get j "cap", ← get j "mode", ← get j "speed"⟩⟩
 
 instance : ToJson (Part Kind) := ⟨fun p => .mkObj
   [("node", toJson p.node), ("demand", toJson p.demand), ("deadline", toJson p.deadline)]⟩
@@ -94,7 +94,7 @@ def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind ×
   | "complete" => run (.complete (← get j "job") (← get j "attempt"))
   | "fail" => run (.fail (← get j "job") (← get j "attempt"))
   | "fill" =>
-    let f ← facts s.clock (← j.getObjVal? "facts")
+    let f := guess s (← facts s.clock (← j.getObjVal? "facts"))
     let (s, goals) := fill coordinatorLease f s
     return (s, told ++ [
       ("waiting", toJson (reasons f s goals)),

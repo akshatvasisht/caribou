@@ -353,7 +353,7 @@ impl Coordinator {
             going,
             seen: seen.collect(),
             trouble: self.machines_in_trouble()?,
-            step: settings.equal_load_within_percent.get(),
+            step: settings.equal_load_or_speed_within_percent.get(),
             least_disk: settings.disk_reserve_mb,
             patience: settings.keep_machine_clear_after_minutes * MINUTE_MS,
             pause: settings.first_retry_after_seconds * SECOND_MS,
@@ -582,6 +582,7 @@ impl Coordinator {
             id,
             cap: join.capacity.clone(),
             mode: join.mode,
+            speed: join.speed,
         };
         self.event(&Event::Join { node }, None)?;
         self.heard.insert(id, Instant::now());

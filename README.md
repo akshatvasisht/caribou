@@ -21,7 +21,8 @@ caribou: job 6 completed after 10 s, exit code 0
 
 ## Features
 
-- **Load balancing.** Caribou prefers the machine where the command has run fastest.
+- **Load balancing.** Caribou prefers the machine where the command runs fastest, judged by its past runs, or by a
+  short speed test of the machine if it has not run there.
 - **Resource reservations.** Each job reserves cores, memory, and GPU memory. Caribou estimates the cores and memory
   from earlier runs.
 - **Fair scheduling.** Submitters take turns, so a large batch does not block a single job.

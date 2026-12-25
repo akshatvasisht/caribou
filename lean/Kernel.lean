@@ -59,6 +59,8 @@ structure Node (ι : Type) where
   id : Nat
   cap : Res ι
   mode : Mode
+  /-- How fast it did a short test when it joined. -/
+  speed : Nat
 
 /-- One machine's share of a job. Each part has its own lease, so losing any one machine is seen. -/
 structure Part (ι : Type) where

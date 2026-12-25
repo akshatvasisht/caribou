@@ -165,6 +165,7 @@ pub struct Join {
     pub joins: i64,
     pub capacity: Amounts,
     pub mode: Mode,
+    pub speed: u64,
 }
 
 /// `Again` gives the number that the next join must have.

@@ -39,6 +39,7 @@ pub struct Node {
     pub id: i64,
     pub cap: Amounts,
     pub mode: Mode,
+    pub speed: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

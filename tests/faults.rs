@@ -344,8 +344,11 @@ impl Pool {
     }
     /// Joins as a machine that only exists in messages.
     fn pretend(&self, worker: usize, cores: u32) {
+        self.pretend_as_fast(worker, cores, 1);
+    }
+    fn pretend_as_fast(&self, worker: usize, cores: u32, speed: u32) {
         let capacity = json!({"cores": cores, "ram_mb": 8000, "local": cores});
-        let join = json!({"joins": 0, "mode": "up", "capacity": capacity});
+        let join = json!({"joins": 0, "mode": "up", "capacity": capacity, "speed": speed});
         self.tell("join", worker, join);
     }
     fn beat(&self, worker: usize, running: Value) -> Value {
@@ -1510,7 +1513,7 @@ fn a_lost_job_continues_from_the_progress_it_saved() {
     pool.worker(1);
     let join = |joins: &Value| {
         let capacity = json!({"cores": 1, "ram_mb": 100, "local": 1});
-        let join = json!({"joins": joins, "mode": "ownerBusy", "capacity": capacity});
+        let join = json!({"joins": joins, "mode": "ownerBusy", "capacity": capacity, "speed": 1});
         pool.tell("join", 0, join)
     };
     join(&join(&json!(0))["joins"]);
@@ -1667,7 +1670,7 @@ fn a_job_can_name_its_machine() {
     assert_eq!(pool.placed(second), None, "it went elsewhere");
     assert!(!pool.run(&args("3")).0, "it would wait for ever");
     let smaller = json!({"cores": 1, "ram_mb": 8000, "local": 1});
-    let join = json!({"joins": 1, "mode": "up", "capacity": smaller});
+    let join = json!({"joins": 1, "mode": "up", "capacity": smaller, "speed": 1});
     pool.tell("join", 0, join);
     pool.wait_for(second, &format!("too big for {name}"));
     assert!(!pool.run(&["submit", "--on", "nowhere", "--", "true"]).0);
@@ -1754,32 +1757,26 @@ fn a_machine_drops_its_jobs_when_its_owner_returns() {
 }
 
 #[test]
-fn a_command_goes_where_it_finished_soonest_before() {
+fn a_command_goes_where_it_should_finish_soonest() {
     let pool = Pool::coordinator(&[], 1);
-    (0..3).for_each(|worker| pool.pretend(worker, 4));
-    let run = |command: &str, busy: [u32; 3], exit: u32, times: [u32; 3]| {
-        (0..3).for_each(|worker| pool.is_loaded(worker, busy[worker], 8000, 9000));
-        let job = pool.submit(&["--", command]);
+    for (worker, speed) in [(0, 100), (1, 300), (2, 200)] {
+        pool.pretend_as_fast(worker, 4, speed);
+    }
+    let run = |command: &str, on: Option<usize>, exit: u32, ms: u32| {
+        let named = on.map(|worker| pool.name(worker));
+        let on = named.iter().flat_map(|name| ["--on", name]);
+        let job = pool.submit(&on.chain(["--", command]).collect::<Vec<_>>());
         let worker = pool.placed(job).unwrap();
-        pool.finish(worker, job, exit, times[worker]);
+        pool.finish(worker, job, exit, ms);
         worker
     };
-    let slow_first = [10000, 9000, 4000];
-    let build = |busy| run("build", busy, 0, slow_first);
-    assert_eq!(build([0, 40, 80]), 0, "no history: the least busy");
-    assert_eq!(build([40, 0, 80]), 1);
-    assert_eq!(build([80, 40, 0]), 2);
-    assert_eq!(build([0, 40, 80]), 2, "less than half the time");
-    assert_eq!(
-        run("other", [0, 40, 80], 0, slow_first),
-        0,
-        "its own history"
-    );
-    let first = run("new", [0, 0, 80], 1, [10; 3]);
-    let second = run("new", [0, 0, 80], 0, [5000; 3]);
-    assert_ne!(second, first, "an idle machine was never tried");
-    let third = run("new", [0, 0, 80], 0, [5000; 3]);
-    assert_ne!(third, first, "a quick failure looked like a quick machine");
+    assert_eq!(run("build", None, 0, 9000), 1, "not the fastest machine");
+    run("build", Some(2), 0, 4000);
+    assert_eq!(run("build", None, 0, 4000), 2, "not by its past runs");
+    assert_eq!(run("other", None, 1, 10), 1, "by another command's runs");
+    run("other", Some(2), 0, 5000);
+    let next = run("other", None, 0, 5000);
+    assert_eq!(next, 2, "a quick failure looked like a quick machine");
 }
 
 #[test]
@@ -1838,7 +1835,7 @@ fn a_repeated_command_books_what_it_used() {
     assert_eq!(most, (4, 8000), "a report that cannot be true");
 
     let larger = json!({"cores": 1, "ram_mb": 90000, "local": 1});
-    let join = json!({"joins": 0, "mode": "up", "capacity": larger});
+    let join = json!({"joins": 0, "mode": "up", "capacity": larger, "speed": 1});
     pool.tell("join", 1, join);
     pool.tell("news", 0, json!({"paths": {"/data": true}}));
     let reads = ["--in", "/data", "--", "a"];
@@ -2197,7 +2194,7 @@ fn whatever_comes_after_the_lease_the_machine_was_lost() {
         ),
         (
             "join",
-            json!({"joins": 1, "mode": "ownerBusy", "capacity": capacity}),
+            json!({"joins": 1, "mode": "ownerBusy", "capacity": capacity, "speed": 1}),
         ),
         ("cancel", json!({"job": 1})),
     ];
@@ -2357,7 +2354,7 @@ fn a_job_lost_with_its_machine_too_often_is_given_up() {
         (6, "up", "gave up"),
     ] {
         let capacity = json!({"cores": 4, "ram_mb": 8000, "local": 4});
-        let join = json!({"joins": joins, "mode": mode, "capacity": capacity});
+        let join = json!({"joins": joins, "mode": mode, "capacity": capacity, "speed": 1});
         pool.tell("join", 0, join);
         let shown = pool.status(job);
         assert!(shown.contains(expected), "{joins} {mode}: {shown}");

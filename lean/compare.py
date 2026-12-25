@@ -26,14 +26,14 @@ def make_jobs(seed, cores_of, load, slower, spread):
     return jobs
 
 class Kernel:
-    def __init__(self, cores_of):
+    def __init__(self, cores_of, speed):
         self.cores_of = cores_of
         exe = os.path.join(HERE, ".lake/build/bin/cariboukernel")
         self.process = subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.state = {"nodes": [], "queue": [], "alloc": [], "next": 0, "clock": 0}
         for n, cores in cores_of.items():
             cap = {"cores": cores, "ram_mb": JOBS, "vram_mb": 0, "local": JOBS}
-            self.tell(0, {"type": "join", "node": {"id": n, "cap": cap, "mode": "up"}})
+            self.tell(0, {"type": "join", "node": {"id": n, "cap": cap, "mode": "up", "speed": speed[n]}})
     def stop(self):
         self.process.stdin.close()
         self.process.wait()
@@ -56,7 +56,7 @@ class Kernel:
         self.tell(now, {"type": "fill", "facts": {
             "asks": asks, "going": going, "trouble": [],
             "seen": [{"node": n, "quiet": 0, "busy": 0, "ram": None, "disk": None} for n in self.cores_of],
-            "step": SETTINGS["equal_load_within_percent"],
+            "step": SETTINGS["equal_load_or_speed_within_percent"],
             "patience": SETTINGS["keep_machine_clear_after_minutes"] * 60000,
             "leastDisk": 0, "pause": 0, "tooMany": 1, "mostLost": 1,
             "rest": 0}})
@@ -64,7 +64,7 @@ class Kernel:
 
 class RoundRobin:
     last = 0
-    def __init__(self, cores_of):
+    def __init__(self, cores_of, speed):
         self.cores_of = cores_of
     def tell(self, now, event):
         pass
@@ -115,7 +115,7 @@ def score(task):
     (cores, slower, load, spread), seed = task
     cores_of = dict(enumerate(cores, 1))
     jobs = make_jobs(seed, cores_of, load, slower, spread)
-    return [simulate(policy(cores_of), jobs, {1: 1, 2: slower}) for policy in (RoundRobin, Kernel)]
+    return [simulate(policy(cores_of, {1: 1000, 2: int(1000 / slower)}), jobs, {1: 1, 2: slower}) for policy in (RoundRobin, Kernel)]
 
 def batch(task):
     (size, error), seed = task
@@ -128,7 +128,7 @@ def batch(task):
     known = {(n, m): [s * times] for n, s in usual.items() for m, times in slower.items()}
     least = max(sum(j["seconds"] for j in jobs) / sum(1 / t for t in slower.values()),
                 max(j["seconds"] for j in jobs) * min(slower.values()))
-    ran = [simulate(policy(dict.fromkeys(slower, 1)), jobs, slower, known) for policy in (RoundRobin, Kernel)]
+    ran = [simulate(policy(dict.fromkeys(slower, 1), {n: int(1000 / t) for n, t in slower.items()}), jobs, slower, known) for policy in (RoundRobin, Kernel)]
     return [(took / ran[0][0], end / least) for took, _, end in ran]
 
 if __name__ == "__main__":

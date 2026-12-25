@@ -79,7 +79,7 @@ pub struct Settings {
     pub keep_machine_clear_after_minutes: u64,
     pub ram_reserve_mb: u64,
     pub disk_reserve_mb: u64,
-    pub equal_load_within_percent: NonZeroU64,
+    pub equal_load_or_speed_within_percent: NonZeroU64,
     pub learn_from_runs: u64,
     pub spare_memory_percent: u64,
     pub default_job: DefaultJob,

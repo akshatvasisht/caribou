@@ -1,7 +1,7 @@
 use crate::code;
 use crate::folder;
 use crate::machine::{
-    can_read, disk_free_mb, largest_gpu_mb, machine_time, memory_mb, owner_is_here,
+    can_read, disk_free_mb, largest_gpu_mb, machine_time, memory_mb, owner_is_here, speed,
 };
 use crate::protocol::{
     Amounts, Ask, Assigned, Attempt, Config, Ended, Heard, InPool, Join, Joined, Measured, Mode,
@@ -575,6 +575,7 @@ impl Worker {
             joins: 0,
             capacity: capacity(&self.settings, &self.name)?,
             mode: Mode::Up,
+            speed: speed(),
         };
         let mut told = false;
         loop {
@@ -794,6 +795,7 @@ pub fn goodbye(settings: &Settings, name: &str) -> Res<()> {
         joins: 0,
         capacity: capacity(settings, name)?,
         mode: Mode::OwnerBusy,
+        speed: speed(),
     };
     while let Joined::Again { joins } = wire::call(settings, &request)? {
         request.joins = joins;

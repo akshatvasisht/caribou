@@ -1,7 +1,7 @@
 use crate::tool::{QUICK, ask, output};
 use crate::wire::{MB, MINUTE_MS, Res, Settings, now_ms};
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const GPU_ANSWERS_IN: Duration = Duration::from_secs(20);
 
@@ -17,6 +17,20 @@ pub fn machine_time() -> (u64, u64) {
     let total = ticks.iter().sum();
     let idle: u64 = ticks.iter().skip(3).take(2).sum();
     (total - idle, total)
+}
+
+/// How often the machine could sort some numbers in a second. The best try counts, as other programs run too.
+pub fn speed() -> u64 {
+    let tries = (0..20).map(|_| {
+        let scattered = |n: u64| n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut numbers: Vec<u64> = (0..50_000).map(scattered).collect();
+        let begun = Instant::now();
+        numbers.sort_unstable();
+        std::hint::black_box(numbers);
+        begun.elapsed()
+    });
+    let best = tries.min().unwrap_or_default();
+    1_000_000 / best.as_micros().max(1) as u64
 }
 
 pub fn disk_free_mb(folder: &Path) -> Res<u64> {

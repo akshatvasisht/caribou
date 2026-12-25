@@ -60,7 +60,7 @@ structure Facts (ι : Type) where
   gpu : ι
   ram : ι
   now : Nat
-  /-- Loads closer than this count as equal. -/
+  /-- Loads and speeds closer than this count as equal. -/
   step : Nat
   /-- A machine quiet for longer gets no new work. -/
   silence : Nat
@@ -320,18 +320,25 @@ def ranked (f : Facts ι) (s : State ι) (q : Spec ι) (nodes : List (Node ι)) 
 
 def past (a : Ask) (nd : Node ι) : List Nat := (a.runs.find? (·.1 == nd.id)).elim [] (·.2)
 
-/-- The command has not run there, so nobody knows how fast it would be. -/
-def untried (a : Ask) (nd : Node ι) : Bool := a.runs.all (·.1 != nd.id)
+/-- Where a command never ran, it should take as long as its best run elsewhere, by how fast the machines are. The
+best, so that an idle machine gets its chance. Nothing is guessed for a machine with a GPU if the job needs
+none, so that it still comes last. -/
+def guess (s : State ι) (f : Facts ι) : Facts ι :=
+  { f with asks := f.asks.map fun a =>
+    let work := a.runs.flatMap fun (n, times) => (s.nodes.filter (·.id == n)).flatMap fun nd => times.map (· * nd.speed)
+    let q := specOf s a
+    let new := s.nodes.filter fun nd => a.runs.all (·.1 != nd.id) && !q.any (wastesGpu f · nd)
+    { a with runs := a.runs ++ work.min?.elim [] fun least => new.map fun nd => (nd.id, [least / max 1 nd.speed]) } }
 
-/-- The machine to try first: the one with room where past runs were shortest, else the least busy. Of
-machines as busy as that one, one never tried comes first, or a command that ran on one idle machine would
-never learn that another is faster. -/
+/-- The machine to try first: the one with room where the command should take least. If it never ran, the least
+busy of the fastest. -/
 def favourite (f : Facts ι) (s : State ι) (a : Ask) (q : Spec ι)
     (nodes : List (Node ι)) : Option (Node ι) :=
   let free := nodes.filter fun nd => decide (Fits s q nd)
   let timed := free.filter fun nd => !(past a nd).isEmpty
-  (free.find? fun nd => untried a nd && free.head?.any (nicer f s q nd ·)).or
-    ((timed.minOn? fun nd => median (past a nd)).or free.head?)
+  let new := prefer (!wastesGpu f q ·) free
+  (timed.minOn? fun nd => median (past a nd)).or
+    (new.find? fun nd => new.all fun other => decide (other.speed * (100 - f.step) ≤ nd.speed * 100))
 
 /-- What is booked there still fits beside the programs outside the pool. It counts what is booked, not
 what is in use, since a job that has just started uses little yet. -/
@@ -355,10 +362,10 @@ def arrange (f : Facts ι) (kept : Option (Nat × Nat)) (may : Node ι → Bool)
 theorem favourite_mem {f : Facts ι} {s : State ι} {a : Ask} {q : Spec ι} {nodes : List (Node ι)}
     {nd : Node ι} (h : favourite f s a q nodes = some nd) : nd ∈ nodes := by
   simp only [favourite, Option.or_eq_some_iff] at h
-  rcases h with h | ⟨_, h | ⟨_, h⟩⟩
-  · exact (List.mem_filter.mp (List.mem_of_find?_eq_some h)).1
+  rcases h with h | ⟨_, h⟩
   · exact (List.mem_filter.mp (List.mem_filter.mp (List.minOn?_mem h)).1).1
-  · exact (List.mem_filter.mp (List.mem_of_head? h)).1
+  · have := List.mem_of_find?_eq_some h
+    grind [prefer]
 
 /-- **Ranking changes the order and nothing else.** -/
 theorem mem_arrange {f : Facts ι} {k : Option (Nat × Nat)} {may : Node ι → Bool} {s : State ι} {a : Ask}
@@ -414,14 +421,12 @@ structure Goal where
   done : Nat
 
 /-- The machine that should finish the job first, where `later` says how soon each is done with what it
-already has, and how much longer the job keeps it. A job with a machine to try out gets none, nor does an
-overdue one, which takes whatever is free. -/
+already has, and how much longer the job keeps it. An overdue job gets none, and takes whatever is free. -/
 def goal (f : Facts ι) (kept : Option (Nat × Nat)) (s : State ι) (later : List (Nat × Nat)) (a : Ask) :
     Option (Goal × Nat) := do
   guard !overdue f a
   let q ← specOf s a
   let nodes := ranked f s q (able f kept s.nodes a q)
-  guard (nodes.all (!untried a ·))
   let done (nd : Node ι) :=
     max ((later.lookup nd.id).getD 0) ((opens f s q nd).getD 0) + median (past a nd)
   let nd ← (nodes.filter fun nd => !(past a nd).isEmpty && (opens f s q nd).isSome).minOn? done

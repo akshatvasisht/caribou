@@ -26,7 +26,7 @@ open Caribou
 
 -- Two resource kinds here: memory, and `local`.
 def r (mem loc : Nat) : Res (Fin 2) := fun i => if i = 0 then mem else loc
-def owned (n mem : Nat) : Event (Fin 2) := .join ⟨n, r mem 9, .up⟩
+def owned (n mem : Nat) : Event (Fin 2) := .join ⟨n, r mem 9, .up, 1⟩
 def job (j mem loc : Nat) : Event (Fin 2) := .submit ⟨j, r mem 0, r 1 loc, 0⟩
 def run (es : List (Event (Fin 2))) : State (Fin 2) := es.foldl (step fun _ => 100) State.empty
 def running (s : State (Fin 2)) := s.alloc.map fun a => (a.spec.id, a.parts.map (·.node))
@@ -50,7 +50,7 @@ example : waiting (run [owned 1 4, job 7 4 1, .place 7 [(1, r 4 1)], .fail 7 0, 
 
 /-! Filling. Three kinds here: cores, GPU memory, `local`. -/
 def c (cores gpu : Nat) : Res (Fin 3) := fun i => if i = 0 then cores else if i = 1 then gpu else 0
-def machine (n cores gpu : Nat) : Event (Fin 3) := .join ⟨n, c cores gpu, .up⟩
+def machine (n cores gpu : Nat) : Event (Fin 3) := .join ⟨n, c cores gpu, .up, 1⟩
 def work (j cores : Nat) : Event (Fin 3) := .submit ⟨j, c cores 0, fun _ => 0, 0⟩
 def after (es : List (Event (Fin 3))) : State (Fin 3) := es.foldl (step fun _ => 100) State.empty
 def ask (j : Nat) (who := 0) (submitted := 1000) (only : Option (List Nat) := none)
@@ -66,20 +66,20 @@ def facts (asks : List Ask) (seen := [idle 1, idle 2]) (now := 1000) (going : Li
     silence := 60, leastDisk := 5, patience := 100, pause := 10, tooMany := 100, mostLost := 5
     rest := 500 }
 def placed (f : Facts (Fin 3)) (es : List (Event (Fin 3))) :=
-  (fill (fun _ => 100) f (after es)).1.alloc.reverse.map fun a => (a.spec.id, a.parts.map (·.node))
+  (fill (fun _ => 100) (guess (after es) f) (after es)).1.alloc.reverse.map fun a => (a.spec.id, a.parts.map (·.node))
 def two := [machine 1 4 0, machine 2 4 0]
 
 -- A job books what it used before, up to what one machine has. It may not take memory from one machine and
 -- cores from another.
 def books (learned : Res (Fin 3)) :=
-  List.ofFn (book 1 0 ⟨fun _ => none, c 1 2, learned, c 1 0, none⟩ [⟨1, c 16 16, .up⟩, ⟨2, c 4 64, .up⟩])
+  List.ofFn (book 1 0 ⟨fun _ => none, c 1 2, learned, c 1 0, none⟩ [⟨1, c 16 16, .up, 1⟩, ⟨2, c 4 64, .up, 1⟩])
 #guard books (c 3 30) = [3, 30, 0]
 #guard books (c 16 12) = [16, 12, 0]
 #guard books (c 16 18) = [4, 18, 0]
 
 -- A job is refused only if no machine that it may use could ever run it. The named one may be out of the pool.
 def wants (cores : Nat) : Wish (Fin 3) := ⟨fun i => if i = 0 then some cores else none, c 1 0, c 0 0, c 1 0, none⟩
-def small : List (Node (Fin 3)) := [⟨1, c 2 0, .up⟩, ⟨2, c 4 0, .ownerBusy⟩]
+def small : List (Node (Fin 3)) := [⟨1, c 2 0, .up, 1⟩, ⟨2, c 4 0, .ownerBusy, 1⟩]
 #guard refused (wants 5) none small
 #guard refused (wants 4) (some 1) small
 #guard !refused (wants 4) none small
@@ -122,6 +122,7 @@ def long (j time : Nat) (who := 0) (submitted := 990) :=
 #guard placed (facts [ask 1 (only := some [])]) (two ++ [work 1 4]) = []
 /-- Why each job still waits after filling. -/
 def told (f : Facts (Fin 3)) (es : List (Event (Fin 3))) :=
+  let f := guess (after es) f
   let (s, goals) := fill (fun _ => 100) f (after es)
   reasons f s goals
 #guard told (facts [ask 1 (only := some [1]), ask 2, ask 4 (failed := [1])] (now := 109))
@@ -131,12 +132,12 @@ def told (f : Facts (Fin 3)) (es : List (Event (Fin 3))) :=
 -- Jobs that start together do not count on the same free memory.
 def uses (cores ram : Nat) : Res (Fin 3) := fun i => [cores, 0, ram].getD i 0
 def eight (j : Nat) : Event (Fin 3) := .submit ⟨j, uses 1 8, fun _ => 0, 0⟩
-def big (n : Nat) (mode := Mode.up) : Event (Fin 3) := .join ⟨n, uses 4 64, mode⟩
-#guard placed (facts [ask 1, ask 2] [⟨1, 0, 0, some 10, none⟩]) [.join ⟨1, uses 4 64, .up⟩, eight 1, eight 2]
+def big (n : Nat) (mode := Mode.up) : Event (Fin 3) := .join ⟨n, uses 4 64, mode, 1⟩
+#guard placed (facts [ask 1, ask 2] [⟨1, 0, 0, some 10, none⟩]) [.join ⟨1, uses 4 64, .up, 1⟩, eight 1, eight 2]
     = [(1, [1])]
 -- One that no machine takes now is told what is wrong with each that is big enough.
 #guard told (facts [ask 1] [⟨1, 61, 0, none, none⟩, ⟨2, 0, 0, none, some 4⟩, ⟨3, 0, 0, some 7, none⟩, idle 4, idle 5])
-    [big 1, big 2, big 3, big 4 .ownerBusy, .join ⟨5, uses 4 7, .up⟩, eight 1]
+    [big 1, big 2, big 3, big 4 .ownerBusy, .join ⟨5, uses 4 7, .up, 1⟩, eight 1]
     = [(1, .shut [(4, .owner), (3, .memory), (2, .disk), (1, .silent)])]
 #guard told (facts [ask 1, ask 2] [⟨1, 61, 0, none, none⟩, idle 2]) (two ++ [work 1 4, work 2 1]) = [(2, .room)]
 -- Just enough is enough.
@@ -145,11 +146,29 @@ def big (n : Nat) (mode := Mode.up) : Event (Fin 3) := .join ⟨n, uses 4 64, mo
 def past (a b : List Nat) := facts [ask 1 (submitted := 300) (runs := [(2, a), (1, b)])]
 #guard placed (past [10] [4]) (two ++ [work 1 1]) = [(1, [1])]
 #guard placed (past [5, 10, 30] [6, 7, 90]) (two ++ [work 1 1]) = [(1, [1])]
--- A machine never tried comes first among the least busy, but not ahead of them. One where the
--- command was tried and never finished comes after one where it did.
-def only2 := [(2, [10])]
-#guard placed (facts [ask 1 (runs := only2)]) (two ++ [work 1 1]) = [(1, [1])]
-#guard placed (facts [ask 1 (runs := only2)] [⟨1, 0, 50, none, none⟩, idle 2]) (two ++ [work 1 1]) = [(1, [2])]
+-- Where a command never ran, the speed of the machines decides, but not against its own runs. One where it
+-- was tried and never finished comes after one where it did.
+def rated (x y : Nat) (runs : List (Nat × List Nat)) (busy := 0) :=
+  placed (facts [ask 1 (runs := runs)] [⟨1, 0, busy, none, none⟩, idle 2])
+    [.join ⟨1, c 4 0, .up, x⟩, .join ⟨2, c 4 0, .up, y⟩, work 1 1]
+#guard rated 30 20 [(2, [10])] = [(1, [1])]
+#guard rated 20 30 [(2, [10])] = [(1, [2])]
+#guard rated 20 30 [(2, [10]), (1, [9])] = [(1, [1])]
+#guard rated 20 20 [(2, [9, 10, 11])] = [(1, [1])]
+-- A machine with a GPU is not guessed to be faster for a job that needs none, nor is it tried first.
+def gpuIsFast (runs : List (Nat × List Nat)) :=
+  placed (facts [ask 1 (runs := runs)]) [.join ⟨1, c 4 9, .up, 30⟩, .join ⟨2, c 4 0, .up, 10⟩, work 1 1]
+#guard gpuIsFast [] = [(1, [2])]
+#guard gpuIsFast [(2, [10])] = [(1, [2])]
+#guard gpuIsFast [(2, [10]), (1, [9])] = [(1, [1])]
+#guard gpuIsFast [(2, [10]), (1, [10])] = [(1, [2])]
+-- If it never ran at all, the fastest machine comes first, and the least busy of those about as fast.
+#guard rated 30 20 [] (busy := 50) = [(1, [1])]
+#guard rated 100 90 [] (busy := 50) = [(1, [2])]
+#guard rated 100 89 [] (busy := 50) = [(1, [1])]
+-- One quick run does not make a job short, and so first.
+#guard placed (facts [ask 1 0 990 (runs := [(1, [1, 9, 9])]), ask 2 0 990 (runs := [(1, [5])])])
+    [machine 1 4 0, work 1 4, work 2 4] = [(2, [1])]
 #guard placed (past [] [4]) (two ++ [work 1 1]) = [(1, [1])]
 #guard placed (past [] []) (two ++ [work 1 1]) = [(1, [2])]
 
@@ -186,9 +205,9 @@ def behind (ran : Nat) (usual : List Nat) (asks := [twice]) (first := 4) (cores 
 def fast (j : Nat) := ask j (runs := [(1, [100]), (2, [300])])
 #guard behind 0 [100] [fast 1, fast 2] = [(1, 1), (2, 1)]
 #guard placed (busy 4 4 0 [100] [fast 1, fast 2]).1 (busy 4 4 0 [100] []).2 = [(0, [1]), (2, [2])]
-#guard spread (facts []) ⟨1, c 4 8, .up⟩ (c 2 8) 100 = 100
-#guard spread (facts []) ⟨1, c 3 1, .up⟩ (c 1 0) 100 = 34
-#guard spread (facts []) ⟨1, fun _ => 4, .up⟩ (fun i => if i = 2 then 4 else 1) 100 = 100
+#guard spread (facts []) ⟨1, c 4 8, .up, 1⟩ (c 2 8) 100 = 100
+#guard spread (facts []) ⟨1, c 3 1, .up, 1⟩ (c 1 0) 100 = 34
+#guard spread (facts []) ⟨1, fun _ => 4, .up, 1⟩ (fun i => if i = 2 then 4 else 1) 100 = 100
 -- A job does not wait if it never ran or never finished on the free machine.
 #guard behind 0 [10] [ask 1 (runs := [(1, [100])])] = []
 #guard behind 0 [10] [ask 1 (runs := [(1, [100]), (2, [])])] = []

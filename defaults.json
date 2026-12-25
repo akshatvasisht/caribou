@@ -13,7 +13,7 @@
   "first_retry_after_seconds": 60,
   "avoid_bad_machine_minutes": 10,
   "keep_machine_clear_after_minutes": 120,
-  "equal_load_within_percent": 10,
+  "equal_load_or_speed_within_percent": 10,
   "largest_clock_error_seconds": 60,
   "owner_gone_after_minutes": 10,
   "machines": {}
