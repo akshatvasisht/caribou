@@ -40,9 +40,12 @@ pub fn disk_free_mb(folder: &Path) -> Res<u64> {
     Ok(text.lines().last().unwrap_or("").trim().parse()?)
 }
 
+/// An empty folder does not count: it may be where a disk belongs that is not mounted.
 pub fn can_read(path: &str) -> bool {
-    let looked = output("test", &["-r", path], QUICK);
-    matches!(looked, Ok(Some(out)) if out.status.success())
+    let args = "-maxdepth 0 -readable ( -not -type d -o -not -empty )".split(' ');
+    let args: Vec<&str> = ["-L", path].into_iter().chain(args).collect();
+    let looked = output("find", &args, QUICK);
+    matches!(looked, Ok(Some(out)) if !out.stdout.is_empty())
 }
 
 pub fn memory_mb(what: &str) -> Res<u64> {

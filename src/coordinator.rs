@@ -887,7 +887,7 @@ impl Coordinator {
             Some(Why::TooBig) => {
                 let mut machine = named.map_or(Ok("any machine".into()), |id| self.name(id))?;
                 if !paths.is_empty() {
-                    machine += &format!(" that has {}", paths.join(" and "));
+                    machine += &format!(" that has {} (not empty)", paths.join(" and "));
                 }
                 match self.may_use(named, paths) {
                     Some(able) if able.is_empty() => {

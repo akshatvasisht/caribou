@@ -2044,16 +2044,20 @@ fn a_job_is_sent_what_it_reads_or_waits_for_a_machine_that_has_it() {
     let pool = Pool::start();
     let folder = pool.project();
     let far = pool.dir.join("far");
+    std::fs::create_dir(&far).unwrap();
     std::os::unix::fs::symlink(&far, folder.join("made")).unwrap();
     write(folder.join("cache"), "sent\n");
-    let script = "cat ../cache ../made";
+    let script = "cat ../cache ../made/data";
     let args = [
         "--in", "../cache", "--in", "../made", "--", "sh", "-c", script,
     ];
     let job = pool.submit_from("", &folder.join("part"), &args);
-    let waits = format!("waiting for any machine that has {}, which", far.display());
+    let waits = format!(
+        "waiting for any machine that has {} (not empty), which",
+        far.display()
+    );
     pool.wait_for(job, &waits);
-    write(&far, "there\n");
+    write(far.join("data"), "there\n");
     pool.submit(&["--in", "/", "--", "true"]);
     pool.wait_for(job, "completed");
     assert_eq!(read(pool.output(job)), "sent\nthere\n");
