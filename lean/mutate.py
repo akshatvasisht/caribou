@@ -13,7 +13,7 @@ MUTATIONS = [
     ("reboot keeps old work", K, "let s₁ := doLeave s nd.id", "let s₁ := s"),
     ("heartbeat renews jobs it did not list", K, "if (a.spec.id, a.spec.attempts) ∈ held ∧ p.node = nid then", "if p.node = nid then"),
     ("a heartbeat renews nothing", K, "then max p.deadline (s.clock + L (s.clock - a.since))\n", "then max p.deadline (0 * L (s.clock - a.since))\n"),
-    ("the program grants the worker's lease", M, "pure (step coordinatorLease s e, [])", "pure (step workerLease s e, [])"),
+    ("the program grants the worker's lease", M, "pure (step coordinatorLease s e, told)", "pure (step workerLease s e, told)"),
     ("the program forgets that it was away", M, "then step coordinatorLease s (.away now) else s", "then s else s"),
     ("time the coordinator was away counts", K, "p.deadline + (now - s.clock)", "p.deadline + (if now ≤ s.clock then 1 else 0)"),
     ("ignore the fencing token", K, "a.spec.id == jid && a.spec.attempts == att", "a.spec.id == jid"),

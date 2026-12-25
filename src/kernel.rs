@@ -176,6 +176,7 @@ struct Step<'a> {
 pub struct Decision {
     pub state: State,
     pub closed: Vec<i64>,
+    pub expired: Vec<i64>,
     #[serde(flatten)]
     pub told: Option<Told>,
 }

@@ -82,16 +82,6 @@ fn how_it_ended(event: &Event) -> (&str, Option<&str>) {
     }
 }
 
-/// Whether an attempt ended because of this event. If not, its lease ran out.
-fn ended_by(event: &Event, ended: &Alloc, closed: &[i64]) -> bool {
-    match event {
-        Event::Join { node } => node.id == ended.node(),
-        Event::End(end) if matches!(end.outcome, Outcome::Fail { .. }) => end.job == ended.spec.id,
-        Event::End(_) | Event::Cancel { .. } => closed.contains(&ended.spec.id),
-        _ => false,
-    }
-}
-
 fn command_of(saved: &str, part: Option<u32>) -> Res<Vec<String>> {
     let words: Vec<String> = serde_json::from_str(saved)?;
     Ok(words.iter().map(|word| fill_in(word, part)).collect())
@@ -273,7 +263,7 @@ impl Coordinator {
         }
         let gone = |a: &&Alloc| !still.contains(&a.attempt());
         for ended in self.state.alloc.iter().filter(gone) {
-            let event = Some(event).filter(|event| ended_by(event, ended, &decision.closed));
+            let event = Some(event).filter(|_| !decision.expired.contains(&ended.spec.id));
             save_attempt(&tx, now, ended, event)?;
         }
         tx.commit()?;

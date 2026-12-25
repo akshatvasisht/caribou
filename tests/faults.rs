@@ -1756,8 +1756,10 @@ fn a_machine_drops_its_jobs_when_its_owner_returns() {
         status.contains(&format!("{}: completed", pool.name(1))),
         "{status}"
     );
+    let counted = "SELECT count(*) FROM attempts WHERE fault IS NOT NULL AND attempt = 0";
     let how: String = pool.query("SELECT how FROM attempts WHERE attempt = 0");
     assert_eq!(how, "its machine's owner came back or stopped it");
+    assert_eq!(pool.query::<i64>(counted), 0);
 
     seat(&pool, "yes");
     let left = Instant::now();
@@ -2189,20 +2191,42 @@ fn a_silent_machine_loses_its_job_sooner_if_the_job_is_young() {
 }
 
 #[test]
-fn a_report_that_comes_after_the_lease_completes_nothing() {
-    let pool = Pool::coordinator(&[], 60);
-    pool.pretend(0, 4);
-    let job = pool.submit(&["--", "true"]);
-    assert_eq!(pool.placed(job), Some(0));
-    let ends: i64 = pool.query("SELECT json ->> '$.alloc[0].parts[0].deadline' FROM state");
-    let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    while now().as_millis() as i64 * 60 <= ends {
-        sleep(1);
-    }
-    let report = json!({"type": "complete", "job": job, "attempt": 0, "exit": 0});
-    pool.tell("ended", 0, report);
-    let how: String = pool.query("SELECT how FROM attempts");
-    assert_eq!(how, "its machine was lost");
+fn whatever_comes_after_the_lease_the_machine_was_lost() {
+    let capacity = json!({"cores": 4, "ram_mb": 8000, "local": 4});
+    let late = [
+        (
+            "ended",
+            json!({"type": "complete", "job": 1, "attempt": 0, "exit": 0}),
+        ),
+        (
+            "ended",
+            json!({"type": "fail", "job": 1, "attempt": 0, "why": "killed", "lost": false}),
+        ),
+        (
+            "join",
+            json!({"joins": 1, "mode": "ownerBusy", "capacity": capacity}),
+        ),
+        ("cancel", json!({"job": 1})),
+    ];
+    let send = |(what, message): (&str, Value)| {
+        let pool = Pool::coordinator(&[], 60);
+        pool.pretend(0, 4);
+        assert_eq!(pool.placed(pool.submit(&["--", "true"])), Some(0));
+        let ends = "SELECT json ->> '$.alloc[0].parts[0].deadline' FROM state";
+        let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let holds = |ends: i64| now().as_millis() as i64 * 60 <= ends;
+        while pool.query::<Option<i64>>(ends).is_some_and(holds) {
+            sleep(1);
+        }
+        let said = pool.tell(what, 0, message.clone());
+        assert_eq!(said["error"], Value::Null, "{said}");
+        let how: String = pool.query("SELECT how || ', ' || ifnull(fault, '') FROM attempts");
+        assert_eq!(how, "its machine was lost, lost", "{what} {message}");
+    };
+    std::thread::scope(|s| {
+        late.map(|one| s.spawn(|| send(one)))
+            .map(|sent| sent.join().unwrap())
+    });
 }
 
 #[test]

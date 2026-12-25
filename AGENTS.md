@@ -127,6 +127,7 @@ machine, a machine before the pool. Say what failed in `caribou status`.
 - **Whose fault** is recorded for each attempt. The command exited or used too much memory: the job's, so it is
   finished. Killed, could not start, or the machine itself ran out of memory: unknown, so try again. Machine lost:
   the same, counted apart with a higher limit, since it is rarely the job. Owner returned or cancelled: nobody's.
+  Once a lease has run out the machine was lost, whatever it reports afterwards.
 - **Try elsewhere first.** A job avoids a machine where it failed or was lost twice, and every job avoids one where
   several different jobs in a row could not run, until it has rested. Avoiding is a preference: if no other machine
   could take the job, it runs there anyway, so this can never strand a job.

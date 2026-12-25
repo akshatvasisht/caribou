@@ -73,8 +73,9 @@ instance : ToJson Why := ⟨fun
 /-- Every request advances the clock first, so an expired lease can never be renewed. -/
 def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind × List (String × Json)) := do
   let s := if s.clock + Config.away < now then step coordinatorLease s (.away now) else s
+  let told := [("expired", toJson ((s.alloc.filter (expired now)).map (·.spec.id)))]
   let s := step coordinatorLease s (.tick now)
-  let run (e : Event Kind) := pure (step coordinatorLease s e, [])
+  let run (e : Event Kind) := pure (step coordinatorLease s e, told)
   match ← (get j "type" : Except String String) with
   | "submit" =>
     let wish : Wish Kind ← get j "wish"
@@ -95,7 +96,7 @@ def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind ×
   | "fill" =>
     let f : Facts Kind ← get j "facts"
     let (s, goals) := fill coordinatorLease f s
-    return (s, [
+    return (s, told ++ [
       ("waiting", toJson (reasons f s goals)),
       ("resting", toJson ((s.nodes.map (·.id)).filter (resting f))),
       ("silent", toJson ((s.nodes.filter (!answers f ·)).map (·.id)))])
