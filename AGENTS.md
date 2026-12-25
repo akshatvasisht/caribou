@@ -140,7 +140,7 @@ machine, a machine before the pool. Say what failed in `caribou status`.
   coordinator: going on could hand out a job twice. systemd starts it again, and workers keep their jobs until the
   lease ends. A broken or missing database is replaced by the last daily backup, or an empty one. Only history is
   restored: jobs that were open are closed, not run again, since they may have finished after the backup, and every
-  worker must join again.
+  worker must join again. An upgrade that cannot read the saved state does the same to the database it finds.
 - **A nearly full disk** on the coordinator's host: code, results and all but the start of each output wait, and with
   them the reports of finished jobs, so that the database can still save. Before a `join`, which would run
   them again, those are sent without the rest of their output.

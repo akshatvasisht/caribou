@@ -116,7 +116,8 @@ example lends six cores of one machine, and none while someone is using it:
 { "machines": { "desktop": { "cores": 6, "yields_to_owner": true } } }
 ```
 
-Restart the services to apply a change. All machines must show the same `caribou --version`.
+Restart the services to apply a change. All machines must show the same `caribou --version`. A new version keeps the
+job history, but you may not be able to go back to the old one.
 
 ## How it works
 

@@ -1421,6 +1421,8 @@ fn long_commands_run_and_one_that_is_too_long_is_refused() {
 fn a_kernel_from_another_version_is_refused() {
     let mut pool = Pool::coordinator(&[], 1);
     pool.kill_coordinator();
+    let database = pool.dir.join("data/caribou.db");
+    std::fs::remove_file(&database).unwrap();
     let changed = pool.fake(
         "kernel",
         "read -r line; echo '{\"source\": \"other rules\"}'",
@@ -1428,6 +1430,7 @@ fn a_kernel_from_another_version_is_refused() {
     pool.set("kernel", changed.to_str().into());
     let (code, _, said) = result(&mut pool.command(&["coordinator", "here"]));
     assert!(code == 125 && said.contains("another version"), "{said}");
+    assert!(!database.exists(), "it was opened, and maybe upgraded");
 }
 
 #[test]
@@ -2191,8 +2194,9 @@ fn a_broken_database_is_replaced_by_its_backup_or_an_empty_one() {
     systemctl(&["stop", &pool.service()]);
     pool.db().pragma_update(None, "user_version", 7).unwrap();
     let said = result(&mut pool.command(&["coordinator", "here"])).2;
-    let advice = "is from another version of caribou, so move that folder away";
-    let advice = format!("{} {advice}", data.display());
+    let advice =
+        "caribou.db is from another version of caribou: install the newest, or move its folder";
+    let advice = format!("{}/{advice}", data.display());
     assert!(said.contains(&advice), "{said}");
 
     std::fs::remove_file(data.join("caribou.db")).unwrap();

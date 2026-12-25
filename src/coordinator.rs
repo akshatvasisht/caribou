@@ -145,6 +145,8 @@ impl Coordinator {
         alone
             .try_lock()
             .map_err(|_| "another coordinator is using the data folder")?;
+        let mut kernel = Kernel::new(settings.kernel.clone());
+        let config = kernel.config()?;
         let scale = settings.time_scale.get();
         let db = database::open(&data, wire::now_ms(scale))?;
         let saved: Option<String> = db
@@ -156,7 +158,7 @@ impl Coordinator {
         code::open_store(&store)?;
         let state = saved.map_or(Ok(State::default()), |s| serde_json::from_str(&s));
         let state = state.map_err(|e| {
-            format!("the saved state in {} is from another version of caribou, so move that folder away: {e}", data.display())
+            format!("the saved state in {} is from another version of caribou: install the newest, or move that folder away: {e}", data.display())
         })?;
         let shelf = Shelf {
             folder: output.clone(),
@@ -165,8 +167,6 @@ impl Coordinator {
         let running = state.alloc.iter().map(|a| a.spec.id);
         let open: Vec<i64> = state.queue.iter().map(|q| q.id).chain(running).collect();
         shelf.tidy(&open)?;
-        let mut kernel = Kernel::new(settings.kernel.clone());
-        let config = kernel.config()?;
         let mut c = Coordinator {
             _alone: alone,
             db,
