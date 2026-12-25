@@ -21,7 +21,7 @@ use crate::wire::{
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -616,11 +616,16 @@ impl Coordinator {
         Ok(Some(Assigned { jobs }))
     }
 
+    /// The worker deletes its copy of the output once this is answered.
     fn end(&mut self, ended: Ended) -> Res<InPool<Done>> {
         let Some(node) = self.heard_from(&ended.worker)? else {
             return Ok(None);
         };
         if self.has(node, (ended.job, ended.attempt))? {
+            match File::open(self.output_file(ended.job, ended.attempt)) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                output => output?.sync_all()?,
+            }
             self.event(&Event::End(ended), None)?;
         }
         Ok(Some(Done {}))

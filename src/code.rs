@@ -655,6 +655,8 @@ pub fn serve(store: &Path, service: &str, room: u64, input: BufReader<TcpStream>
         .arg("-c")
         .arg(format!("receive.maxInputSize={}", room.max(1)))
         .args(["-c", LEAVE_OUT_MORE])
+        .args(["-c", "core.fsync=committed"])
+        .args(["-c", "core.fsyncMethod=batch"])
         .arg(service)
         .arg(store)
         .stdin(Stdio::piped())

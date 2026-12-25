@@ -884,6 +884,44 @@ fn output_arrives_while_a_job_runs_and_is_exact() {
     assert_eq!(left.count(), 0);
 }
 
+fn is_on_disk(file: &Path) -> bool {
+    let (code, blocks, _) = result(Command::new("filefrag").arg("-v").arg(file));
+    code == 0 && !blocks.contains("delalloc")
+}
+
+#[test]
+fn an_output_is_on_disk_before_its_job_has_ended() {
+    let pool = Pool::coordinator(&[], 1);
+    pool.pretend(0, 1);
+    let job = pool.submit(&["--", "true"]);
+    let output = pool.output(job);
+    let sent = json!({"job": job, "attempt": 0, "at": 0, "text": "all of it\n"});
+    pool.tell("output", 0, sent);
+    assert!(!is_on_disk(&output));
+    let allow = |mode| {
+        std::fs::set_permissions(&output, PermissionsExt::from_mode(mode)).unwrap();
+    };
+    allow(0o000);
+    let ended = json!({"type": "complete", "job": job, "attempt": 0, "exit": 0, "run_ms": 1});
+    pool.tell("ended", 0, ended);
+    assert_eq!(pool.count("closed IS NULL"), 1);
+    allow(0o600);
+    pool.finish(0, job, 0, 1);
+    assert!(is_on_disk(&output));
+}
+
+#[test]
+fn code_and_results_are_on_disk_once_they_are_stored() {
+    let pool = Pool::coordinator(&[], 1);
+    pool.submit_from("", &pool.project(), &["--", "true"]);
+    let kinds = ["objects", "refs"].map(|kind| pool.dir.join("data/code.git").join(kind));
+    let (_, stored, _) = result(Command::new("find").args(&kinds).args(["-type", "f"]));
+    assert!(stored.lines().count() > 3, "{stored}");
+    for file in stored.lines() {
+        assert!(is_on_disk(Path::new(file)), "{file}");
+    }
+}
+
 #[test]
 fn a_random_mix_of_every_fault_still_finishes_every_job() {
     const JOBS: usize = 16;
