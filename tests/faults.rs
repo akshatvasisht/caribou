@@ -1015,6 +1015,64 @@ fn ordinary_projects_of_every_shape_arrive() {
 }
 
 #[test]
+fn files_that_git_converts_arrive_and_return_as_they_are() {
+    let pool = Pool::start();
+    let (folder, other) = (pool.project(), pool.dir.join("other"));
+    git(&pool.dir, &["init", "--quiet", "other"]);
+    let wide: Vec<u8> = "\u{feff}one\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let files: [(&str, &str, &[u8]); 5] = [
+        ("large", "filter=lfs -text", b"large\r\n\0file\n"),
+        ("crlf", "text eol=crlf", b"one\r\ntwo\r\n"),
+        ("auto", "text=auto", b"one\ntwo\n"),
+        ("ident", "ident", b"$Id$\n"),
+        ("wide", "text working-tree-encoding=UTF-16LE-BOM", &wide),
+    ];
+    let filter = |place: &Path, key: &str, value: &str| {
+        git(place, &["config", &format!("filter.lfs.{key}"), value]);
+    };
+    for place in [&other, &folder] {
+        filter(place, "clean", "tr a-y b-z");
+        filter(place, "smudge", "tr b-z a-y");
+        let lines = files.map(|(name, how, _)| format!("{name} {how}\n"));
+        write(place.join(".gitattributes"), &lines.concat());
+        for (name, _, content) in files {
+            std::fs::write(place.join(name), content).unwrap();
+        }
+        git(place, &["add", "--all"]);
+        git(place, &["commit", "--quiet", "-m", "second"]);
+    }
+    let from = format!("file://{}", other.display());
+    git(&folder, &["submodule", "--quiet", "add", &from, "lib"]);
+    for (name, _, _) in files {
+        std::fs::remove_file(folder.join(name)).unwrap();
+        git(&folder, &["checkout", "--", name]);
+        std::fs::copy(folder.join(name), folder.join("lib").join(name)).unwrap();
+        let newer_than_any_index = SystemTime::now() + Duration::from_secs(3600);
+        let file = std::fs::File::open(folder.join(name)).unwrap();
+        file.set_modified(newer_than_any_index).unwrap();
+    }
+    for place in [&folder, &folder.join("lib")] {
+        for key in ["process", "clean", "smudge"] {
+            filter(place, key, "false");
+        }
+        filter(place, "required", "true");
+    }
+    let script = "mkdir made; cp -r .gitattributes large crlf auto ident wide lib made";
+    let (code, _, said) = pool.run_script(&folder, "made", script);
+    assert_eq!(code, 0, "{said}");
+    for (name, _, _) in files {
+        let here = std::fs::read(folder.join(name)).unwrap();
+        for place in ["made", "made/lib"] {
+            let back = std::fs::read(folder.join(place).join(name)).unwrap();
+            assert!(back == here, "{place}/{name}");
+        }
+    }
+}
+
+#[test]
 fn a_command_that_reopens_its_output_loses_none() {
     let pool = Pool::start();
     let script =

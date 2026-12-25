@@ -31,10 +31,11 @@ struct Script {
     for_a_new_copy: bool,
 }
 
-pub struct Git<'a> {
-    pub folder: &'a Path,
-    pub index: Option<&'a Path>,
-    pub borrowed: &'a str,
+struct Git<'a> {
+    folder: &'a Path,
+    index: Option<&'a Path>,
+    borrowed: &'a str,
+    options: Vec<String>,
 }
 
 impl Git<'_> {
@@ -42,7 +43,7 @@ impl Git<'_> {
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new("git");
         command.arg("-C").arg(self.folder);
-        command.args(args);
+        command.args(&self.options).args(args);
         for named in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
             command.env_remove(named);
         }
@@ -58,7 +59,7 @@ impl Git<'_> {
         }
         command
     }
-    pub fn run(&self, args: &[&str]) -> Res<String> {
+    fn run(&self, args: &[&str]) -> Res<String> {
         Ok(String::from_utf8(self.bytes(args)?)?.trim_end().into())
     }
     /// The name of a file need not be valid text.
@@ -69,6 +70,18 @@ impl Git<'_> {
             return Err(format!("git {}: {}", args[0], said.trim()).into());
         }
         Ok(out.stdout)
+    }
+    /// The files here that Git lists.
+    fn files(&self, which: &[&str]) -> Res<HashSet<PathBuf>> {
+        let listed = self.bytes(&[&["ls-files", "-z"], which].concat())?;
+        let paths = listed
+            .split(|b| *b == 0)
+            .map(|path| Path::new(OsStr::from_bytes(path)));
+        let here = |path: &&Path| {
+            let found = self.folder.join(path).symlink_metadata();
+            found.is_ok_and(|found| !found.is_dir())
+        };
+        Ok(paths.filter(here).map(Path::to_path_buf).collect())
     }
     /// Runs a transfer with the store, waiting for as long as the coordinator does not answer.
     fn transfer(&self, settings: &Settings, args: &[&str]) -> Res<()> {
@@ -137,6 +150,7 @@ fn at(folder: &Path) -> Git<'_> {
         folder,
         index: None,
         borrowed: "",
+        options: Vec::new(),
     }
 }
 
@@ -253,14 +267,17 @@ fn whole(top: &Path, ignored: &[&str]) -> Res<(String, String)> {
 
 /// Files travel as they are here, since the machine that runs the job may not have the filter or the server its
 /// large files are kept on.
-fn filters(git: &Git) -> Vec<String> {
+fn without_filters<'a>(git: &Git<'a>) -> Git<'a> {
     let every = r"^filter\..*\.(clean|smudge|process|required)$";
     let keys = git.run(&["config", "--name-only", "--get-regexp", every]);
     let keys = keys.unwrap_or_default();
     let off = keys
         .lines()
         .flat_map(|key| ["-c".into(), format!("{key}=")]);
-    off.collect()
+    Git {
+        options: off.collect(),
+        ..*git
+    }
 }
 
 fn write_tree(
@@ -269,35 +286,28 @@ fn write_tree(
     list: &Path,
     ignored: &[&str],
 ) -> Res<(String, Vec<String>)> {
-    let git = Git {
-        folder: top,
+    let git = without_filters(&Git {
         index: Some(index),
-        borrowed: "",
-    };
-    let off = filters(&git);
-    let off: Vec<&str> = off.iter().map(String::as_str).collect();
-    git.run(&[&off[..], &["add", "--all"]].concat())?;
-    let filtered = if off.is_empty() {
-        Vec::new()
+        ..at(top)
+    });
+    git.run(&["add", "--all"])?;
+    let filtered = if git.options.is_empty() {
+        HashSet::new()
     } else {
-        git.bytes(&["ls-files", "-z", "--", ":(exclude,attr:!filter)"])?
+        git.files(&["--", ":(exclude,attr:!filter)"])?
     };
-    let here = |path: &&[u8]| {
-        let found = top.join(OsStr::from_bytes(path)).symlink_metadata();
-        found.is_ok_and(|found| !found.is_dir())
-    };
-    let filtered: Vec<&[u8]> = filtered.split(|b| *b == 0).filter(here).collect();
     if !filtered.is_empty() {
+        let filtered: Vec<&[u8]> = filtered.iter().map(|p| p.as_os_str().as_bytes()).collect();
         std::fs::write(list, filtered.join(&0))?;
         let from = format!("--pathspec-from-file={}", list.display());
         let args = ["--literal-pathspecs", "add", "--renormalize"];
-        git.run(&[&off[..], &args[..], &[&from, "--pathspec-file-nul"]].concat())?;
+        git.run(&[&args[..], &[&from, "--pathspec-file-nul"]].concat())?;
     }
     let mut objects = Vec::new();
     fill_submodules(&git, &mut objects)?;
     if !ignored.is_empty() {
         let args = ["--literal-pathspecs", "add", "--force", "--"];
-        git.run(&[&off[..], &args[..], ignored].concat())?;
+        git.run(&[&args[..], ignored].concat())?;
         fill_submodules(&git, &mut objects)?;
     }
     let git = Git {
@@ -325,6 +335,7 @@ fn fill_submodules(git: &Git, objects: &mut Vec<String>) -> Res<()> {
         objects.push(more);
         let git = Git {
             borrowed: &objects.join(":"),
+            options: git.options.clone(),
             ..*git
         };
         git.run(&["update-index", "--force-remove", "--", path])?;
@@ -396,10 +407,8 @@ pub fn check_out(settings: &Settings, folder: &Path, source: &Source) -> Res<()>
     git.run(&["init", "--quiet"])?;
     git.run(&["config", "gc.autoDetach", "false"])?;
     git.fetch(settings, commit, "code")?;
-    let off = filters(&git);
-    let off: Vec<&str> = off.iter().map(String::as_str).collect();
-    let args = ["checkout", "--quiet", "--force", "-B", "caribou", commit];
-    git.run(&[&off[..], &args].concat())?;
+    let git = without_filters(&git);
+    git.run(&["checkout", "--quiet", "--force", "-B", "caribou", commit])?;
     git.run(&["clean", "-ffd", "--quiet"])?;
     if !source.out.is_empty() {
         let clean = ["--literal-pathspecs", "clean", "-ffdx", "--quiet", "--"];
@@ -417,17 +426,16 @@ pub fn check_git() -> Res<()> {
 }
 
 /// Reads no attributes, so that results arrive exactly as they were made.
-fn exactly(git: &Git) -> Res<Vec<String>> {
+fn exactly<'a>(git: &Git<'a>) -> Res<Git<'a>> {
     let empty = git.run(&["hash-object", "-w", "-t", "tree", "/dev/null"])?;
+    let mut git = Git {
+        options: Vec::new(),
+        ..*git
+    };
     let source = format!("--attr-source={empty}");
-    let how = [&source, "--literal-pathspecs", "-c", "core.autocrlf=false"];
-    Ok(how.map(String::from).into())
-}
-
-fn exact(git: &Git, args: &[&str]) -> Res<String> {
-    let how = exactly(git)?;
-    let how: Vec<&str> = how.iter().map(String::as_str).collect();
-    git.run(&[&how[..], args].concat())
+    let more = [&source, "--literal-pathspecs", "-c", "core.autocrlf=false"];
+    git.options.extend(more.map(String::from));
+    Ok(git)
 }
 
 /// Git leaves its lock behind when it is killed.
@@ -436,12 +444,11 @@ pub fn send_results(settings: &Settings, folder: &Path, paths: &[&str]) -> Res<S
     for left in [index.clone(), index.with_extension("lock")] {
         let _ = std::fs::remove_file(left);
     }
-    let git = Git {
-        folder,
+    let git = exactly(&Git {
         index: Some(&index),
-        borrowed: "",
-    };
-    exact(&git, &[&["add", "--force", "--"], paths].concat())?;
+        ..at(folder)
+    })?;
+    git.run(&[&["add", "--force", "--"], paths].concat())?;
     let added = git.bytes(&["ls-files", "--stage"])?;
     let mut added = added.split(|b| *b == b'\n');
     if added.any(|entry| entry.starts_with(SUBMODULE.as_bytes())) {
@@ -453,19 +460,9 @@ pub fn send_results(settings: &Settings, folder: &Path, paths: &[&str]) -> Res<S
     Ok(commit)
 }
 
-fn changed(git: &Git, how: &[String]) -> Res<HashSet<PathBuf>> {
-    let how: Vec<&str> = how.iter().map(String::as_str).collect();
-    let found = git.bytes(&[&how[..], &["ls-files", "-z", "--modified"]].concat())?;
-    let paths = found
-        .split(|b| *b == 0)
-        .map(|name| Path::new(OsStr::from_bytes(name)));
-    let there = |path: &&Path| git.folder.join(path).is_file();
-    Ok(paths.filter(there).map(Path::to_path_buf).collect())
-}
-
 /// What was changed here while the job ran is nowhere else.
 fn check_no_edit_is_lost(git: &Git, edited: &HashSet<PathBuf>) -> Res<()> {
-    let differ = changed(git, &exactly(git)?)?;
+    let differ = git.files(&["--modified"])?;
     let Some(lost) = differ.intersection(edited).next() else {
         return Ok(());
     };
@@ -545,9 +542,8 @@ pub fn bring_back<'a>(
     ];
     let index = PathBuf::from(format!("{}-{}", at(top).run(&args)?, std::process::id()));
     let git = Git {
-        folder: top,
         index: Some(&index),
-        borrowed: "",
+        ..at(top)
     };
     git.fetch(settings, commit, "results")?;
     let there = |path: &&String| {
@@ -568,12 +564,13 @@ pub fn bring_back<'a>(
             git.fetch(settings, &source.commit, "code")?;
             git.run(&["read-tree", &source.commit])
         })
-        .and_then(|_| changed(&git, &filters(&git)))
+        .and_then(|_| without_filters(&git).files(&["--modified"]))
         .and_then(|edited| {
+            let git = exactly(&git)?;
             git.run(&["read-tree", commit])?;
             check_nothing_is_replaced(&git)?;
             check_no_edit_is_lost(&git, &edited)?;
-            exact(&git, &restore)
+            git.run(&restore)
         });
     let _ = std::fs::remove_file(&index);
     done?;
