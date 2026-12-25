@@ -529,12 +529,6 @@ instance (s : State ι) (q : Spec ι) (nd : Node ι) : Decidable (Fits s q nd) :
 
 def placeOn (L : Nat → Nat) (s : State ι) (q : Spec ι) (n : Nat) : State ι := doPlace L s q.id [(n, need q)]
 
-/-- Try machines in the given order until one takes job `q`. -/
-def tryJob (L : Nat → Nat) (q : Spec ι) : List Nat → State ι → State ι
-  | [], s => s
-  | n :: ns, s =>
-    if q.id ∈ (placeOn L s q n).queue.map (·.id) then tryJob L q ns s else placeOn L s q n
-
 theorem queue_unique {s : State ι} (h : Inv s) {a b : Spec ι} (ha : a ∈ s.queue) (hb : b ∈ s.queue)
     (e : a.id = b.id) : a = b :=
   inj_of_nodup_map (·.id) (List.nodup_append.mp h.ids).1 ha hb e
@@ -562,23 +556,9 @@ theorem placeOn_accepts (L : Nat → Nat) {s : State ι} (h : Inv s) {q : Spec �
     have := ((find_perm htake).map (·.id)).nodup_iff.mp (List.nodup_append.mp h.ids).1
     grind
 
-theorem tryJob_mono (L : Nat → Nat) (q : Spec ι) (ns : List Nat) (s : State ι) :
-    (tryJob L q ns s).nodes = s.nodes ∧ (tryJob L q ns s).queue.Sublist s.queue ∧
-    s.alloc.Sublist (tryJob L q ns s).alloc := by
-  induction ns with grind [tryJob, placeOn, doPlace_mono]
-
-theorem tryJob_inv (L : Nat → Nat) (hL : ∀ t, 0 < L t) (q : Spec ι) (ns : List Nat) {s : State ι} (h : Inv s) :
-    Inv (tryJob L q ns s) := by
-  induction ns with grind [tryJob, placeOn, doPlace_inv]
-
 theorem Fits.anti {s s' : State ι} {q : Spec ι} {nd : Node ι} (ha : s.alloc.Sublist s'.alloc)
     (h : Fits s' q nd) : Fits s q nd :=
   Res.le_trans (Res.add_le_add (Res.le_refl _) (load_sublist _ ha)) h
-
-theorem tryJob_blocked (L : Nat → Nat) (q : Spec ι) {s : State ι} (h : Inv s) (ns : List Nat)
-    (hq : q ∈ (tryJob L q ns s).queue) :
-    ∀ nd ∈ s.nodes, nd.id ∈ ns → nd.mode = Mode.up → ¬ Fits (tryJob L q ns s) q nd := by
-  induction ns with grind [tryJob, placeOn_accepts, tryJob_mono, Fits.anti]
 
 end main
 end Caribou

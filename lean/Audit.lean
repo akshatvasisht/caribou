@@ -169,6 +169,14 @@ def gpuIsFast (runs : List (Nat × List Nat)) :=
 -- One quick run does not make a job short, and so first.
 #guard placed (facts [ask 1 0 990 (runs := [(1, [1, 9, 9])]), ask 2 0 990 (runs := [(1, [5])])])
     [machine 1 4 0, work 1 4, work 2 4] = [(2, [1])]
+-- Of machines where it should finish at the same time, one without an unused GPU comes first, then the least busy. An
+-- overdue job has no plan, and the same holds.
+def even (gpu : Nat) (submitted := 1000) :=
+  placed (facts [ask 1 0 submitted (runs := [(1, [10]), (2, [10])])] [idle 1, ⟨2, 0, 50, none, none⟩])
+    [machine 1 4 gpu, machine 2 4 0, work 1 1]
+#guard even 0 = [(1, [1])]
+#guard even 9 = [(1, [2])]
+#guard even 9 (submitted := 300) = [(1, [2])]
 #guard placed (past [] [4]) (two ++ [work 1 1]) = [(1, [1])]
 #guard placed (past [] []) (two ++ [work 1 1]) = [(1, [2])]
 
@@ -196,11 +204,13 @@ def behind (ran : Nat) (usual : List Nat) (asks := [twice]) (first := 4) (cores 
 -- What is running counts even where there is still room.
 #guard placed (busy 2 1 0 [1000] [ask 1 (runs := [(1, [1000]), (2, [1400])])]).1
     (busy 2 1 0 [1000] []).2 = [(0, [1]), (1, [2])]
--- A job about to end on another machine gives back no room on this one.
-#guard (plan (facts [ask 2 (runs := [(1, [1000]), (2, [1500])])]
+-- A job about to end gives back its own room and no more.
+def after0 (n1 : Nat) := (plan (facts [ask 2 (runs := [(1, [1000]), (2, [1500])])]
     (going := [⟨0, 0, 1000, [1000]⟩, ⟨1, 0, 1000, [10]⟩])) none
-    (after (two ++ [work 0 1, .place 0 [(1, c 1 0)], work 1 1, .place 1 [(2, c 1 0)], work 2 4]))).map
-    (fun g => (g.node, g.done)) = [(2, 1510)]
+    (after (two ++ [work 0 1, .place 0 [(1, c 1 0)], work 1 1, .place 1 [(n1, c 1 0)], work 2 4]))).map
+    fun g => (g.node, g.done)
+#guard after0 1 = [(2, 1500)]
+#guard after0 2 = [(2, 1510)]
 -- Jobs already planned for a machine count, by how much of it they take.
 def fast (j : Nat) := ask j (runs := [(1, [100]), (2, [300])])
 #guard behind 0 [100] [fast 1, fast 2] = [(1, 1), (2, 1)]
@@ -234,6 +244,12 @@ def spare (slow : Nat) := placed (facts [ask 2 (runs := [(1, [9000]), (2, [2000]
 
 #guard told (facts [ask 2 (runs := [(1, [1000]), (2, [2000])])] (going := [⟨0, 0, 1000, [900]⟩, ⟨1, 0, 1000, [950]⟩]))
     (two ++ [work 0 4, .place 0 [(1, c 4 0)], work 1 4, .place 1 [(2, c 4 0)], work 2 1]) = [(2, .room)]
+-- Nor does it wait for a faster machine if programs outside the pool leave the other too little.
+def crowded (ram : Nat) := told (facts [ask 2 (runs := [(1, [1000]), (2, [2000])])]
+    [idle 1, ⟨2, 0, 0, some ram, none⟩] (going := [⟨0, 0, 1000, [900]⟩, ⟨1, 0, 1000, []⟩]))
+  [big 1, big 2, work 0 4, .place 0 [(1, c 4 0)], eight 1, .place 1 [(2, uses 1 8)], eight 2]
+#guard crowded 16 = [(2, .behind 1)]
+#guard crowded 15 = [(2, .room)]
 
 -- A job goes elsewhere after a failure.
 def failedOn (l : List Nat) (now := 1000) (lost := false) := facts [ask 1 (failed := l) (lost := lost)] (now := now)
@@ -278,5 +294,23 @@ def bad (jobs now : Nat) :=
 #guard placed (bad 3 1499) (two ++ [work 1 1]) = [(1, [1])]
 #guard placed (bad 3 1500) (two ++ [work 1 1]) = [(1, [2])]
 #guard placed (bad 2 1499) (two ++ [work 1 1]) = [(1, [2])]
+
+/-! Twice the machines and jobs should cost one fill less than six times the work. One more factor makes it more than
+seven. What Lean allocates shows that however busy this computer is, but a search allocates nothing and is not seen. -/
+def allocated (machines submitted : Nat) : IO Nat := do
+  let (ids, jobs) := ((List.range machines).map (· + 1), List.range (4 * machines))
+  let f := facts (jobs.map fun j => ask (4 * machines + j) (submitted := submitted) (runs := [(1, [100])]))
+    (ids.map idle) (going := jobs.map fun j => ⟨j, 0, 990, [100 + j]⟩)
+  let s := after (ids.map (machine · 4 0) ++ jobs.map (work · 1) ++
+    jobs.map (fun j => .place j [(j / 4 + 1, c 1 0)]) ++ jobs.map fun j => work (4 * machines + j) 4)
+  let before ← IO.getNumHeartbeats
+  let f := guess s f
+  let (s, goals) := fill (fun _ => 100) f s
+  if (reasons f s goals).length != jobs.length then throw (IO.userError "every job should wait")
+  return (← IO.getNumHeartbeats) - before
+#eval do
+  for submitted in [300, 990] do
+    let (half, all) := (← allocated 4 submitted, ← allocated 8 submitted)
+    if 7 * half ≤ all then throw (IO.userError s!"one fill took {half} steps, and {all} for twice the machines and jobs")
 
 end Scenario
