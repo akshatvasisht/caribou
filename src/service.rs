@@ -3,6 +3,10 @@ use crate::wire::{Res, SETTINGS_VARIABLE, Settings, TIMEOUT, say};
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
+
+/// How long a program may hang before it knows `Config.hangLimit`, which a worker is told when it joins.
+const FIRST_LIMIT: Duration = TIMEOUT.saturating_mul(10);
 
 pub fn systemctl(args: &[&str]) -> Res<String> {
     let out = Command::new("systemctl")
@@ -84,8 +88,9 @@ pub fn start(settings: &Settings, unit: &str, args: &[&str], more: &str) -> Res<
     let chosen: String = chosen.collect();
     let text = format!(
         "[Unit]\nStartLimitIntervalSec=0\n[Service]\nType=notify\nRestart=always\nRestartSec=1\n\
-         WatchdogSignal=SIGKILL\n{more}\nEnvironment={}\n{chosen}WorkingDirectory=-{}/\n\
+         WatchdogSignal=SIGKILL\nWatchdogSec={}ms\n{more}\nEnvironment={}\n{chosen}WorkingDirectory=-{}/\n\
          ExecStart={} {}\n[Install]\nWantedBy=default.target\n",
+        FIRST_LIMIT.as_millis() as u64 / settings.time_scale,
         quoted(&path),
         std::env::current_dir()?
             .display()

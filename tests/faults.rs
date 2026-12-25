@@ -104,6 +104,11 @@ fn git(folder: &Path, args: &[&str]) -> String {
     shown
 }
 
+fn restarts(unit: &str) -> String {
+    let shown = systemctl(&["show", "--property=NRestarts", "--value", unit]);
+    shown.trim().into()
+}
+
 struct Pool {
     dir: PathBuf,
     tag: String,
@@ -176,14 +181,10 @@ impl Pool {
         self.kill_coordinator();
         assert!(self.run(&["coordinator"]).0);
     }
-    fn restarts(&self) -> String {
-        let shown = systemctl(&["show", "--property=NRestarts", "--value", &self.service()]);
-        shown.trim().into()
-    }
     fn systemd_restarts_it_after(&self, signal: &str, count: u32) {
         systemctl(&["kill", "--signal", signal, &self.service()]);
         self.wait(signal, |p| {
-            p.restarts() == count.to_string() && p.run(&["status"]).0
+            restarts(&p.service()) == count.to_string() && p.run(&["status"]).0
         });
     }
     fn kill_kernel(&self) {
@@ -760,7 +761,7 @@ fn output_that_is_refused_holds_back_no_other_job() {
 }
 
 #[test]
-fn a_worker_that_cannot_join_says_why() {
+fn a_worker_that_cannot_join_says_why_and_is_watched() {
     let mut pool = Pool::coordinator(&[json!({})], 30);
     pool.kill_coordinator();
     let shown = result(&mut pool.command(&["worker", &pool.name(0)])).1;
@@ -768,6 +769,8 @@ fn a_worker_that_cannot_join_says_why() {
         shown.starts_with("started and waiting to join: ") && shown.contains("caribou coordinator"),
         "{shown}"
     );
+    pool.signal_worker(0, "STOP");
+    pool.wait("started again", |p| restarts(&p.worker_unit(0)) == "1");
 }
 
 #[test]
@@ -2414,7 +2417,11 @@ fn a_broken_database_is_replaced_by_its_backup_or_an_empty_one() {
     assert!(next > job, "a number was given again");
     pool.wait_for(next, "completed");
     sleep(3000);
-    assert_eq!(pool.restarts(), "1", "a healthy coordinator was restarted");
+    assert_eq!(
+        restarts(&pool.service()),
+        "1",
+        "a healthy coordinator was restarted"
+    );
 
     systemctl(&["stop", &pool.service()]);
     pool.db().pragma_update(None, "user_version", 7).unwrap();
