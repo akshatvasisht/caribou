@@ -113,7 +113,7 @@ WStep ==
      /\ \/ \E j \in Jobs, S \in SUBSET Nodes : Place(j, S)
         \/ \E j \in Jobs : Expire(j) \/ Cancel(j)
         \/ \E r \in reps : Deliver(r)
-        \/ \E j \in Jobs, n \in Nodes : ProcessDies(j, n) \/ Finish(j, n)
+        \/ \E j \in Jobs, n \in Nodes : Ends(j, n) \/ Report(j, n)
   \/ WTick
 WSpec == WInit /\ [][WStep /\ Track]_<<vars, wire>>
 =============================================================================

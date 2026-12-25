@@ -32,7 +32,7 @@ VARIABLES
   dl,      \* [Jobs -> [Nodes -> 0..CoordLease]]   coordinator's countdown per part
   run,     \* [Jobs -> [Nodes -> Tok \cup {None}]]   attempt really executing there
   wl,      \* [Jobs -> [Nodes -> 0..WorkerLease]]  worker's own countdown
-  reps,    \* completion reports in flight: may be late or repeated
+  reps,    \* reports of attempts that stopped: may be late or repeated
   ended    \* [Jobs -> [Nodes -> BOOLEAN]]   the current attempt has run there and stopped
 
 vars == <<mach, boot, open, phase, loc, tok, dl, run, wl, reps, ended>>
@@ -60,6 +60,10 @@ TakeBack(S) ==     \* requeue the jobs in S with a new token
   /\ tok'   = [j \in Jobs |-> IF j \in S THEN tok[j] + 1 ELSE tok[j]]
   /\ dl'    = [j \in Jobs |-> IF j \in S THEN Zero(Nodes) ELSE dl[j]]
 
+Close(j) ==
+  /\ phase' = [phase EXCEPT ![j] = "closed"] /\ loc' = [loc EXCEPT ![j] = {}]
+  /\ dl' = [dl EXCEPT ![j] = Zero(Nodes)] /\ UNCHANGED tok
+
 On(n) == {j \in Jobs : n \in loc[j]}
 Unreported(n) == {j \in On(n) : ended[j][n] /\ [j |-> j, t |-> tok[j]] \in reps}
 Current(j, n) == phase[j] = "running" /\ n \in loc[j] /\ run[j][n] = tok[j]
@@ -84,16 +88,13 @@ Expire(j) ==
   /\ UNCHANGED <<mach, boot, open, run, wl, reps>>
 
 Cancel(j) ==
-  /\ phase[j] # "closed"
-  /\ phase' = [phase EXCEPT ![j] = "closed"] /\ loc' = [loc EXCEPT ![j] = {}]
-  /\ dl' = [dl EXCEPT ![j] = Zero(Nodes)]
-  /\ UNCHANGED <<mach, boot, open, tok, run, wl, reps>>
+  /\ phase[j] # "closed" /\ Close(j)
+  /\ UNCHANGED <<mach, boot, open, run, wl, reps>>
 
 Deliver(r) ==
   /\ r \in reps /\ phase[r.j] = "running" /\ tok[r.j] = r.t   \* otherwise ignored
-  /\ phase' = [phase EXCEPT ![r.j] = "closed"] /\ loc' = [loc EXCEPT ![r.j] = {}]
-  /\ dl' = [dl EXCEPT ![r.j] = Zero(Nodes)]
-  /\ UNCHANGED <<mach, boot, open, tok, run, wl, reps>>
+  /\ Close(r.j) \/ TakeBack({r.j})                           \* it finished, or is to be tried again
+  /\ UNCHANGED <<mach, boot, open, run, wl, reps>>
 
 \* The machine is taken out of the pool, which is refused while anything is placed on it.
 Leave(n) ==
@@ -138,15 +139,14 @@ Crash(n)        == /\ mach[n] # "down" /\ mach' = [mach EXCEPT ![n] = "down"] /\
 Boot(n)         == /\ mach[n] = "down" /\ mach' = [mach EXCEPT ![n] = "up"]
                    /\ boot' = [boot EXCEPT ![n] = TRUE]
                    /\ UNCHANGED <<open, phase, loc, tok, dl, run, wl, reps>>
-ProcessDies(j, n) ==   \* the job dies, the machine does not notice or say so
+Ends(j, n) ==          \* by itself, or something kills it
   /\ run[j][n] # None
   /\ run' = [run EXCEPT ![j][n] = None] /\ wl' = [wl EXCEPT ![j][n] = 0]
   /\ UNCHANGED <<mach, boot, open, phase, loc, tok, dl, reps>>
-Finish(j, n) ==
-  /\ run[j][n] # None
-  /\ reps' = reps \cup {[j |-> j, t |-> run[j][n]]}
-  /\ run' = [run EXCEPT ![j][n] = None] /\ wl' = [wl EXCEPT ![j][n] = 0]
-  /\ UNCHANGED <<mach, boot, open, phase, loc, tok, dl>>
+Report(j, n) ==        \* whatever stopped it, and only once it has stopped
+  /\ mach[n] # "down" /\ ended[j][n]
+  /\ reps' = reps \cup {[j |-> j, t |-> tok[j]]}
+  /\ UNCHANGED <<mach, boot, open, phase, loc, tok, dl, run, wl>>
 
 Down(x) == IF x = 0 THEN 0 ELSE x - 1
 WorkersTick ==     \* a worker whose own lease runs out stops itself
@@ -165,7 +165,7 @@ Step ==
   \/ \E r \in reps : Deliver(r)
   \/ \E n \in Nodes : \/ Heartbeat(n) \/ Unknown(n) \/ Join(n) \/ Leave(n)
                       \/ OwnerReturns(n) \/ OwnerLeaves(n) \/ Crash(n) \/ Boot(n)
-  \/ \E j \in Jobs, n \in Nodes : ProcessDies(j, n) \/ Finish(j, n)
+  \/ \E j \in Jobs, n \in Nodes : Ends(j, n) \/ Report(j, n)
   \/ Tick \/ Away
 Next == Step /\ Track
 

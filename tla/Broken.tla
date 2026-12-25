@@ -28,6 +28,12 @@ StartFirst(n) ==
   /\ UNCHANGED <<mach, boot, open, phase, loc, tok, reps>>
 SpecStartFirst == Init /\ [][(Step \/ \E n \in Nodes : StartFirst(n)) /\ Track]_vars
 
+\* The worker reports an attempt before it has stopped.
+ReportEarly(j, n) ==
+  /\ run[j][n] = tok[j] /\ reps' = reps \cup {[j |-> j, t |-> tok[j]]}
+  /\ UNCHANGED <<mach, boot, open, phase, loc, tok, dl, run, wl>>
+SpecReportEarly == Init /\ [][(Step \/ \E j \in Jobs, n \in Nodes : ReportEarly(j, n)) /\ Track]_vars
+
 \* The worker's clock stands still while its machine sleeps. The coordinator's does not.
 WorkerAsleep ==
   /\ dl' = [j \in Jobs |-> [n \in Nodes |-> Down(dl[j][n])]]

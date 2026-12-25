@@ -52,6 +52,7 @@ MUST_FAIL = [
     ("a machine forgotten with its work", dict(spec="SpecLeaveBusy", check="INVARIANT NoDoubleRun")),
     ("tokens lost on restart, split jobs", dict(spec="SpecLostTokens", check="INVARIANT OnlyWherePlaced", parts=2)),
     ("new work started before old work stops", dict(spec="SpecStartFirst", check="INVARIANT NoOverload", jobs=2)),
+    ("reported before it stopped", dict(spec="SpecReportEarly", check="INVARIANT NoDoubleRun")),
     ("worker clock stops while the machine sleeps", dict(spec="SpecWorkerAsleep", check="INVARIANT NoDoubleRun")),
     ("no time passes for the coordinator", dict(spec="FairNoTime", check=LIVE, symm=False)),
     ("coordinator does not wait longer than the worker", dict(module="Caribou", check="INVARIANT NoDoubleRun", worker=2, coord=1)),
