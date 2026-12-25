@@ -83,13 +83,15 @@ impl Git<'_> {
         };
         Ok(paths.filter(here).map(Path::to_path_buf).collect())
     }
-    /// Runs a transfer with the store, waiting for as long as the coordinator does not answer.
-    fn transfer(&self, settings: &Settings, args: &[&str]) -> Res<()> {
+    /// Runs a transfer with the store, waiting for as long as the coordinator does not answer. A try that fails is
+    /// repeated without `first`.
+    fn transfer(&self, settings: &Settings, first: &[&str], args: &[&str]) -> Res<()> {
         let mut told = false;
         let mut tries = 0;
         loop {
             let out = self
                 .command(&["-c", "protocol.ext.allow=always"])
+                .args(if tries == 0 { first } else { &[] })
                 .args(args)
                 .env(SETTINGS_VARIABLE, &settings.file)
                 .stdin(Stdio::null())
@@ -113,6 +115,7 @@ impl Git<'_> {
             std::thread::sleep(settings.pause());
         }
     }
+    /// A push sends uncommitted files again although the store has them, unless Git takes the repository for shallow.
     fn send(&self, settings: &Settings, commit: &str, kind: &str) -> Res<()> {
         let refspec = format!("{commit}:refs/{kind}/{commit}");
         let store = store();
@@ -124,7 +127,7 @@ impl Git<'_> {
             &store,
             &refspec,
         ];
-        self.transfer(settings, &args)
+        self.transfer(settings, &["--shallow-file", "/dev/null"], &args)
     }
     fn fetch(&self, settings: &Settings, commit: &str, kind: &str) -> Res<()> {
         let (store, name) = (store(), format!("refs/{kind}/{commit}"));
@@ -137,7 +140,7 @@ impl Git<'_> {
             &store,
             &name,
         ];
-        self.transfer(settings, &args)
+        self.transfer(settings, &[], &args)
     }
 }
 

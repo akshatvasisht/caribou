@@ -1637,6 +1637,26 @@ fn unused_copies_and_sent_code_are_deleted() {
 }
 
 #[test]
+fn a_file_that_the_store_has_is_not_sent_again() {
+    let pool = Pool::coordinator(&[], 30);
+    let (folder, store) = (pool.project(), pool.dir.join("data/code.git"));
+    git(&store, &["config", "receive.unpackLimit", "1"]);
+    let sent = |file: &str| {
+        write(folder.join(file), file);
+        pool.submit_from("", &folder, &["--", "true"]);
+        let counted = git(&store, &["count-objects", "--verbose"]);
+        let packed = counted.lines().find_map(|l| l.strip_prefix("in-pack: "));
+        packed.unwrap().parse::<u32>().unwrap()
+    };
+    let before = sent("new");
+    assert_eq!(
+        sent("newer") - before,
+        3,
+        "the commit, its tree and one file"
+    );
+}
+
+#[test]
 fn a_fetch_from_the_store_is_told_only_what_it_asks_for() {
     let pool = Pool::coordinator(&[], 30);
     let store = format!("ext::{} git %s", env!("CARGO_BIN_EXE_caribou"));
