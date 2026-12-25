@@ -591,8 +591,23 @@ pub fn stored(store: &Path) -> Res<Vec<(String, String, u64)>> {
     Ok(list.lines().filter_map(read).collect())
 }
 
-pub fn forget(store: &Path, name: &str) -> Res<()> {
-    at(store).run(&["update-ref", "-d", name]).map(|_| ())
+/// One Git for all of them, since each on its own rewrites the file that holds packed refs.
+pub fn forget(store: &Path, names: &[String]) -> Res<()> {
+    let mut child = at(store)
+        .command(&["update-ref", "--stdin"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let lines: String = names.iter().map(|n| format!("delete {n}\n")).collect();
+    let mut input = child.stdin.take().ok_or("git stdin")?;
+    let told = input.write_all(lines.as_bytes());
+    drop(input);
+    let done = child.wait_with_output()?;
+    if !done.status.success() {
+        let said = String::from_utf8_lossy(&done.stderr);
+        return Err(format!("git update-ref: {}", said.trim()).into());
+    }
+    Ok(told?)
 }
 
 fn pump(mut from: impl Read, mut to: impl Write) {

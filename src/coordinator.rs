@@ -968,6 +968,7 @@ impl Coordinator {
             }
         }
         let old = wire::now_ms(1).saturating_sub(self.settings.keep_results_days * DAY_MS) / 1000;
+        let mut unneeded = Vec::new();
         for (name, commit, made) in code::stored(&self.store)? {
             still_alive()?;
             if made > old {
@@ -981,10 +982,11 @@ impl Coordinator {
                 |r| r.get(0),
             )?;
             if !needed {
-                code::forget(&self.store, &name)?;
+                unneeded.push(name);
             }
         }
-        Ok(())
+        still_alive()?;
+        code::forget(&self.store, &unneeded)
     }
 }
 
