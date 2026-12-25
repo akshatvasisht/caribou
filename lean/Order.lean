@@ -228,10 +228,12 @@ def wait (pause : Nat) : Nat → Nat
   | 0 => 0
   | n + 1 => pause * 2 ^ min n 6
 
-/-- One lost machine costs no wait: the job was hardly to blame, and another machine may be free. -/
+/-- One loss counts against neither the job nor the machine. If the job brought it down, it does so once more. -/
+def counted (l : List Failure) : List Failure := l.eraseP (·.lost)
+
 def pausing (f : Facts ι) (a : Ask) : Bool :=
   let last := (a.failures.map (·.time)).foldl max 0
-  decide (f.now < last + wait f.pause (a.failures.length - (a.failures.any (·.lost)).toNat))
+  decide (f.now < last + wait f.pause (counted a.failures).length)
 
 /-- It failed too often, or it was on too many machines when they were lost. -/
 def gaveUp (f : Facts ι) (a : Ask) : Bool :=
@@ -241,10 +243,8 @@ def gaveUp (f : Facts ι) (a : Ask) : Bool :=
 def resting (f : Facts ι) (n : Nat) : Bool :=
   f.trouble.any fun (m, jobs, last) => m == n && decide (f.tooMany ≤ jobs ∧ f.now < last + f.rest)
 
-/-- One loss is not held against a machine either. If the job brought it down, it does so once more there. -/
 def doubtful (f : Facts ι) (a : Ask) (nd : Node ι) : Bool :=
-  let there := a.failures.filter (·.node == nd.id)
-  there.any (!·.lost) || there.length > 1 || a.erred.contains nd.id || resting f nd.id
+  !(counted (a.failures.filter (·.node == nd.id))).isEmpty || a.erred.contains nd.id || resting f nd.id
 
 def canTake (f : Facts ι) (a : Ask) (q : Spec ι) (nd : Node ι) : Bool :=
   couldRun a q nd && (shut f q nd).isNone
