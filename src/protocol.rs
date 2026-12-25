@@ -390,7 +390,7 @@ pub struct Job {
     pub attempts: Vec<PastAttempt>,
     /// The one placed now, else the last that ended.
     pub attempt: Option<i64>,
-    pub placed_seconds_ago: Option<i64>,
+    pub placed_seconds_ago: Option<u64>,
     pub output: Option<PathBuf>,
     pub tail: Option<String>,
 }

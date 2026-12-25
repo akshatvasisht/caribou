@@ -11,7 +11,7 @@ const SCHEMA: &str = "
     joins INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, request TEXT UNIQUE NOT NULL,
     submitter TEXT NOT NULL, project TEXT NOT NULL, command TEXT NOT NULL, part INTEGER, source TEXT, tree TEXT,
-    submitted INTEGER NOT NULL, placed INTEGER, outcome TEXT, closed INTEGER,
+    submitted INTEGER NOT NULL, outcome TEXT, closed INTEGER,
     machine INTEGER, paths TEXT NOT NULL DEFAULT '[]', result TEXT, delivered INTEGER NOT NULL DEFAULT 0);
   CREATE TABLE IF NOT EXISTS attempts (job INTEGER NOT NULL, attempt INTEGER NOT NULL,
     machine INTEGER NOT NULL, ended INTEGER NOT NULL, how TEXT NOT NULL,
@@ -35,8 +35,11 @@ fn use_database(path: &Path) -> Res<Connection> {
     let tables: i64 = db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
     let schema = wire::fingerprint(SCHEMA);
     if tables > 0 && made_by != schema {
-        let path = path.display();
-        return Err(format!("{path} is from another version of caribou: move it away").into());
+        let folder = path.parent().unwrap_or(path).display();
+        return Err(format!(
+            "the database in {folder} is from another version of caribou, so move that folder away"
+        )
+        .into());
     }
     db.pragma_update(None, "user_version", schema)?;
     db.pragma_update(None, "journal_mode", "WAL")?;

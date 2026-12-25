@@ -150,7 +150,7 @@ pub struct Failure {
 pub struct Going {
     pub job: i64,
     pub who: i64,
-    pub placed: Option<i64>,
+    pub placed: u64,
     pub runs: Vec<u64>,
 }
 

@@ -1924,7 +1924,9 @@ fn a_broken_database_is_replaced_by_its_backup_or_an_empty_one() {
     systemctl(&["stop", &pool.service()]);
     pool.db().pragma_update(None, "user_version", 7).unwrap();
     let said = result(&mut pool.command(&["coordinator", "here"])).2;
-    assert!(said.contains("another version"), "{said}");
+    let advice = "is from another version of caribou, so move that folder away";
+    let advice = format!("{} {advice}", data.display());
+    assert!(said.contains(&advice), "{said}");
 
     std::fs::remove_file(data.join("caribou.db")).unwrap();
     write(data.join("caribou-backup.db"), "not a database");
@@ -2165,6 +2167,11 @@ fn a_silent_machine_loses_its_job_sooner_if_the_job_is_young() {
     let lease = || pool.beat(0, json!([[job, 0]]))["jobs"][0]["lease"].as_u64();
     assert_eq!(lease(), Some(120_000));
     sleep(3000);
+    let shown = pool.status(job);
+    assert!(
+        shown.contains(" for 0h ") && !shown.contains(" 0h 0m"),
+        "{shown}"
+    );
     let (heard, last) = (Instant::now(), lease().unwrap());
     assert!((180_000..600_000).contains(&last), "{last}");
     pool.wait_for(job, "waiting");

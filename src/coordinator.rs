@@ -252,13 +252,6 @@ impl Coordinator {
             )?;
         }
         let still: HashSet<Attempt> = next.alloc.iter().map(Alloc::attempt).collect();
-        let before: HashSet<Attempt> = self.state.alloc.iter().map(Alloc::attempt).collect();
-        for (job, _) in still.difference(&before) {
-            tx.execute(
-                "UPDATE jobs SET placed = ?2 WHERE id = ?1",
-                params![job, now as i64],
-            )?;
-        }
         let gone = |a: &&Alloc| !still.contains(&a.attempt());
         for ended in self.state.alloc.iter().filter(gone) {
             let event = Some(event).filter(|_| !decision.expired.contains(&ended.spec.id));
@@ -315,20 +308,20 @@ impl Coordinator {
 
     fn facts(&self) -> Res<Facts> {
         let mut open = self.db.prepare(
-            "SELECT id, dense_rank() OVER (ORDER BY submitter), submitted, placed, machine, paths
+            "SELECT id, dense_rank() OVER (ORDER BY submitter), submitted, machine, paths
              FROM jobs WHERE closed IS NULL ORDER BY id",
         )?;
         let (mut asks, mut going) = (Vec::new(), Vec::new());
         let mut rows = open.query([])?;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
-            let paths: Vec<String> = serde_json::from_str(&row.get::<_, String>(5)?)?;
+            let paths: Vec<String> = serde_json::from_str(&row.get::<_, String>(4)?)?;
             let mut runs = self.runs_like(id)?;
             if let Some(alloc) = self.state.alloc.iter().find(|a| a.spec.id == id) {
                 going.push(Going {
                     job: id,
                     who: row.get(1)?,
-                    placed: row.get(3)?,
+                    placed: alloc.since,
                     runs: runs.remove(&alloc.node()).unwrap_or_default(),
                 });
             } else {
@@ -336,7 +329,7 @@ impl Coordinator {
                     job: id,
                     who: row.get(1)?,
                     submitted: row.get(2)?,
-                    only: self.may_use(row.get(4)?, &paths),
+                    only: self.may_use(row.get(3)?, &paths),
                     failures: self.failures_of(id)?,
                     erred: self.erred(id)?,
                     runs: runs.into_iter().collect(),
@@ -908,7 +901,7 @@ impl Coordinator {
 
     fn jobs(&self, only: Option<i64>) -> Res<Vec<Job>> {
         let mut query = self.db.prepare(
-            "SELECT id, request, command, outcome, submitter, project, source, result, delivered, machine, paths, placed, part,
+            "SELECT id, request, command, outcome, submitter, project, source, result, delivered, machine, paths, part,
                (SELECT json_group_array(json_object('attempt', attempt, 'machine', name, 'how', how, 'exit', exit,
                   'run_ms', run_ms, 'peak_mb', peak_mb) ORDER BY attempt)
                 FROM attempts JOIN nodes ON nodes.id = attempts.machine WHERE job = jobs.id)
@@ -925,11 +918,11 @@ impl Coordinator {
             let id: i64 = row.get(0)?;
             let (command, source): (String, Option<String>) = (row.get(2)?, row.get(6)?);
             let outcome: Option<String> = row.get(3)?;
-            let attempts: Vec<PastAttempt> = serde_json::from_str(&row.get::<_, String>(13)?)?;
+            let attempts: Vec<PastAttempt> = serde_json::from_str(&row.get::<_, String>(12)?)?;
             let mut job = Job {
                 job: id,
                 key: row.get(1)?,
-                command: command_of(&command, row.get(12)?)?,
+                command: command_of(&command, row.get(11)?)?,
                 closed: outcome.is_some(),
                 state: outcome.unwrap_or_default(),
                 submitter: row.get(4)?,
@@ -946,9 +939,8 @@ impl Coordinator {
             if let Some(alloc) = self.state.alloc.iter().find(|a| a.spec.id == id) {
                 job.state = format!("placed on {}", self.name(alloc.node())?);
                 job.attempt = Some(alloc.spec.attempts);
-                let placed: i64 = row.get(11)?;
-                let now = wire::now_ms(self.scale) as i64;
-                job.placed_seconds_ago = Some((now - placed) / SECOND_MS as i64);
+                let ago = wire::now_ms(self.scale).saturating_sub(alloc.since);
+                job.placed_seconds_ago = Some(ago / SECOND_MS);
             } else if !job.closed {
                 let paths: Vec<String> = serde_json::from_str(&row.get::<_, String>(10)?)?;
                 job.state = self.why_it_waits(id, row.get(9)?, &paths)?;
