@@ -320,23 +320,26 @@ def ranked (f : Facts ι) (s : State ι) (q : Spec ι) (nodes : List (Node ι)) 
 
 def past (a : Ask) (nd : Node ι) : List Nat := (a.runs.find? (·.1 == nd.id)).elim [] (·.2)
 
-/-- Where a command never ran, it should take as long as its best run elsewhere, by how fast the machines are. The
-best, so that an idle machine gets its chance. Nothing is guessed for a machine with a GPU if the job needs
-none, so that it still comes last. -/
-def guess (s : State ι) (f : Facts ι) : Facts ι :=
-  { f with asks := f.asks.map fun a =>
-    let work := a.runs.flatMap fun (n, times) => (s.nodes.filter (·.id == n)).flatMap fun nd => times.map (· * nd.speed)
-    let q := specOf s a
-    let new := s.nodes.filter fun nd => a.runs.all (·.1 != nd.id) && !q.any (wastesGpu f · nd)
-    { a with runs := a.runs ++ work.min?.elim [] fun least => new.map fun nd => (nd.id, [least / max 1 nd.speed]) } }
+/-- The command never ran there. -/
+def untried (a : Ask) (nd : Node ι) : Bool := a.runs.all (·.1 != nd.id)
+
+/-- How long the command should take there. Where it never ran, as long as its best run elsewhere, by how fast the
+machines are. The best, so that an idle machine gets its chance. Nothing is guessed for a machine with a GPU if the job
+needs none, so that it still comes last. -/
+def expected (f : Facts ι) (s : State ι) (a : Ask) (q : Spec ι) (nd : Node ι) : Option Nat :=
+  if !(past a nd).isEmpty then some (median (past a nd))
+  else if !untried a nd || wastesGpu f q nd then none
+  else
+    let work := a.runs.flatMap fun (n, times) => (s.nodes.filter (·.id == n)).flatMap fun m => times.map (· * m.speed)
+    work.min?.map (· / max 1 nd.speed)
 
 /-- The machine to use of those with room: the one where the command should take least. If it never ran, the least
 busy of the fastest. -/
 def favourite (f : Facts ι) (s : State ι) (a : Ask) (q : Spec ι) (room : List (Node ι)) : Option (Node ι) :=
   let free := ranked f s q room
-  let timed := free.filter fun nd => !(past a nd).isEmpty
+  let timed := free.filter fun nd => (expected f s a q nd).isSome
   let new := prefer (!wastesGpu f q ·) free
-  (timed.minOn? fun nd => median (past a nd)).or
+  (timed.minOn? fun nd => (expected f s a q nd).getD 0).or
     ((new.find? fun nd => new.all fun other => decide (other.speed * (100 - f.step) ≤ nd.speed * 100)).or free.head?)
 
 omit [DecidableRel (@Res.le ι)] in
@@ -441,13 +444,14 @@ structure Outlook (ι : Type) where
   endings : List (Nat × State ι)
 
 /-- The machine that should finish the job first, and how much longer the job keeps it. Of several, one with a GPU comes
-last for a job that needs none, and then the first in `s` is taken. An overdue job gets none, and takes whatever is
-free. -/
+last for a job that needs none, and then the first in `s` is taken. A command that has yet to run on some machine gets
+none, since a guess is no ground to wait. Nor does an overdue job, which takes whatever is free. -/
 def goal (f : Facts ι) (kept : Option (Nat × Nat)) (s : State ι) (ahead : List (Outlook ι)) (a : Ask) :
     Option (Goal × Nat) := do
   guard !overdue f a
   let q ← specOf s a
   let nodes := able f kept s.nodes a q
+  guard (nodes.all fun nd => !untried a nd || wastesGpu f q nd)
   let ends := nodes.filterMap fun nd => do
     let o ← ahead.find? (·.node == nd.id)
     let free ← opens f q nd o.endings

@@ -94,7 +94,7 @@ def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind ×
   | "complete" => run (.complete (← get j "job") (← get j "attempt"))
   | "fail" => run (.fail (← get j "job") (← get j "attempt"))
   | "fill" =>
-    let f := guess s (← facts s.clock (← j.getObjVal? "facts"))
+    let f ← facts s.clock (← j.getObjVal? "facts")
     let (s, goals) := fill coordinatorLease f s
     return (s, told ++ [
       ("waiting", toJson (reasons f s goals)),

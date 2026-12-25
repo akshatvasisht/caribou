@@ -66,7 +66,7 @@ def facts (asks : List Ask) (seen := [idle 1, idle 2]) (now := 1000) (going : Li
     silence := 60, leastDisk := 5, patience := 100, pause := 10, tooMany := 100, mostLost := 5
     rest := 500 }
 def placed (f : Facts (Fin 3)) (es : List (Event (Fin 3))) :=
-  (fill (fun _ => 100) (guess (after es) f) (after es)).1.alloc.reverse.map fun a => (a.spec.id, a.parts.map (·.node))
+  (fill (fun _ => 100) f (after es)).1.alloc.reverse.map fun a => (a.spec.id, a.parts.map (·.node))
 def two := [machine 1 4 0, machine 2 4 0]
 
 -- A job books what it used before, up to what one machine has. It may not take memory from one machine and
@@ -122,7 +122,6 @@ def long (j time : Nat) (who := 0) (submitted := 990) :=
 #guard placed (facts [ask 1 (only := some [])]) (two ++ [work 1 4]) = []
 /-- Why each job still waits after filling. -/
 def told (f : Facts (Fin 3)) (es : List (Event (Fin 3))) :=
-  let f := guess (after es) f
   let (s, goals) := fill (fun _ => 100) f (after es)
   reasons f s goals
 #guard told (facts [ask 1 (only := some [1]), ask 2, ask 4 (failed := [1])] (now := 109))
@@ -155,11 +154,16 @@ def rated (x y : Nat) (runs : List (Nat × List Nat)) (busy := 0) :=
 #guard rated 20 30 [(2, [10])] = [(1, [2])]
 #guard rated 20 30 [(2, [10]), (1, [9])] = [(1, [1])]
 #guard rated 20 20 [(2, [9, 10, 11])] = [(1, [1])]
+#guard rated 30 20 [(2, [10]), (1, [])] = [(1, [2])]
+-- Nor does a job wait for the only machine where its command ran, while the next one takes a free machine.
+#guard placed (facts [ask 1 0 950 (runs := [(1, [10])]), ask 2] (going := [⟨0, 0, 990, [100]⟩]))
+    (two ++ [work 0 4, .place 0 [(1, c 4 0)], work 1 4, work 2 4]) = [(0, [1]), (1, [2])]
 -- A machine with a GPU is not guessed to be faster for a job that needs none, nor is it tried first.
-def gpuIsFast (runs : List (Nat × List Nat)) :=
-  placed (facts [ask 1 (runs := runs)]) [.join ⟨1, c 4 9, .up, 30⟩, .join ⟨2, c 4 0, .up, 10⟩, work 1 1]
+def gpuIsFast (runs : List (Nat × List Nat)) (submitted := 1000) :=
+  placed (facts [ask 1 0 submitted (runs := runs)]) [.join ⟨1, c 4 9, .up, 30⟩, .join ⟨2, c 4 0, .up, 10⟩, work 1 1]
 #guard gpuIsFast [] = [(1, [2])]
 #guard gpuIsFast [(2, [10])] = [(1, [2])]
+#guard gpuIsFast [(2, [10])] (submitted := 300) = [(1, [2])]
 #guard gpuIsFast [(2, [10]), (1, [9])] = [(1, [1])]
 #guard gpuIsFast [(2, [10]), (1, [10])] = [(1, [2])]
 -- If it never ran at all, the fastest machine comes first, and the least busy of those about as fast.
@@ -299,12 +303,11 @@ def bad (jobs now : Nat) :=
 seven. What Lean allocates shows that however busy this computer is, but a search allocates nothing and is not seen. -/
 def allocated (machines submitted : Nat) : IO Nat := do
   let (ids, jobs) := ((List.range machines).map (· + 1), List.range (4 * machines))
-  let f := facts (jobs.map fun j => ask (4 * machines + j) (submitted := submitted) (runs := [(1, [100])]))
+  let f := facts (jobs.map fun j => ask (4 * machines + j) (submitted := submitted) (runs := ids.map (·, [100])))
     (ids.map idle) (going := jobs.map fun j => ⟨j, 0, 990, [100 + j]⟩)
   let s := after (ids.map (machine · 4 0) ++ jobs.map (work · 1) ++
     jobs.map (fun j => .place j [(j / 4 + 1, c 1 0)]) ++ jobs.map fun j => work (4 * machines + j) 4)
   let before ← IO.getNumHeartbeats
-  let f := guess s f
   let (s, goals) := fill (fun _ => 100) f s
   if (reasons f s goals).length != jobs.length then throw (IO.userError "every job should wait")
   return (← IO.getNumHeartbeats) - before
