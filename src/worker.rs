@@ -305,18 +305,26 @@ impl Worker {
         Ok(copies)
     }
 
-    fn free_copy(&self, project: &str) -> Res<PathBuf> {
-        let root = self.copies();
-        let mut last = None;
+    fn delete_old(&self) -> Res<()> {
         for copy in self.unused_copies_oldest_first()? {
-            let label = copy.join("project");
-            if older_than(&label, self.settings.keep_unused_copies_days, self.scale) {
+            let days = self.settings.keep_unused_copies_days;
+            if older_than(&copy.join("project"), days, self.scale) {
                 self.throw_away(Some(&copy))?;
-            } else if std::fs::read_to_string(&label).is_ok_and(|p| p == project) {
-                last = Some(copy);
             }
         }
-        let copy = match last {
+        for old in folder::entries(&self.kept())? {
+            if older_than(&old, self.settings.keep_results_days, self.scale) {
+                self.throw_away(Some(&old))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn free_copy(&self, project: &str) -> Res<PathBuf> {
+        let root = self.copies();
+        let mut copies = self.unused_copies_oldest_first()?.into_iter();
+        let label = |copy: &PathBuf| std::fs::read_to_string(copy.join("project"));
+        let copy = match copies.rfind(|copy| label(copy).is_ok_and(|p| p == project)) {
             Some(copy) => copy,
             None => (0..)
                 .map(|n| root.join(n.to_string()))
@@ -328,15 +336,8 @@ impl Worker {
         Ok(copy)
     }
 
-    fn kept(&self, (job, attempt): Attempt) -> Res<PathBuf> {
-        let root = self.dir.join("kept");
-        std::fs::create_dir_all(&root)?;
-        for old in folder::entries(&root)? {
-            if older_than(&old, self.settings.keep_results_days, self.scale) {
-                self.throw_away(Some(&old))?;
-            }
-        }
-        Ok(root.join(format!("{job}-{attempt}")))
+    fn kept(&self) -> PathBuf {
+        self.dir.join("kept")
     }
 
     fn start(&mut self, order: Order) -> Res<()> {
@@ -353,7 +354,7 @@ impl Worker {
             worker: self.name.clone(),
             copy: copy.clone(),
             trash: self.trash(),
-            kept: self.kept(attempt)?,
+            kept: self.kept().join(format!("{}-{}", attempt.0, attempt.1)),
         };
         let errand = serde_json::to_string(&errand)?;
         std::fs::write(self.file(attempt, "order"), errand)?;
@@ -687,6 +688,7 @@ impl Worker {
                 ram_for_jobs_mb: memory_mb("MemAvailable:")? + jobs.sum::<u64>() / MB,
                 disk_free_mb: free,
             });
+            self.delete_old()?;
             if free < self.settings.disk_reserve_mb
                 && let Some(copy) = self.unused_copies_oldest_first()?.first()
             {
@@ -852,6 +854,7 @@ pub fn run(settings: &Settings, name: Option<String>) -> Res<()> {
     folder::make_private(&dir)?;
     std::fs::create_dir_all(dir.join("copies"))?;
     std::fs::create_dir_all(dir.join("attempts"))?;
+    std::fs::create_dir_all(dir.join("kept"))?;
     let settings = keep_settings(settings, &dir)?;
     let owner = first_look(&settings, name)?;
     let mut worker = Worker::new(settings, name)?;

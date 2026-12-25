@@ -1700,19 +1700,16 @@ fn a_lost_job_continues_from_the_progress_it_saved() {
 
 #[test]
 fn a_result_that_is_too_large_stays_where_it_was_made() {
-    let pool = Pool::coordinator(&[json!({})], 30);
-    pool.set("keep_results_days", 0.into());
-    pool.worker(0);
+    let pool = Pool::start();
     let folder = pool.project();
-    let kept = || {
-        let make = "head -c 2000000 /dev/zero > made";
-        let (code, shown, _) = pool.run_script(&folder, "made", make);
-        assert!(code == 125 && !folder.join("made").exists(), "{shown}");
-        PathBuf::from(shown.trim().rsplit(' ').next().unwrap()).join("made")
-    };
-    let first = kept();
-    assert_eq!(first.metadata().unwrap().len(), 2000000);
-    assert!(kept().exists() && !first.exists());
+    let make = "head -c 2000000 /dev/zero > made";
+    let (code, shown, _) = pool.run_script(&folder, "made", make);
+    assert!(code == 125 && !folder.join("made").exists(), "{shown}");
+    let kept = Path::new(shown.trim().rsplit(' ').next().unwrap());
+    assert_eq!(kept.join("made").metadata().unwrap().len(), 2000000);
+    let old = ["-d", "31 days ago", kept.to_str().unwrap()];
+    result(Command::new("touch").args(old));
+    pool.wait("deleted", |_| !kept.exists());
 }
 
 #[test]
@@ -1764,8 +1761,10 @@ fn unused_copies_and_sent_code_are_deleted() {
     pool.set("keep_results_days", 0.into());
     pool.worker(0);
     let folder = pool.project();
-    pool.prints(&folder, "touch cache", "");
-    pool.prints(&folder, "test ! -e cache", "");
+    pool.prints(&folder, "true", "");
+    pool.wait("deleted", |p| {
+        std::fs::read_dir(p.kept(0, "copies")).unwrap().count() == 0
+    });
     let store = pool.dir.join("data/code.git");
     let kept = |pool: &mut Pool| {
         sleep(1000);
@@ -1786,6 +1785,49 @@ fn unused_copies_and_sent_code_are_deleted() {
     let mut attach = pool.command(&["attach", &ended.to_string()]);
     let (code, _, said) = result(attach.current_dir(&folder));
     assert_eq!(code, 0, "{said}");
+}
+
+/// Git deletes only what is many files, so a few large ones would stay for good.
+#[test]
+fn results_do_not_stay_in_git() {
+    let mut pool = Pool::coordinator(&[json!({})], 30);
+    pool.set("keep_results_days", 0.into());
+    pool.worker(0);
+    let folder = pool.project();
+    assert_eq!(pool.run_script(&folder, "made", "date +%N > made").0, 0);
+    let made = folder.join("made");
+    let name = |file: &Path| git(&folder, &["hash-object", file.to_str().unwrap()]);
+    let has = |place: &Path, name: &str| {
+        let mut look = Command::new("git");
+        look.arg("-C")
+            .arg(place)
+            .args(["cat-file", "-e", name.trim()]);
+        result(&mut look).0 == 0
+    };
+    let copy = pool.kept(0, "copies/0/code");
+    assert_eq!(
+        [&folder, &copy].map(|place| has(place, &name(&made))),
+        [false, true]
+    );
+    let mut left = std::fs::read_dir(folder.join(".git")).unwrap().flatten();
+    assert!(!left.any(|e| e.file_name().to_str().unwrap().contains("caribou")));
+
+    let store = pool.dir.join("data/code.git");
+    let first = name(&made);
+    let old = "-type f -exec touch -d 2days-ago {} +";
+    for place in [&store, &copy.join(".git")] {
+        let mut find = Command::new("find");
+        result(find.arg(place.join("objects")).args(old.split(' ')));
+    }
+    assert_eq!(pool.run_script(&folder, "made", "date +%N > made").0, 0);
+    assert_eq!(
+        [&first, &name(&made)].map(|name| has(&copy, name)),
+        [false, true]
+    );
+    sleep(1000);
+    pool.restart_with(json!({}));
+    pool.wait("deleted", |_| !has(&store, &first));
+    assert!(has(&store, &name(&made)), "it may still be arriving");
 }
 
 #[test]

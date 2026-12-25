@@ -1139,14 +1139,16 @@ pub fn run(settings: &Settings) -> Res<()> {
         still_alive()?;
         if cleaned.is_none_or(|t| t.elapsed() > Duration::from_millis(DAY_MS)) {
             survive("old history not deleted", coordinator.forget_old_history())?;
-            if !coordinator.disk_full {
-                let data = coordinator.data.clone();
-                std::thread::spawn(move || {
-                    if let Err(e) = database::back_up(&data) {
-                        println!("the database was not backed up: {e}");
-                    }
-                });
-            }
+            let (data, store) = (coordinator.data.clone(), coordinator.store.clone());
+            let full = coordinator.disk_full;
+            std::thread::spawn(move || {
+                if !full && let Err(e) = database::back_up(&data) {
+                    println!("the database was not backed up: {e}");
+                }
+                if let Err(e) = code::delete_unneeded(&store) {
+                    println!("unneeded code and results not deleted: {e}");
+                }
+            });
             cleaned = Some(Instant::now());
         }
         if ticked.elapsed() >= beat {

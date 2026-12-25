@@ -34,6 +34,8 @@ struct Script {
 struct Git<'a> {
     folder: &'a Path,
     index: Option<&'a Path>,
+    /// Takes what arrives in place of the project, whose Git would keep it.
+    apart: Option<&'a Path>,
     borrowed: &'a str,
     options: Vec<String>,
 }
@@ -53,6 +55,9 @@ impl Git<'_> {
         }
         if let Some(index) = self.index {
             command.env("GIT_INDEX_FILE", index);
+        }
+        if let Some(apart) = self.apart {
+            command.env("GIT_OBJECT_DIRECTORY", apart);
         }
         if !self.borrowed.is_empty() {
             command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", self.borrowed);
@@ -152,9 +157,22 @@ fn at(folder: &Path) -> Git<'_> {
     Git {
         folder,
         index: None,
+        apart: None,
         borrowed: "",
         options: Vec::new(),
     }
+}
+
+fn objects(folder: &Path) -> Res<String> {
+    let args = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "objects",
+    ];
+    let path = at(folder).run(&args)?;
+    let quoted = path.replace('\\', r"\\").replace('"', "\\\"");
+    Ok(format!("\"{quoted}\""))
 }
 
 /// The main Git folder, which every worktree of a project shares.
@@ -263,8 +281,7 @@ fn whole(top: &Path, ignored: &[&str]) -> Res<(String, String)> {
     let _ = std::fs::remove_file(&copy);
     let _ = std::fs::remove_file(&list);
     let (tree, mut objects) = tree?;
-    let quoted = place("objects")?.replace('\\', r"\\").replace('"', "\\\"");
-    objects.push(format!("\"{quoted}\""));
+    objects.push(self::objects(top)?);
     Ok((tree, objects.join(":")))
 }
 
@@ -457,6 +474,7 @@ pub fn send_results(settings: &Settings, folder: &Path, paths: &[&str]) -> Res<S
     let tree = git.run(&["write-tree"])?;
     let commit = git.run(&["commit-tree", &tree, "-m", "caribou"])?;
     git.send(settings, &commit, "results")?;
+    let _ = delete_unneeded(folder);
     Ok(commit)
 }
 
@@ -541,8 +559,12 @@ pub fn bring_back<'a>(
         "caribou-results",
     ];
     let index = PathBuf::from(format!("{}-{}", at(top).run(&args)?, std::process::id()));
+    let apart = index.with_extension("objects");
+    std::fs::create_dir_all(&apart)?;
     let git = Git {
         index: Some(&index),
+        apart: Some(&apart),
+        borrowed: &objects(top)?,
         ..at(top)
     };
     git.fetch(settings, commit, "results")?;
@@ -573,6 +595,7 @@ pub fn bring_back<'a>(
             git.run(&restore)
         });
     let _ = std::fs::remove_file(&index);
+    folder::delete(&apart)?;
     done?;
     Ok(there)
 }
@@ -611,6 +634,12 @@ pub fn forget(store: &Path, names: &[String]) -> Res<()> {
         return Err(format!("git update-ref: {}", said.trim()).into());
     }
     Ok(told?)
+}
+
+/// Git itself does so only once there are many, however large they are. What is new may still be arriving.
+pub fn delete_unneeded(folder: &Path) -> Res<()> {
+    let args = ["prune", "--expire=1.day.ago"];
+    at(folder).run(&args).map(drop)
 }
 
 fn pump(mut from: impl Read, mut to: impl Write) {
