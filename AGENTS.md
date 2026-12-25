@@ -11,6 +11,8 @@ Priorities in order: recovery, a simple command, starting fast, correct placemen
 - Build and test only. Do not push, deploy, rent, or spend without the owner's approval.
 - Do not build renting, splitting one model across machines, or moving a running job until the owner asks.
 - Challenge every new flag, setting, file and dependency.
+- Caribou does what needs a view of all machines, and looks after its own data. Leave out what the command or another
+  tool can do, such as sandboxing, trying a failed command again, or alerts.
 - T3 Code owns conversations and their code. Caribou owns jobs: a command and its booked resources, not what is
   inside. Repos reach machines by Git, never by syncing folders. Setting up a machine belongs to a separate repo.
 
