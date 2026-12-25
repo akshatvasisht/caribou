@@ -1895,6 +1895,19 @@ fn a_fetch_from_the_store_is_told_only_what_it_asks_for() {
 }
 
 #[test]
+fn no_two_edits_of_a_file_are_written_in_the_same_second() {
+    let pool = Pool::start();
+    let folder = pool.project();
+    let written = |edit: &str| {
+        write(folder.join("part/file"), edit);
+        pool.run_in(&folder, &["--", "stat", "-c", "%Y", "part/file"])
+            .1
+    };
+    let seconds = ["1", "2", "3", "4"].map(written);
+    assert!(seconds.windows(2).all(|two| two[0] < two[1]), "{seconds:?}");
+}
+
+#[test]
 fn results_hold_nothing_from_an_earlier_job() {
     let pool = Pool::start();
     let folder = pool.project();

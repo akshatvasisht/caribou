@@ -11,6 +11,7 @@ use std::net::{Shutdown, TcpStream};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// Enough that a link losing half of everything does not cost a finished job its results.
 const TRIES: usize = 12;
@@ -19,6 +20,10 @@ const SUBMODULE: &str = "160000 ";
 
 /// Git offers this many commits in its first message, which is often the last.
 const OFFERED: i32 = 16;
+
+/// Python takes a compiled file for current while its source has the same size and was written in the same second.
+/// The time given to a file is that of the system's last tick, up to 10 ms ago.
+const SAME_TIME: Duration = Duration::from_millis(1010);
 
 /// T3 Code decides what `t3.json` looks like.
 #[derive(Deserialize)]
@@ -446,6 +451,11 @@ pub fn check_out(settings: &Settings, folder: &Path, source: &Source) -> Res<()>
     let from = wire::fingerprint(&source.top.display().to_string()).rem_euclid(OFFERED);
     git.run(&["update-ref", &format!("refs/caribou/{from:x}"), commit])?;
     let git = without_filters(&git);
+    let last = std::fs::metadata(folder.join(".git/index")).and_then(|index| index.modified());
+    let since = last.map_or(SAME_TIME, |at| at.elapsed().unwrap_or_default());
+    if since < SAME_TIME && git.run(&["diff", "--quiet", commit]).is_err() {
+        std::thread::sleep(SAME_TIME - since);
+    }
     git.run(&["checkout", "--quiet", "--force", "-B", "caribou", commit])?;
     git.run(&["clean", "-ffd", "--quiet"])?;
     if !source.out.is_empty() {
