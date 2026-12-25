@@ -1553,6 +1553,20 @@ fn a_mistake_in_the_arguments_is_named_and_sends_nothing() {
 }
 
 #[test]
+fn a_wrong_job_number_does_not_stop_the_others_from_being_cancelled() {
+    let pool = Pool::coordinator(&[], 1);
+    let job = pool.submit(&["--", "true"]);
+    let waits = pool.status(job);
+    assert!(waits.contains("no machine has joined"), "{waits}");
+    let (code, _, said) = result(&mut pool.command(&["cancel", "999", &job.to_string()]));
+    assert!(
+        code == 125 && said.contains("job 999: no such job"),
+        "{said}"
+    );
+    pool.wait_for(job, "cancelled");
+}
+
+#[test]
 fn a_failed_setup_is_reported_and_tried_again() {
     let pool = Pool::start();
     let folder = pool.project();

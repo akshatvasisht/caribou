@@ -403,9 +403,14 @@ fn obey(what: Do) -> Res<i32> {
         Do::Attach { job } => return attach(settings, job, &mut Brought::new()),
         Do::Status { job, json } => status(settings, job, json)?,
         Do::Cancel { jobs } => {
+            let mut code = 0;
             for job in jobs {
-                cancel(settings, job)?;
+                if let Err(e) = cancel(settings, job) {
+                    eprintln!("caribou: job {job}: {e}");
+                    code = NOT_THE_COMMAND;
+                }
             }
+            return Ok(code);
         }
         Do::Drain { machine } => drain(settings, machine)?,
         Do::Undrain { machine } => {
