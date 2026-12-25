@@ -794,29 +794,11 @@ fn a_job_starts_while_a_large_output_is_still_being_sent() {
 }
 
 #[test]
-fn finished_jobs_do_not_slow_requests() {
-    let mut pool = Pool::coordinator(&[], 30);
-    let quickest = |pool: &Pool| {
-        let time = |_| {
-            let begun = Instant::now();
-            pool.submit(&["--", "true"]);
-            begun.elapsed()
-        };
-        (0..5).map(time).min().unwrap()
-    };
-    let before = quickest(&pool);
-    pool.kill_coordinator();
-    let many = "WITH RECURSIVE n(i) AS (SELECT 1000 UNION ALL SELECT i + 1 FROM n WHERE i < 300000)
-        INSERT INTO jobs (id, request, submitter, project, command, submitted, outcome, closed)
-        SELECT i, 'old' || i, (SELECT submitter FROM jobs), 'p', '[\"true\"]', i, 'completed', i FROM n";
-    pool.db().execute_batch(many).unwrap();
-    pool.restart_with(json!({}));
-    let after = quickest(&pool);
-    let allowed = before * 3 + Duration::from_millis(20);
-    assert!(after < allowed, "{before:?} then {after:?}");
-
+fn no_query_reads_every_finished_job() {
+    let pool = Pool::coordinator(&[], 1);
+    let small = ["state", "nodes", "events", "json_each", "CONSTANT"];
     let (db, source) = (pool.db(), include_str!("../src/coordinator.rs"));
-    let kinds = ["SELECT ", "UPDATE ", "DELETE "];
+    let kinds = ["SELECT ", "UPDATE ", "DELETE ", "INSERT ", "WITH "];
     let queries = source
         .split('"')
         .filter(|text| kinds.iter().any(|k| text.starts_with(k)));
@@ -825,9 +807,12 @@ fn finished_jobs_do_not_slow_requests() {
         let mut steps = plan.raw_query();
         while let Some(step) = steps.next().unwrap() {
             let step: String = step.get("detail").unwrap();
-            let all = ["SCAN jobs", "SCAN attempts"]
-                .iter()
-                .any(|s| step.starts_with(s));
+            let mut words = step.split(' ');
+            let [how, table] = [(); 2].map(|()| words.next().unwrap_or(""));
+            let first = words.find_map(|word| word.strip_prefix('('));
+            let range = first.is_some_and(|by| by.contains(['<', '>']));
+            let all = how == "SCAN" && !table.starts_with('(') && !small.contains(&table)
+                || how == "SEARCH" && range && !query.contains(" LIMIT ");
             assert!(!all, "{step}, in {query}");
         }
     }
