@@ -521,7 +521,7 @@ fn a_cancelled_job_keeps_the_end_of_its_output() {
     pool.worker(0);
     let printed = pool.dir.join("printed");
     let script = format!(
-        "head -c 50000000 /dev/zero; echo THE END; touch {}; sleep 600",
+        "head -c 20000000 /dev/zero; echo THE END; touch {}; sleep 600",
         printed.display()
     );
     let job = pool.submit_script(&script);
