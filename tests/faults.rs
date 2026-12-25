@@ -684,16 +684,18 @@ fn a_machine_deletes_unused_copies_when_its_disk_is_nearly_full() {
 fn a_machine_fetches_only_what_changed() {
     let pool = Pool::start();
     let folder = pool.project();
+    let other = pool.dir.join("other");
+    git(&folder, &["worktree", "add", other.to_str().unwrap()]);
     (0..200).for_each(|n| write(folder.join(format!("part/{n}")), &n.to_string()));
-    let fetched = || {
-        pool.prints(&folder, "true", "");
+    let fetched = |folder: &Path| {
+        pool.prints(folder, "true", "");
         let counts = git(&pool.kept(0, "copies/0/code"), &["count-objects", "-v"]);
         let packed = counts.lines().find_map(|l| l.strip_prefix("in-pack: "));
         packed.unwrap().parse::<u32>().unwrap()
     };
-    let first = fetched();
+    let first = fetched(&folder);
     write(folder.join("part/file"), "newer\n");
-    assert!(first > 200 && fetched() == first);
+    assert!(first > 200 && fetched(&other) == first && fetched(&folder) == first);
 }
 
 #[test]

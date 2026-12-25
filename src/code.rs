@@ -17,6 +17,9 @@ const TRIES: usize = 12;
 
 const SUBMODULE: &str = "160000 ";
 
+/// Git offers this many commits in its first message, which is often the last.
+const OFFERED: i32 = 16;
+
 /// T3 Code decides what `t3.json` looks like.
 #[derive(Deserialize)]
 struct Project {
@@ -427,8 +430,9 @@ fn delete_locks(repository: &Path) -> Res<()> {
 }
 
 /// Files that Git ignores stay, as they hold packages and build caches. Those where the results go do not, or
-/// an earlier job's results would come back with this one's. Git fetches again what no branch leads to. A
-/// clean-up in the background would be stopped with the job, and leave more behind each time.
+/// an earlier job's results would come back with this one's. Git fetches again what no ref leads to, so most
+/// worktrees have one of their own. A clean-up in the background would be stopped with the job, and leave more behind
+/// each time.
 pub fn check_out(settings: &Settings, folder: &Path, source: &Source) -> Res<()> {
     let commit = &source.commit;
     std::fs::create_dir_all(folder)?;
@@ -437,6 +441,8 @@ pub fn check_out(settings: &Settings, folder: &Path, source: &Source) -> Res<()>
     git.run(&["init", "--quiet"])?;
     git.run(&["config", "gc.autoDetach", "false"])?;
     git.fetch(settings, commit, "code")?;
+    let from = wire::fingerprint(&source.top.display().to_string()).rem_euclid(OFFERED);
+    git.run(&["update-ref", &format!("refs/caribou/{from:x}"), commit])?;
     let git = without_filters(&git);
     git.run(&["checkout", "--quiet", "--force", "-B", "caribou", commit])?;
     git.run(&["clean", "-ffd", "--quiet"])?;
