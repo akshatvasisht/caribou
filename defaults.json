@@ -12,7 +12,6 @@
   "give_up_after_lost_machines": 10,
   "first_retry_after_seconds": 60,
   "avoid_bad_machine_minutes": 10,
-  "avoid_after_missed_heartbeats": 4,
   "keep_machine_clear_after_minutes": 120,
   "equal_load_within_percent": 10,
   "largest_clock_error_seconds": 60,

@@ -121,7 +121,6 @@ pub struct Facts {
     pub trouble: Vec<(i64, (i64, i64))>,
     pub now: u64,
     pub step: u64,
-    pub silence: u64,
     pub least_disk: u64,
     pub patience: u64,
     pub pause: u64,

@@ -362,7 +362,6 @@ impl Coordinator {
             trouble: self.machines_in_trouble()?,
             now: self.clock()?,
             step: settings.equal_load_within_percent.get(),
-            silence: settings.avoid_after_missed_heartbeats.get() * self.config.heartbeat,
             least_disk: settings.disk_reserve_mb,
             patience: settings.keep_machine_clear_after_minutes * MINUTE_MS,
             pause: settings.first_retry_after_seconds * SECOND_MS,

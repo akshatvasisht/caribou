@@ -58,8 +58,8 @@ instance : FromJson (State Kind) := ⟨fun j => do
 instance : FromJson (Facts Kind) := ⟨fun j => do
   return {
     asks := ← get j "asks", going := ← get j "going", seen := ← get j "seen"
-    trouble := ← get j "trouble", cores := Config.cores, gpu := Config.vram, ram := Config.ram
-    now := ← get j "now", step := ← get j "step", silence := ← get j "silence", leastDisk := ← get j "leastDisk", patience := ← get j "patience"
+    trouble := ← get j "trouble", cores := Config.cores, gpu := Config.vram, ram := Config.ram, silence := workerLease 0
+    now := ← get j "now", step := ← get j "step", leastDisk := ← get j "leastDisk", patience := ← get j "patience"
     pause := ← get j "pause", tooMany := ← get j "tooMany", mostLost := ← get j "mostLost"
     rest := ← get j "rest" }⟩
 
