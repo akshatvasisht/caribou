@@ -238,19 +238,17 @@ impl Coordinator {
             params![serde_json::to_string(&next)?, tx.last_insert_rowid()],
         )?;
         let (outcome, _) = how_it_ended(event);
+        let result = match event {
+            Event::End(Ended {
+                outcome: Outcome::Complete(report),
+                ..
+            }) => report.result.as_ref(),
+            _ => None,
+        };
         for id in &decision.closed {
             tx.execute(
-                "UPDATE jobs SET closed = ?2, outcome = ?3 WHERE id = ?1",
-                params![id, now as i64, outcome],
-            )?;
-        }
-        if let Event::End(ended) = event
-            && let Outcome::Complete(report) = &ended.outcome
-            && decision.closed.contains(&ended.job)
-        {
-            tx.execute(
-                "UPDATE jobs SET result = ?2 WHERE id = ?1",
-                params![ended.job, report.result],
+                "UPDATE jobs SET closed = ?2, outcome = ?3, result = ?4 WHERE id = ?1",
+                params![id, now as i64, outcome, result],
             )?;
         }
         let still: HashSet<Attempt> = next.alloc.iter().map(Alloc::attempt).collect();
@@ -313,11 +311,6 @@ impl Coordinator {
             }
         }
         Ok(notes)
-    }
-
-    fn tick(&mut self) -> Res<()> {
-        self.look_at_disk();
-        self.settle()
     }
 
     fn facts(&self) -> Res<Facts> {
@@ -502,7 +495,7 @@ impl Coordinator {
         if let Some(node) = self.node(worker)?
             && self.paths.insert(node, paths.clone()).as_ref() != Some(paths)
         {
-            self.settle()?;
+            self.unsettled = true;
         }
         Ok(())
     }
@@ -1139,8 +1132,12 @@ pub fn run(settings: &Settings) -> Res<()> {
             cleaned = Some(Instant::now());
         }
         if ticked.elapsed() >= beat {
-            survive("missed a beat", coordinator.tick())?;
+            coordinator.look_at_disk();
+            coordinator.unsettled = true;
             ticked = Instant::now();
+        }
+        if coordinator.unsettled {
+            coordinator.settle()?;
         }
         let mut wait = beat.saturating_sub(ticked.elapsed());
         for one in std::mem::take(&mut held) {
@@ -1171,9 +1168,6 @@ pub fn run(settings: &Settings) -> Res<()> {
             } else {
                 let _ = reply.send(answer(coordinator.handle(request))?);
             }
-        }
-        if coordinator.unsettled {
-            coordinator.settle()?;
         }
     }
 }
