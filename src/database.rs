@@ -19,7 +19,6 @@ const SCHEMA: &str = "
     cpu_ms INTEGER, peak_mb INTEGER, PRIMARY KEY (job, attempt)) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS attempts_there ON attempts (machine, ended);
   CREATE INDEX IF NOT EXISTS attempts_how ON attempts (machine, how, ended);
-  CREATE INDEX IF NOT EXISTS jobs_open ON jobs (id) WHERE closed IS NULL;
   CREATE INDEX IF NOT EXISTS jobs_owed ON jobs (result) WHERE result IS NOT NULL AND delivered = 0;
   CREATE INDEX IF NOT EXISTS jobs_owed_code ON jobs (source ->> 'commit')
     WHERE result IS NOT NULL AND delivered = 0;
