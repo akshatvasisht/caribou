@@ -721,9 +721,8 @@ impl Worker {
     fn follow(&mut self, assigned: Assigned) -> Res<()> {
         let orders = assigned.jobs.into_iter();
         let wanted: HashMap<Attempt, Order> = orders.map(|o| ((o.job, o.attempt), o)).collect();
-        for (attempt, _) in self.stop(|a, _| !wanted.contains_key(a))? {
-            let _ = self.send_rest_of_output(attempt);
-            self.forget_output(attempt);
+        for (attempt, outcome) in self.stop(|a, _| !wanted.contains_key(a))? {
+            self.report(attempt, outcome.unwrap_or_else(Outcome::lost));
         }
         let listed = std::mem::take(&mut self.ready);
         for (attempt, order) in wanted {

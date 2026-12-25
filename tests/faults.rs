@@ -501,6 +501,27 @@ fn assert_history_gives_saved_state(pool: &Pool) {
 }
 
 #[test]
+fn a_cancelled_job_keeps_the_end_of_its_output() {
+    let pool = Pool::coordinator(&[json!({})], 30);
+    pool.set("largest_transfer_mb", json!(100));
+    pool.worker(0);
+    let printed = pool.dir.join("printed");
+    let script = format!(
+        "head -c 50000000 /dev/zero; echo THE END; touch {}; sleep 600",
+        printed.display()
+    );
+    let job = pool.submit_script(&script);
+    pool.wait("printed", |_| printed.exists());
+    pool.cancel(job);
+    let log = pool.kept(0, &format!("attempts/{job}-0.log"));
+    pool.wait("sent", |_| !log.exists());
+    let stored = std::fs::read(pool.output(job)).unwrap();
+    assert!(stored.ends_with(b"THE END\n"), "{} bytes", stored.len());
+    assert!(pool.status(job).contains("cancelled"));
+    assert_eq!(pool.query::<i64>("SELECT count(*) FROM attempts"), 1);
+}
+
+#[test]
 fn cancel_stops_the_whole_job() {
     let pool = Pool::start();
     let script = "trap '' TERM; setsid sleep 600 & sleep 600";
