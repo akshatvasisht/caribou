@@ -282,8 +282,13 @@ fn write_tree(
     } else {
         git.bytes(&["ls-files", "-z", "--", ":(exclude,attr:!filter)"])?
     };
+    let here = |path: &&[u8]| {
+        let found = top.join(OsStr::from_bytes(path)).symlink_metadata();
+        found.is_ok_and(|found| !found.is_dir())
+    };
+    let filtered: Vec<&[u8]> = filtered.split(|b| *b == 0).filter(here).collect();
     if !filtered.is_empty() {
-        std::fs::write(list, filtered)?;
+        std::fs::write(list, filtered.join(&0))?;
         let from = format!("--pathspec-from-file={}", list.display());
         let args = ["--literal-pathspecs", "add", "--renormalize"];
         git.run(&[&off[..], &args[..], &[&from, "--pathspec-file-nul"]].concat())?;

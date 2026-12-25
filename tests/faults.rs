@@ -1006,6 +1006,11 @@ fn ordinary_projects_of_every_shape_arrive() {
     pool.prints(&shallow, "cat lib/part/file", "newer\n");
     assert!(!abandoned.exists());
 
+    git(&folder, &["checkout", "--", "secret"]);
+    git(&folder, &["sparse-checkout", "set", "--no-cone", "/part/"]);
+    assert!(!folder.join("secret").exists());
+    pool.prints(&folder.join("part"), "cat file", "new\n");
+
     assert_eq!(result(pool.command(&["status"]).arg(odd)).0, 125);
 }
 
