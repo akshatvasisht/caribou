@@ -953,12 +953,12 @@ impl Coordinator {
     }
 
     fn forget_old_history(&self) -> Res<()> {
-        let cutoff =
-            wire::now_ms(self.scale).saturating_sub(self.settings.keep_results_days * DAY_MS);
+        let now = wire::now_ms(self.scale);
         self.db.execute(
             "DELETE FROM events WHERE now < ?1 AND json_extract(event, '$.type') IN ('renew', 'fill')",
-            [cutoff as i64],
+            [now.saturating_sub(DAY_MS) as i64],
         )?;
+        let cutoff = now.saturating_sub(self.settings.keep_results_days * DAY_MS);
         for (job, _, path) in self.outputs()? {
             still_alive()?;
             let old = "SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ?1 AND closed < ?2)";
