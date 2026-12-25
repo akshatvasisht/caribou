@@ -119,6 +119,7 @@ pub struct Facts {
     pub asks: Vec<Waiting>,
     pub going: Vec<Going>,
     pub seen: Vec<Seen>,
+    pub drained: Vec<i64>,
     pub trouble: Vec<(i64, (i64, i64))>,
     pub step: u64,
     pub least_disk: u64,
@@ -190,6 +191,7 @@ pub struct Told {
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Shut {
+    Drained,
     Owner,
     Silent,
     Memory,

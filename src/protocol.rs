@@ -41,6 +41,7 @@ requests! {
     Follow => Option<Followed>,
     Delivered => Done,
     Forget => Done,
+    Drain => Done,
     Join => Joined,
     News => Heard,
     Renew => InPool<Assigned>,
@@ -66,6 +67,7 @@ impl Request {
             | Request::Follow(_)
             | Request::Delivered(_)
             | Request::Forget(_)
+            | Request::Drain(_)
             | Request::Load(_)
             | Request::Git(_) => None,
         }
@@ -145,6 +147,12 @@ pub struct Cancelled {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Forget {
     pub machine: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Drain {
+    pub machine: String,
+    pub on: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

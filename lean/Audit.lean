@@ -61,8 +61,8 @@ def ask (j : Nat) (who := 0) (submitted := 1000) (only : Option (List Nat) := no
 def of (who : List Nat) : List Going := who.map (⟨99, ·, 0, []⟩)
 def idle (n : Nat) : Seen := ⟨n, 0, 0, none, none⟩
 def facts (asks : List Ask) (seen := [idle 1, idle 2]) (now := 1000) (going : List Going := [])
-    (trouble : List (Nat × Nat × Nat) := []) : Facts (Fin 3) :=
-  { asks, going, seen, trouble, cores := 0, gpu := 1, ram := 2, now, step := 10
+    (trouble : List (Nat × Nat × Nat) := []) (drained : List Nat := []) : Facts (Fin 3) :=
+  { asks, going, seen, trouble, drained, cores := 0, gpu := 1, ram := 2, now, step := 10
     silence := 60, leastDisk := 5, patience := 100, pause := 10, tooMany := 100, mostLost := 5
     rest := 500 }
 def placed (f : Facts (Fin 3)) (es : List (Event (Fin 3))) :=
@@ -139,6 +139,10 @@ def big (n : Nat) (mode := Mode.up) : Event (Fin 3) := .join ⟨n, uses 4 64, mo
     [big 1, big 2, big 3, big 4 .ownerBusy, .join ⟨5, uses 4 7, .up, 1⟩, eight 1]
     = [(1, .shut [(4, .owner), (3, .memory), (2, .disk), (1, .silent)])]
 #guard told (facts [ask 1, ask 2] [⟨1, 61, 0, none, none⟩, idle 2]) (two ++ [work 1 4, work 2 1]) = [(2, .room)]
+-- A drained machine keeps the job it has and gets no other, nor is it promised to one.
+#guard told (facts [ask 1 (submitted := 300)] (drained := [1])) [big 1 .ownerBusy, eight 1] = [(1, .shut [(1, .drained)])]
+#guard placed (facts [ask 1, ask 2] (drained := [1])) [big 1, big 2, eight 0, .place 0 [(1, uses 1 8)], eight 1, eight 2]
+    = [(0, [1]), (1, [2]), (2, [2])]
 -- Just enough is enough.
 #guard placed (facts [ask 1] [⟨1, 0, 0, some 8, some 5⟩]) [big 1, eight 1] = [(1, [1])]
 -- Past runs decide, even for an overdue job, which has no plan.

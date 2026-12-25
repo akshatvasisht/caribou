@@ -57,14 +57,14 @@ instance : FromJson (State Kind) := ⟨fun j => do
 
 def facts (now : Nat) (j : Json) : Except String (Facts Kind) := do
   return {
-    asks := ← get j "asks", going := ← get j "going", seen := ← get j "seen"
+    asks := ← get j "asks", going := ← get j "going", seen := ← get j "seen", drained := ← get j "drained"
     trouble := ← get j "trouble", cores := Config.cores, gpu := Config.vram, ram := Config.ram, silence := workerLease 0
     now, step := ← get j "step", leastDisk := ← get j "leastDisk", patience := ← get j "patience"
     pause := ← get j "pause", tooMany := ← get j "tooMany", mostLost := ← get j "mostLost"
     rest := ← get j "rest" }
 
 instance : ToJson Shut := ⟨fun
-  | .owner => "owner" | .silent => "silent" | .memory => "memory" | .disk => "disk"⟩
+  | .drained => "drained" | .owner => "owner" | .silent => "silent" | .memory => "memory" | .disk => "disk"⟩
 instance : ToJson Why := ⟨fun
   | .tooBig => "tooBig" | .pausing => "pausing" | .room => "room"
   | .shut nodes => .mkObj [("shut", toJson nodes)]

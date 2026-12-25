@@ -1907,6 +1907,45 @@ fn a_job_can_name_its_machine() {
 }
 
 #[test]
+fn a_drained_machine_ends_its_job_and_gets_no_other_until_it_is_told() {
+    let mut pool = Pool::coordinator(&[], 1);
+    pool.pretend(0, 4);
+    let name = pool.name(0);
+    let first = pool.submit(&["--", "true"]);
+    assert_eq!(pool.placed(first), Some(0));
+    let drain = |pool: &Pool| {
+        let mut waits = pool.command(&["drain", &name]);
+        let waits = waits.stderr(Stdio::null()).stdout(Stdio::null()).spawn();
+        pool.wait("drain", |p| p.is(0, "draining"));
+        waits.unwrap()
+    };
+    let mut waits = drain(&pool);
+    let next = pool.submit(&["--", "true"]);
+    let why = format!("waiting: {name} is drained");
+    pool.wait_for(next, &why);
+
+    pool.restart_with(json!({}));
+    pool.beat(0, json!([[first, 0]]));
+    pool.wait_for(next, &why);
+    assert!(waits.try_wait().unwrap().is_none(), "a job is still there");
+    pool.finish(0, first, 0, 1);
+    assert_eq!(waits.wait().unwrap().code(), Some(0));
+
+    let capacity = json!({"cores": 4, "ram_mb": 8000, "local": 4});
+    let join = json!({"joins": 1, "mode": "up", "capacity": capacity, "speed": 1});
+    pool.tell("join", 0, join);
+    pool.wait_for(next, &why);
+    assert!(pool.is(0, "drained"));
+    assert!(pool.run(&["undrain", &name]).0);
+    pool.wait("a job", |p| p.placed(next) == Some(0));
+
+    let mut waits = drain(&pool);
+    assert!(pool.run(&["undrain", &name]).0);
+    assert_eq!(waits.wait().unwrap().code(), Some(125), "it has a job");
+    assert!(!pool.run(&["drain", "nowhere"]).0);
+}
+
+#[test]
 fn a_job_is_sent_what_it_reads_or_waits_for_a_machine_that_has_it() {
     let pool = Pool::start();
     let folder = pool.project();

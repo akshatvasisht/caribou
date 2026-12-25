@@ -8,7 +8,7 @@ use crate::kernel::{
 use crate::machine;
 use crate::progress::Shelf;
 use crate::protocol::{
-    Amounts, Assigned, Attempt, Cancel, Cancelled, Config, Delivered, Done, Ended, Follow,
+    Amounts, Assigned, Attempt, Cancel, Cancelled, Config, Delivered, Done, Drain, Ended, Follow,
     Followed, Forget, Git, Heard, InPool, Job, Join, Joined, Machine, Measured, Mode, News, Order,
     Outcome, Output, PastAttempt, Renew, Report, Request, Save, Shown, Status, Stored, Submit,
     Submitted, Usage, fill_in,
@@ -347,6 +347,7 @@ impl Coordinator {
             asks,
             going,
             seen: seen.collect(),
+            drained: self.drained()?,
             trouble: self.machines_in_trouble()?,
             step: settings.equal_load_or_speed_within_percent.get(),
             least_disk: settings.disk_reserve_mb,
@@ -493,6 +494,21 @@ impl Coordinator {
         Ok(self.db.query_row(id, [name], |r| r.get(0)).optional()?)
     }
 
+    fn known(&self, name: &str) -> Res<i64> {
+        if let Some(id) = self.node(name)? {
+            return Ok(id);
+        }
+        let known = "SELECT coalesce(group_concat(name, ', '), 'none') FROM (SELECT name FROM nodes ORDER BY name)";
+        let known: String = self.db.query_row(known, [], |r| r.get(0))?;
+        Err(format!("no machine is called {name:?}; there is {known}").into())
+    }
+
+    fn drained(&self) -> Res<Vec<i64>> {
+        let mut query = self.db.prepare("SELECT id FROM nodes WHERE drained")?;
+        let rows = query.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     fn in_pool(&self, node: i64) -> bool {
         self.state.nodes.iter().any(|n| n.id == node)
     }
@@ -542,6 +558,7 @@ impl Coordinator {
             }
             Request::Join(join) => Answer::reply::<Join>(self.join(&join)?),
             Request::Forget(forget) => Answer::reply::<Forget>(self.forget(&forget.machine)?),
+            Request::Drain(drain) => Answer::reply::<Drain>(self.drain(&drain)?),
             Request::Renew(renew) => Answer::reply::<Renew>(self.renew(renew)?),
             Request::Ended(ended) => Answer::reply::<Ended>(self.end(ended)?),
             Request::Output(output) => Answer::reply::<Output>(self.output(&output)?),
@@ -600,6 +617,15 @@ impl Coordinator {
             )
             .into());
         }
+        Ok(Done {})
+    }
+
+    /// It lasts through every restart, since only the owner knows when the machine is ready again.
+    fn drain(&mut self, drain: &Drain) -> Res<Done> {
+        let node = self.known(&drain.machine)?;
+        let change = "UPDATE nodes SET drained = ?2 WHERE id = ?1";
+        self.db.execute(change, params![node, drain.on])?;
+        self.unsettled = true;
         Ok(Done {})
     }
 
@@ -682,15 +708,8 @@ impl Coordinator {
         let job: i64 = self
             .db
             .query_row(number, [wire::now_ms(1) as i64], |r| r.get(0))?;
-        let mut named = None;
-        if let Some(name) = &submit.on {
-            named = self.node(name)?;
-            if named.is_none() {
-                let known = "SELECT coalesce(group_concat(name, ', '), 'none') FROM (SELECT name FROM nodes ORDER BY name)";
-                let known: String = self.db.query_row(known, [], |r| r.get(0))?;
-                return Err(format!("no machine is called {name:?}; there is {known}").into());
-            }
-        }
+        let named = submit.on.as_ref().map(|name| self.known(name));
+        let named = named.transpose()?;
         let least = &self.settings.default_job;
         let (learned, ran_on) = self.used_before(submit)?;
         let wish = Wish {
@@ -815,9 +834,12 @@ impl Coordinator {
 
     fn status(&self, only: Option<i64>) -> Res<Shown> {
         let mut nodes = Vec::new();
+        let drained = self.drained()?;
         for node in &self.state.nodes {
             let id = node.id;
             let mode = match node.mode {
+                _ if drained.contains(&id) && self.on(Some(id)).next().is_some() => "draining",
+                _ if drained.contains(&id) => "drained",
                 Mode::OwnerBusy => "ownerBusy",
                 Mode::Up if self.told.silent.contains(&id) => "suspect",
                 Mode::Up => "up",
@@ -882,6 +904,7 @@ impl Coordinator {
                 let said = nodes.iter().map(|(node, shut)| {
                     let name = self.name(*node)?;
                     Ok(match shut {
+                        Shut::Drained => format!("{name} is drained"),
                         Shut::Owner => format!("the owner of {name} is there or stopped it"),
                         Shut::Silent => format!("{name} does not answer"),
                         Shut::Memory => format!("other programs use the memory of {name}"),

@@ -27,7 +27,8 @@ const STEPS: &[&str] = &["
     WHERE result IS NOT NULL AND delivered = 0;
   CREATE INDEX IF NOT EXISTS jobs_closed ON jobs (closed);
   CREATE INDEX IF NOT EXISTS jobs_alike ON jobs (project, command, closed);
-  CREATE INDEX IF NOT EXISTS jobs_same ON jobs (tree, command, part) WHERE tree IS NOT NULL;"];
+  CREATE INDEX IF NOT EXISTS jobs_same ON jobs (tree, command, part) WHERE tree IS NOT NULL;",
+  "ALTER TABLE nodes ADD COLUMN drained INTEGER NOT NULL DEFAULT 0;"];
 
 pub const BROKEN: &str = "broken-database-";
 const DATABASE: &str = "caribou.db";
@@ -164,8 +165,6 @@ mod tests {
     use crate::wire::Res;
     use rusqlite::Connection;
 
-    const NEXT: &str = "ALTER TABLE nodes ADD COLUMN more INTEGER NOT NULL DEFAULT 0;";
-
     /// As the first version left it, with a job that ended and one that runs.
     fn first(state: &str) -> Res<Connection> {
         let db = Connection::open_in_memory()?;
@@ -198,13 +197,13 @@ mod tests {
             ("{}", "7 completed, 8 lost in an upgrade", 0),
         ] {
             let mut db = first(state)?;
-            upgrade(&mut db, &[STEPS[0], NEXT], 2)?;
+            upgrade(&mut db, STEPS, 2)?;
             assert_eq!(jobs(&db)?, after);
             let left = "SELECT count(*) FROM state";
             assert_eq!(db.query_row(left, [], |r| r.get(0)), Ok(states));
-            let joins = "SELECT joins + more FROM nodes";
+            let joins = "SELECT joins + drained FROM nodes";
             assert_eq!(db.query_row(joins, [], |r| r.get(0)), Ok(3));
-            upgrade(&mut db, &[STEPS[0], NEXT], 3)?;
+            upgrade(&mut db, STEPS, 3)?;
         }
         Ok(())
     }
@@ -212,10 +211,10 @@ mod tests {
     #[test]
     fn a_failed_upgrade_changes_nothing_and_an_older_version_refuses_a_newer_database() -> Res<()> {
         let mut db = first("{}")?;
-        assert!(upgrade(&mut db, &[STEPS[0], NEXT, "no SQL"], 2).is_err());
+        assert!(upgrade(&mut db, &[STEPS, &["no SQL"]].concat(), 2).is_err());
         assert_eq!(jobs(&db)?, "7 completed, 8 open");
         upgrade(&mut db, &STEPS[..1], 2)?;
-        upgrade(&mut db, &[STEPS[0], NEXT], 2)?;
+        upgrade(&mut db, STEPS, 2)?;
         assert!(upgrade(&mut db, &STEPS[..1], 2).is_err());
         Ok(())
     }

@@ -62,7 +62,7 @@ class Kernel:
             "seen": [{"node": n, "quiet": 0, "busy": 0, "ram": None, "disk": None} for n in self.cores_of],
             "step": SETTINGS["equal_load_or_speed_within_percent"],
             "patience": SETTINGS["keep_machine_clear_after_minutes"] * 60000,
-            "leastDisk": 0, "pause": 0, "tooMany": 1, "mostLost": 1,
+            "drained": [], "leastDisk": 0, "pause": 0, "tooMany": 1, "mostLost": 1,
             "rest": 0}})
         return {a["spec"]["id"]: a["parts"][0]["node"] for a in self.state["alloc"]}
 

@@ -54,6 +54,8 @@ structure Facts (ι : Type) where
   asks : List Ask
   going : List Going
   seen : List Seen
+  /-- Machines that the owner wants to be empty. -/
+  drained : List Nat
   /-- For each machine, how many different jobs in a row could not run there, and when the last was. -/
   trouble : List (Nat × Nat × Nat)
   cores : ι
@@ -209,11 +211,12 @@ def hasDisk (f : Facts ι) (nd : Node ι) : Bool :=
 
 /-- Why a machine takes no new work, however little is booked on it. -/
 inductive Shut
-  | owner | silent | memory | disk
+  | drained | owner | silent | memory | disk
   deriving DecidableEq, Repr
 
 def shut (f : Facts ι) (q : Spec ι) (nd : Node ι) : Option Shut :=
-  if nd.mode != .up then some .owner
+  if f.drained.contains nd.id then some .drained
+  else if nd.mode != .up then some .owner
   else if !answers f nd then some .silent
   else if !hasDisk f nd then some .disk
   else if !hasMemory f q nd then some .memory
@@ -283,11 +286,11 @@ theorem mem_able {f : Facts ι} {k : Option (Nat × Nat)} {nodes : List (Node ι
     {nd : Node ι} (h : nd ∈ able f k nodes a q) : nd ∈ nodes ∧ canTake f a q nd = true :=
   (mem_suited.mp (List.mem_filter.mp h).1).1
 
-/-- **A job goes only where it was allowed to,** to a machine that still answers, and never where outside
-work has left too little memory or disk. -/
+/-- **A job goes only where it was allowed to,** to a machine that still answers and is not drained, and never where
+outside work has left too little memory or disk. -/
 theorem able_allowed {f : Facts ι} {k : Option (Nat × Nat)} {nodes : List (Node ι)} {a : Ask}
     {q : Spec ι} {nd : Node ι} (h : nd ∈ able f k nodes a q) :
-    (∀ ns, a.only = some ns → nd.id ∈ ns) ∧ (∃ m ∈ f.seen, m.node = nd.id ∧ m.quiet ≤ f.silence) ∧
+    (∀ ns, a.only = some ns → nd.id ∈ ns) ∧ nd.id ∉ f.drained ∧ (∃ m ∈ f.seen, m.node = nd.id ∧ m.quiet ≤ f.silence) ∧
     ∀ m ∈ f.seen, m.node = nd.id →
       (∀ ram, m.ram = some ram → q.demand f.ram ≤ ram) ∧ ∀ disk, m.disk = some disk → f.leastDisk ≤ disk := by
   grind [mem_able h, canTake, shut, answers, couldRun, mayUse, hasMemory, hasDisk]

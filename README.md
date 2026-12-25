@@ -97,6 +97,7 @@ mkdir -p ~/.claude/skills && ln -s "$PWD/skills/caribou" ~/.claude/skills/caribo
 | Submit without waiting | `caribou submit -- ./train.sh` |
 | Follow, inspect, or cancel a job | `caribou attach JOB`, `caribou status JOB`, `caribou cancel JOB` |
 | Show the machines and jobs | `caribou status` |
+| Empty a machine to work on it, and use it again | `caribou drain MACHINE`, `caribou undrain MACHINE` |
 
 `caribou help run` lists all options.
 
@@ -116,8 +117,17 @@ example lends six cores of one machine, and none while someone is using it:
 { "machines": { "desktop": { "cores": 6, "yields_to_owner": true } } }
 ```
 
-Restart the services to apply a change. All machines must show the same `caribou --version`. A new version keeps the
-job history, but you may not be able to go back to the old one.
+Restart the services to apply a change.
+
+## Updating
+
+All machines must show the same `caribou --version`, so update them together:
+
+1. Run `caribou drain MACHINE` for each. It gives the machine no new jobs and returns when the last one has ended.
+2. On each, stop the services, install the new version, and start the services again.
+3. Run `caribou undrain MACHINE` for each.
+
+The job history is kept, but you may not be able to go back to the old version.
 
 ## How it works
 

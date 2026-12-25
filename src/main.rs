@@ -18,7 +18,8 @@ mod worker;
 use clap::{Args, Parser};
 use code::Brought;
 use protocol::{
-    Cancel, Delivered, Follow, Followed, Forget, Job, Machine, Needs, PART, Status, Submit, fill_in,
+    Cancel, Delivered, Drain, Follow, Followed, Forget, Job, Machine, Needs, PART, Status, Submit,
+    fill_in,
 };
 use std::io::Write;
 use std::num::NonZeroU32;
@@ -61,6 +62,10 @@ enum Do {
         #[arg(required = true)]
         jobs: Vec<i64>,
     },
+    /// Gives a machine no new jobs, and waits until its last one has ended. It stays so, even after a restart
+    Drain { machine: String },
+    /// Gives a drained machine jobs again
+    Undrain { machine: String },
     /// Takes a machine that is gone out of the pool. Its worker can join again
     Forget { machine: String },
     /// Starts the coordinator in the background, and restarts it if it dies or hangs
@@ -280,6 +285,30 @@ fn cancel(settings: &Settings, job: i64) -> Res<()> {
     say(&format!("job {job}: {how}"))
 }
 
+/// Fails if the drain was ended meanwhile, so that no script goes on to stop a machine that has jobs.
+fn drain(settings: &Settings, machine: String) -> Res<()> {
+    let name = machine.clone();
+    call(settings, &Drain { machine, on: true })?;
+    let mut told = false;
+    loop {
+        let shown = insist(settings, || call(settings, &Status { job: None }))?;
+        let found = shown.nodes.iter().find(|node| node.name == name);
+        match found.map(|node| node.mode.as_str()) {
+            Some("draining") => wire::say_once(
+                &mut told,
+                "waiting for its jobs to end; stopping this command does not end the drain",
+            ),
+            Some("drained") | None => {
+                return say(&format!(
+                    "{name} is empty; to give it jobs again: caribou undrain {name}"
+                ));
+            }
+            Some(_) => return Err(format!("someone ended the drain of {name}").into()),
+        }
+        std::thread::sleep(settings.pause());
+    }
+}
+
 fn show_machine(out: &mut impl Write, machine: &Machine) -> Res<()> {
     let heard = match machine.heard_seconds_ago {
         Some(s) => format!("heard {s}s ago"),
@@ -376,6 +405,11 @@ fn obey(what: Do) -> Res<i32> {
             for job in jobs {
                 cancel(settings, job)?;
             }
+        }
+        Do::Drain { machine } => drain(settings, machine)?,
+        Do::Undrain { machine } => {
+            call(settings, &Drain { machine, on: false })?;
+            say("it gets jobs again")?;
         }
         Do::Forget { machine } => {
             call(settings, &Forget { machine })?;

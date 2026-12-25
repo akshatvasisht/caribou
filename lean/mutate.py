@@ -61,6 +61,8 @@ MUTATIONS = [
     ("ignore a full disk", O, "m.disk.all (decide <| f.leastDisk ≤ ·)", "true"),
     ("use a machine that has gone quiet", O, "decide (m.quiet ≤ f.silence)", "true"),
     ("use a machine not heard from", O, "  else if !answers f nd then some .silent\n", ""),
+    ("use a drained machine", O, "if f.drained.contains nd.id then some .drained\n  else ", ""),
+    ("say that a drained machine's owner is there", O, "then some .drained", "then some .owner"),
     ("use a machine whose owner is there", O, "if nd.mode != .up then some .owner\n  else if !answers", "if !answers"),
     ("use or promise a machine that cannot take the job now", O, "nodes.filter (canTake f a q)", "nodes.filter (couldRun a q)"),
     ("count on the same free memory twice", O, "q.demand f.ram + load s.alloc nd.id f.ram ≤ ·", "q.demand f.ram ≤ ·"),
