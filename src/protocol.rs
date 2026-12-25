@@ -123,7 +123,7 @@ pub struct Submit {
     pub needs: Needs,
     pub submitter: String,
     pub project: String,
-    pub source: Option<Source>,
+    pub source: Option<Box<Source>>,
     pub on: Option<String>,
 }
 
@@ -274,7 +274,6 @@ pub struct Measured {
     pub run_ms: Option<u64>,
     pub cpu_ms: Option<u64>,
     pub peak_mb: Option<u64>,
-    pub busy_percent: Option<u64>,
 }
 
 /// `Complete` is a command that ended by itself, whatever its exit code. `Fail` is any other end, and `lost`

@@ -1,6 +1,6 @@
 use crate::code;
 use crate::folder;
-use crate::machine::{disk_free_mb, gpu_answers, machine_time, measure};
+use crate::machine::{disk_free_mb, gpu_answers, measure};
 use crate::progress::Progress;
 use crate::protocol::{Measured, Order, Outcome, Report, Source};
 use crate::wire::{MB, NOT_THE_COMMAND, Res, Settings};
@@ -278,9 +278,7 @@ impl Runner {
             std::thread::spawn(move || progress.keep_saving());
         }
         let (begun, cpu) = (Instant::now(), scope.number("cpu.stat", "usage_usec"));
-        let (busy, total) = machine_time();
         let status = self.command(&words, &folder)?;
-        let (busy_after, total_after) = machine_time();
         let run_ms = begun.elapsed().as_millis() as u64;
         let cpu_ms = (scope.number("cpu.stat", "usage_usec") - cpu) / 1000;
         let killed = !status.success() && scope.is_over_its_memory();
@@ -289,7 +287,6 @@ impl Runner {
             run_ms: (!resumed).then_some(run_ms),
             cpu_ms: Some(cpu_ms),
             peak_mb: Some(peak.load(Ordering::Relaxed).div_ceil(MB).max(least)),
-            busy_percent: Some((busy_after - busy) * 100 / (total_after - total).max(1)),
         };
 
         if !status.success()

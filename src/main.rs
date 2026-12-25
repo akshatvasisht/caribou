@@ -130,7 +130,7 @@ fn submit(settings: &Settings, work: Work) -> Res<Vec<(i64, String)>> {
         needs,
         submitter: std::env::var("T3CODE_THREAD_ID").unwrap_or(project.clone()),
         project,
-        source,
+        source: source.map(Box::new),
         on: work.on,
     };
     let send = |part: Option<u32>| {

@@ -16,7 +16,7 @@ const SCHEMA: &str = "
   CREATE TABLE IF NOT EXISTS attempts (job INTEGER NOT NULL, attempt INTEGER NOT NULL,
     machine INTEGER NOT NULL, ended INTEGER NOT NULL, how TEXT NOT NULL,
     fault TEXT, exit INTEGER, run_ms INTEGER,
-    cpu_ms INTEGER, peak_mb INTEGER, busy_percent INTEGER, PRIMARY KEY (job, attempt)) WITHOUT ROWID;
+    cpu_ms INTEGER, peak_mb INTEGER, PRIMARY KEY (job, attempt)) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS attempts_there ON attempts (machine, ended);
   CREATE INDEX IF NOT EXISTS attempts_how ON attempts (machine, how, ended);
   CREATE INDEX IF NOT EXISTS jobs_open ON jobs (id) WHERE closed IS NULL;

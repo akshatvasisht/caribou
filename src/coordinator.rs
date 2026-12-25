@@ -120,7 +120,7 @@ fn save_attempt(tx: &Transaction, now: u64, ended: &Alloc, event: Option<&Event>
     };
     let (job, attempt) = ended.attempt();
     tx.execute(
-        "INSERT INTO attempts VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO attempts VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             job,
             attempt,
@@ -131,8 +131,7 @@ fn save_attempt(tx: &Transaction, now: u64, ended: &Alloc, event: Option<&Event>
             exit,
             measured.run_ms.map(|n| n as i64),
             measured.cpu_ms.map(|n| n as i64),
-            measured.peak_mb.map(|n| n as i64),
-            measured.busy_percent.map(|n| n as i64)
+            measured.peak_mb.map(|n| n as i64)
         ],
     )?;
     Ok(())
