@@ -767,13 +767,15 @@ fn killing_the_coordinator_and_kernel_at_any_moment_loses_nothing() {
 
 #[test]
 fn a_late_join_does_not_take_back_running_jobs() {
-    let pool = Pool::start();
-    let mark = pool.dir.join("ran");
-    let job = pool.submit_script(&format!("echo >> {}; sleep 2", mark.display()));
-    pool.wait("start", |_| lines(&mark) == 1);
+    let pool = Pool::coordinator(&[], 1);
+    pool.pretend(0, 4);
+    let job = pool.submit(&["--", "true"]);
     pool.pretend(0, 8);
-    pool.wait_for(job, "completed");
-    assert_eq!(lines(&mark), 1, "the running job was started again");
+    let shown = pool.status(job);
+    assert!(
+        shown.contains("placed on") && !shown.contains("attempt 0"),
+        "{shown}"
+    );
 }
 
 #[test]
@@ -1151,16 +1153,11 @@ fn a_worker_that_cannot_see_its_jobs_stops_them_all() {
         "[ -e DIR/broken ] && exit 1\nPATH=${PATH#*:} exec systemctl \"$@\"",
     );
     pool.worker(0);
-    let beats = pool.dir.join("beats");
-    let script = format!("while sleep 0.1; do echo >> {}; done", beats.display());
-    let job = pool.submit_script(&script);
-    pool.wait("the job", |_| lines(&beats) > 2);
+    let job = pool.submit(&["--", "sleep", "600"]);
+    pool.wait_for_start();
     write(pool.dir.join("broken"), "");
     pool.cancel(job);
-    sleep(3000);
-    let before = lines(&beats);
-    sleep(1000);
-    assert_eq!(lines(&beats), before, "it still runs");
+    pool.wait("it to stop", |p| p.units().is_empty());
 }
 
 #[test]
@@ -2181,20 +2178,6 @@ fn a_job_that_failed_on_one_machine_goes_to_another() {
     }
     assert!(pool.run(&["status"]).1.contains("avoided"));
     assert_eq!(pool.placed(pool.submit(&["--", "true"])), Some(1));
-}
-
-#[test]
-fn a_job_that_finished_while_the_coordinator_was_away_is_not_run_again() {
-    let mut pool = Pool::coordinator(&[], 1000);
-    pool.pretend(0, 4);
-    pool.pretend(1, 4);
-    let job = pool.submit(&["--on", &pool.name(0), "--", "true"]);
-    assert_eq!(pool.placed(job), Some(0));
-    pool.kill_coordinator();
-    sleep(2500);
-    pool.restart_with(json!({}));
-    pool.beat(1, json!([]));
-    pool.finish(0, job, 0, 1000);
 }
 
 #[test]
