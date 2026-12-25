@@ -1135,6 +1135,21 @@ fn an_attempt_that_cannot_finish_says_why() {
 }
 
 #[test]
+fn a_crash_and_a_command_that_cannot_start_have_the_exit_codes_of_a_shell() {
+    let pool = Pool::start();
+    let folder = pool.project();
+    write(folder.join("plain"), "");
+    for (command, expected) in [
+        (&["sh", "-c", "kill -SEGV $$"][..], 139),
+        (&["./plain"], 126),
+        (&["no-such-command"], 127),
+    ] {
+        let (code, shown, said) = pool.run_in(&folder, &[&["--"], command].concat());
+        assert_eq!(code, expected, "{command:?}: {shown}{said}");
+    }
+}
+
+#[test]
 fn a_command_whose_results_cannot_be_sent_is_still_finished() {
     let pool = Pool::start();
     let folder = pool.project();
@@ -2216,6 +2231,17 @@ fn a_report_about_another_machines_job_is_ignored() {
     assert!(tell("ended", 1).contains("placed on"));
     assert!(tell("output", 0).contains("from 0"));
     assert!(tell("ended", 0).contains("completed"));
+}
+
+#[test]
+fn a_clock_behind_the_saved_state_stops_the_coordinator() {
+    let mut pool = Pool::coordinator(&[], 1);
+    pool.pretend(0, 1);
+    pool.kill_coordinator();
+    let ahead = "UPDATE state SET json = json_set(json, '$.clock', json ->> '$.clock' + 3600000)";
+    assert_eq!(pool.db().execute(ahead, []), Ok(1));
+    let (code, _, said) = result(&mut pool.command(&["coordinator", "here"]));
+    assert!(code == 125 && said.contains("Fix the clock"), "{said}");
 }
 
 #[test]
