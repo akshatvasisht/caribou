@@ -648,6 +648,7 @@ pub fn serve(store: &Path, service: &str, room: u64, input: BufReader<TcpStream>
     stream.set_read_timeout(Some(STALLED))?;
     stream.set_write_timeout(Some(STALLED))?;
     let mut child = Command::new("git")
+        .env("GIT_PROTOCOL", "version=2")
         .arg("-c")
         .arg(format!("receive.maxInputSize={}", room.max(1)))
         .args(["-c", LEAVE_OUT_MORE])

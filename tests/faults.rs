@@ -1637,6 +1637,19 @@ fn unused_copies_and_sent_code_are_deleted() {
 }
 
 #[test]
+fn a_fetch_from_the_store_is_told_only_what_it_asks_for() {
+    let pool = Pool::coordinator(&[], 30);
+    let store = format!("ext::{} git %s", env!("CARGO_BIN_EXE_caribou"));
+    let trace = pool.dir.join("packets");
+    let mut listed = Command::new("git");
+    listed.args(["-c", "protocol.ext.allow=always", "ls-remote", &store]);
+    listed.env("GIT_TRACE_PACKET", &trace);
+    let (code, _, said) = result(listed.env("CARIBOU_SETTINGS", pool.dir.join("settings.json")));
+    assert_eq!(code, 0, "{said}");
+    assert!(read(trace).contains("version 2"), "every ref was listed");
+}
+
+#[test]
 fn results_hold_nothing_from_an_earlier_job() {
     let pool = Pool::start();
     let folder = pool.project();
