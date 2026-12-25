@@ -6,9 +6,8 @@
 
 <p align="center">A job scheduler and load balancer for your own Linux machines.</p>
 
-Caribou runs shell commands as jobs on a pool of machines. It picks a machine with free capacity, sends your working
-tree there, streams the output, and returns the command's exit code. It is designed for coding agents and works from any
-shell.
+Caribou runs a shell command on whichever of your machines should finish it first. It is designed for coding agents and
+works from any shell.
 
 ```
 $ caribou run -- cargo test
@@ -21,23 +20,20 @@ caribou: job 6 completed after 10 s, exit code 0
 
 ## Features
 
-- **Load balancing.** Caribou prefers the machine where the command runs fastest, judged by its past runs, or by a
-  short speed test of the machine if it has not run there.
-- **Resource reservations.** Each job reserves cores, memory, and GPU memory. Caribou estimates the cores and memory
-  from earlier runs.
-- **Fair scheduling.** Submitters take turns, so a large batch does not block a single job.
-- **Fault tolerance.** Heartbeats and leases detect a lost machine, and Caribou retries its jobs on another one.
-- **Checkpointing.** A retried job can resume from its last checkpoint.
-- **Job arrays.** One command can run as several parallel tasks.
-- **Build caching.** Each machine keeps a project's dependencies and build files between jobs.
-- **Tailscale authentication.** There are no keys or accounts to manage.
-- **Formal verification.** The scheduler's safety properties are proved in Lean. Its protocol is model-checked in TLA+.
+- **Job queue for uncommitted code.** Sends your working tree, streams the output, and returns the exit code.
+- **Automatic estimates.** Run time, cores, and memory come from earlier runs of the same command.
+- **Placement by finish time.** Accounts for machine speed, load, and queued work.
+- **Failure recovery.** Jobs on a lost machine are rerun on another one.
+- **Formal verification.** Proved in Lean: the scheduler never overbooks a machine or loses a job. Model-checked in
+  TLA+: no job runs on two machines at once. The rest is tested.
+
+Also: resource reservations (`--cores`, `--ram-mb`, `--vram-mb`), checkpointing (`--resume`), job arrays (`--parts`),
+and fair sharing between submitters.
 
 ## Architecture
 
-- The **coordinator** runs on one machine. It keeps the job queue in SQLite and assigns jobs to workers.
-- A **worker** runs on each machine. It connects to the coordinator, runs jobs under systemd, and reports the results.
-- The **kernel** makes every scheduling decision. It is a separate Lean program that the coordinator calls.
+A **coordinator** on one machine keeps the queue in SQLite and asks the scheduler, a separate Lean program, where each
+job goes. A **worker** on every machine runs the jobs under systemd.
 
 ## Getting started
 
@@ -98,9 +94,6 @@ mkdir -p ~/.claude/skills && ln -s "$PWD/skills/caribou" ~/.claude/skills/caribo
 | Fetch the files that a job makes | `caribou run --out dist -- npm run build` |
 | Send a file that Git ignores | `caribou run --in labels.csv -- ./train.sh` |
 | Use only machines that have a dataset | `caribou run --in /data/images -- ./train.sh` |
-| Reserve GPU memory | `caribou run --vram-mb 8000 -- ./train.sh` |
-| Resume from a checkpoint | `caribou run --resume ckpt -- ./train.sh` |
-| Run a job array | `caribou run --parts 4 -- pytest --splits 4 --group {part}` |
 
 `caribou help run` lists all options.
 
