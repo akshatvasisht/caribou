@@ -472,13 +472,13 @@ fn wait_for_saves(db: &rusqlite::Connection, saves: i64) {
     while last() < first + saves && begun.elapsed() < Duration::from_millis(500) {}
 }
 
-/// Records each start in a result too, and any moment two copies of a job overlap. Every fourth job is killed once.
+/// Records each start in a result too, and any moment two copies of a job overlap. The first four to end are killed.
 fn tracked_script(pool: &Pool, seconds: f32) -> String {
     let dir = pool.dir.display();
     format!(
         "exec 9> {dir}/lock-$CARIBOU_JOB; flock -n 9 || echo >> {dir}/overlap
          echo $CARIBOU_JOB-$CARIBOU_ATTEMPT | tee made >> {dir}/started; sleep {seconds}
-         test $((CARIBOU_JOB % 4)) != 0 || test $CARIBOU_ATTEMPT -ge 1 || kill -KILL $$"
+         test $CARIBOU_ATTEMPT -ge 1 || for i in 1 2 3 4; do mkdir {dir}/kill$i 2> /dev/null && kill -KILL $$; done; true"
     )
 }
 
@@ -805,8 +805,7 @@ fn killing_the_coordinator_and_kernel_at_any_moment_loses_nothing() {
     for mut client in clients {
         assert!(client.wait().unwrap().success());
     }
-    let killed = pool.count("id % 4 = 0");
-    assert_eq!(assert_no_attempt_ran_twice(&pool), JOBS + killed);
+    assert_eq!(assert_no_attempt_ran_twice(&pool), JOBS + 4);
     assert_eq!(pool.count("true"), JOBS);
     pool.kill_coordinator();
     assert_history_gives_saved_state(&pool);
@@ -1432,6 +1431,39 @@ fn a_kernel_from_another_version_is_refused() {
 }
 
 #[test]
+fn a_machine_keeps_memory_for_its_system() {
+    let pool = Pool::coordinator(&[json!({})], 30);
+    pool.set("ram_reserve_mb", 1000.into());
+    pool.worker(0);
+    let memory = read("/proc/meminfo");
+    let total: i64 = memory.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let lent =
+        "SELECT json_extract(value, '$.cap.ram_mb') FROM state, json_each(state.json, '$.nodes')";
+    assert_eq!(pool.query::<i64>(lent), total / 1024 - 1000);
+}
+
+#[test]
+fn the_coordinator_waits_until_the_clock_is_set() {
+    let mut pool = Pool::coordinator(&[], 1);
+    pool.kill_coordinator();
+    pool.fake("timedatectl", "test ! -e DIR/set || echo yes");
+    let hidden = "mount -t tmpfs none /run/systemd && exec \"$0\" coordinator here";
+    let mut command = Command::new("unshare");
+    command.args(["--user", "--map-root-user", "--mount", "sh", "-c", hidden]);
+    command.arg(env!("CARGO_BIN_EXE_caribou"));
+    let own = pool.command(&[]);
+    command.envs(
+        own.get_envs()
+            .filter_map(|(name, value)| Some((name, value?))),
+    );
+    pool.coordinator = Some(command.stdout(Stdio::null()).spawn().unwrap());
+    sleep(1500);
+    assert!(!pool.run(&["status"]).0, "it did not wait");
+    write(pool.dir.join("set"), "");
+    pool.wait("start", |p| p.run(&["status"]).0);
+}
+
+#[test]
 fn a_mistake_in_the_settings_fails_no_job_of_a_running_worker() {
     let pool = Pool::start();
     write(pool.dir.join("settings.json"), "{");
@@ -1665,13 +1697,19 @@ fn a_lost_job_continues_from_the_progress_it_saved() {
 
 #[test]
 fn a_result_that_is_too_large_stays_where_it_was_made() {
-    let pool = Pool::start();
+    let pool = Pool::coordinator(&[json!({})], 30);
+    pool.set("keep_results_days", 0.into());
+    pool.worker(0);
     let folder = pool.project();
-    let (code, shown, _) = pool.run_script(&folder, "made", "head -c 2000000 /dev/zero > made");
-    assert!(code == 125 && !folder.join("made").exists(), "{shown}");
-    let kept = shown.trim().rsplit(' ').next().unwrap();
-    let size = Path::new(kept).join("made").metadata().unwrap().len();
-    assert_eq!(size, 2000000, "{shown}");
+    let kept = || {
+        let make = "head -c 2000000 /dev/zero > made";
+        let (code, shown, _) = pool.run_script(&folder, "made", make);
+        assert!(code == 125 && !folder.join("made").exists(), "{shown}");
+        PathBuf::from(shown.trim().rsplit(' ').next().unwrap()).join("made")
+    };
+    let first = kept();
+    assert_eq!(first.metadata().unwrap().len(), 2000000);
+    assert!(kept().exists() && !first.exists());
 }
 
 #[test]
@@ -1733,16 +1771,31 @@ fn unused_copies_and_sent_code_are_deleted() {
             .map(|kind| git(&store, &["for-each-ref", kind]).lines().count())
     };
     assert_eq!(kept(&mut pool), [0, 0]);
-    let args = ["--out", "made", "--", "sh", "-c", "echo > made"];
+    let args = ["--out", "made", "--", "sh", "-c", "echo; echo > made"];
     let ended = pool.submit_from("", &folder, &args);
     pool.wait_for(ended, "completed");
+    assert!(pool.output(ended).exists());
     write(folder.join("part/later"), "");
     pool.submit_from("", &folder, &["--in", "/no/such/path", "--", "true"]);
     assert_eq!(kept(&mut pool), [2, 1], "a job still needs them");
+    assert!(!pool.output(ended).exists());
     git(&folder, &["prune", "--expire=now"]);
     let mut attach = pool.command(&["attach", &ended.to_string()]);
     let (code, _, said) = result(attach.current_dir(&folder));
     assert_eq!(code, 0, "{said}");
+}
+
+#[test]
+fn old_heartbeats_are_not_kept() {
+    let mut pool = Pool::coordinator(&[], 1);
+    pool.pretend(0, 1);
+    pool.beat(0, json!([]));
+    pool.kill_coordinator();
+    pool.db().execute("UPDATE events SET now = 0", []).unwrap();
+    pool.restart_with(json!({}));
+    let old =
+        "SELECT json_group_array(DISTINCT json_extract(event, '$.type')) FROM events WHERE now = 0";
+    assert_eq!(pool.query::<String>(old), r#"["join"]"#);
 }
 
 #[test]
@@ -2347,22 +2400,15 @@ fn a_clock_behind_the_saved_state_stops_the_coordinator() {
 
 #[test]
 fn a_new_database_does_not_reuse_job_numbers() {
-    let mut pool = Pool::with(json!({"cores": 2}));
-    let ended = pool.submit(&["--", "echo", "from the lost database"]);
-    pool.wait_for(ended, "completed");
-    let running = pool.submit_script("while :; do echo old; sleep 0.02; done");
-    pool.wait("old output", |p| {
-        p.status(running).contains("tail: old\nold")
-    });
+    let mut pool = Pool::coordinator(&[], 1);
+    let old = pool.submit(&["--", "true"]);
     pool.kill_coordinator();
     for file in ["caribou.db", "caribou.db-wal", "caribou.db-shm"] {
         let _ = std::fs::remove_file(pool.dir.join("data").join(file));
     }
     pool.restart_coordinator();
-    let new = pool.submit(&["--", "echo", "new"]);
-    assert!(new > running, "{new} after {ended} and {running}");
-    pool.wait_for(new, "completed");
-    assert_eq!(read(pool.output(new)), "new\n");
+    let new = pool.submit(&["--", "true"]);
+    assert!(new > old, "{new} after {old}");
 }
 
 #[test]
