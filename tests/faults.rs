@@ -1175,11 +1175,11 @@ fn results_never_replace_a_link_or_a_folder_with_something_else() {
 
     let cache = folder.join("cache");
     std::fs::remove_file(&cache).unwrap();
-    std::fs::create_dir(&cache).unwrap();
-    write(cache.join("notes"), "");
+    std::fs::create_dir_all(cache.join("deep")).unwrap();
+    write(cache.join("deep/notes"), "");
     let (code, _, said) = pool.run_script(&folder, "cache", "rm -rf cache; echo > cache");
     assert_eq!(code, 125, "{said}");
-    assert!(cache.join("notes").exists());
+    assert!(cache.join("deep/notes").exists());
 
     std::fs::remove_dir_all(&cache).unwrap();
     let (code, _, said) = result(pool.command(&["attach", "2"]).current_dir(&folder));
