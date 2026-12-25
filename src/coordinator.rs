@@ -302,7 +302,7 @@ impl Coordinator {
     }
 
     fn facts(&self) -> Res<Facts> {
-        let mut open = self.db.prepare(
+        let mut open = self.db.prepare_cached(
             "SELECT id, dense_rank() OVER (ORDER BY submitter), submitted, machine, paths
              FROM jobs WHERE closed IS NULL ORDER BY id",
         )?;
@@ -373,7 +373,7 @@ impl Coordinator {
     }
 
     fn failures_of(&self, job: i64) -> Res<Vec<Failure>> {
-        let mut query = self.db.prepare(
+        let mut query = self.db.prepare_cached(
             "SELECT machine, ended, fault = 'lost' FROM attempts
              WHERE job = ?1 AND fault IN ('unknown', 'lost')",
         )?;
@@ -388,7 +388,7 @@ impl Coordinator {
     }
 
     fn erred(&self, job: i64) -> Res<Vec<i64>> {
-        let mut query = self.db.prepare(
+        let mut query = self.db.prepare_cached(
             "SELECT attempts.machine FROM jobs AS this JOIN jobs AS other
                ON other.tree = this.tree AND other.command = this.command AND other.project = this.project
                  AND other.part IS this.part
@@ -401,7 +401,7 @@ impl Coordinator {
 
     /// An error exit counts only if the same code and command finished well on another machine.
     fn machines_in_trouble(&self) -> Res<Vec<(i64, (i64, i64))>> {
-        let mut query = self.db.prepare(
+        let mut query = self.db.prepare_cached(
             "SELECT nodes.id, count(DISTINCT job), max(ended) FROM nodes JOIN attempts AS bad ON machine = nodes.id
              WHERE ended > (SELECT coalesce(max(ended), 0) FROM attempts
                WHERE machine = nodes.id AND how = 'completed')
@@ -419,7 +419,7 @@ impl Coordinator {
     /// A run that continued from saved progress has no time.
     fn runs_like(&self, job: i64) -> Res<HashMap<i64, Vec<u64>>> {
         let most = self.settings.learn_from_runs;
-        let mut query = self.db.prepare(
+        let mut query = self.db.prepare_cached(
             "SELECT machine, how = 'completed', run_ms FROM (SELECT id FROM jobs WHERE (project, command) =
                (SELECT project, command FROM jobs WHERE id = ?1) AND closed IS NOT NULL ORDER BY closed DESC LIMIT ?2)
              JOIN attempts ON job = id WHERE fault = 'job' AND (how <> 'completed' OR run_ms IS NOT NULL)
@@ -442,7 +442,7 @@ impl Coordinator {
     /// What a command used lately. No crashed or cancelled run pushes out one that shows what it needs. If it needs a
     /// path, also where it ran: booking more than any of those machines has would leave the job waiting for ever.
     fn used_before(&self, request: &Submit) -> Res<(Amounts, Option<Vec<i64>>)> {
-        let mut query = self.db.prepare(
+        let mut query = self.db.prepare_cached(
             "SELECT max(peak_mb), CAST(max((cpu_ms + run_ms - 1) / run_ms) AS INTEGER), json_group_array(DISTINCT machine) FROM
                (SELECT id FROM (SELECT id FROM jobs WHERE project = ?1 AND command = ?2 AND closed IS NOT NULL
                   ORDER BY closed DESC LIMIT ?3)
@@ -470,7 +470,7 @@ impl Coordinator {
     }
 
     fn look_for(&self) -> Res<Vec<String>> {
-        let mut query = self.db.prepare(
+        let mut query = self.db.prepare_cached(
             "SELECT DISTINCT value FROM jobs, json_each(paths) WHERE closed IS NULL ORDER BY value",
         )?;
         let rows = query.query_map([], |r| r.get(0))?;
@@ -504,7 +504,9 @@ impl Coordinator {
     }
 
     fn drained(&self) -> Res<Vec<i64>> {
-        let mut query = self.db.prepare("SELECT id FROM nodes WHERE drained")?;
+        let mut query = self
+            .db
+            .prepare_cached("SELECT id FROM nodes WHERE drained")?;
         let rows = query.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -922,7 +924,7 @@ impl Coordinator {
     }
 
     fn jobs(&self, only: Option<i64>) -> Res<Vec<Job>> {
-        let mut query = self.db.prepare(
+        let mut query = self.db.prepare_cached(
             "SELECT id, command, outcome, submitter, project, source, result, delivered, machine, paths, part,
                (SELECT json_group_array(json_object('attempt', attempt, 'machine', name, 'how', how, 'exit', exit,
                   'run_ms', run_ms, 'peak_mb', peak_mb) ORDER BY attempt)
