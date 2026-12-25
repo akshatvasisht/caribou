@@ -718,6 +718,26 @@ fn a_machine_fetches_only_what_changed() {
 }
 
 #[test]
+fn a_worktree_gets_back_the_copy_it_last_used() {
+    let pool = Pool::with(json!({"cores": 2}));
+    let folder = pool.project();
+    git(&folder, &["worktree", "add", "--quiet", "../other"]);
+    let folders = [folder, pool.dir.join("other")];
+    let meet = format!(
+        "cd {}; touch $$.met; until [ $(ls *.met | wc -l) = 2 ]; do sleep 0.1; done",
+        pool.dir.display()
+    );
+    let jobs = folders
+        .each_ref()
+        .map(|f| pool.submit_from("", f, &["--", "sh", "-c", &meet]));
+    jobs.iter().for_each(|job| {
+        pool.wait_for(*job, "completed");
+    });
+    let used = |f: &PathBuf| pool.run_in(f, &["--", "pwd"]).1;
+    assert_ne!(used(&folders[0]), used(&folders[1]));
+}
+
+#[test]
 fn a_slow_link_gets_long_output_through() {
     let pool = Pool::coordinator(&[json!({})], 30);
     pool.worker_on_a_link(0).store(SLOW, Ordering::Relaxed);

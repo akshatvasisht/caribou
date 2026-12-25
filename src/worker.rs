@@ -320,11 +320,16 @@ impl Worker {
         Ok(())
     }
 
-    fn free_copy(&self, project: &str) -> Res<PathBuf> {
+    /// Rather the one that this worktree used last, where less has to be built again.
+    fn free_copy(&self, order: &Order) -> Res<PathBuf> {
         let root = self.copies();
-        let mut copies = self.unused_copies_oldest_first()?.into_iter();
-        let label = |copy: &PathBuf| std::fs::read_to_string(copy.join("project"));
-        let copy = match copies.rfind(|copy| label(copy).is_ok_and(|p| p == project)) {
+        let worktree = order.source.as_ref().map(|source| &source.top);
+        let own = format!("{}\n{worktree:?}", order.project);
+        let label =
+            |copy: &PathBuf| std::fs::read_to_string(copy.join("project")).unwrap_or_default();
+        let mut copies = self.unused_copies_oldest_first()?;
+        copies.retain(|copy| label(copy).lines().next() == Some(&order.project));
+        let copy = match copies.into_iter().max_by_key(|copy| label(copy) == own) {
             Some(copy) => copy,
             None => (0..)
                 .map(|n| root.join(n.to_string()))
@@ -332,7 +337,7 @@ impl Worker {
                 .ok_or("no free folder name")?,
         };
         std::fs::create_dir_all(&copy)?;
-        std::fs::write(copy.join("project"), project)?;
+        std::fs::write(copy.join("project"), own)?;
         Ok(copy)
     }
 
@@ -346,7 +351,7 @@ impl Worker {
             .create(true)
             .append(true)
             .open(self.log(attempt))?;
-        let copy = self.free_copy(&order.project)?;
+        let copy = self.free_copy(&order)?;
         let booked = order.booked.clone();
         let lease = order.lease;
         let errand = Errand {
