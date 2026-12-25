@@ -18,8 +18,7 @@ mod worker;
 use clap::{Args, Parser};
 use code::Brought;
 use protocol::{
-    Cancel, Delivered, Follow, Followed, Forget, Job, Machine, Needs, PART, Status, Submit,
-    Submitted, fill_in,
+    Cancel, Delivered, Follow, Followed, Forget, Job, Machine, Needs, PART, Status, Submit, fill_in,
 };
 use std::io::Write;
 use std::num::NonZeroU32;
@@ -102,8 +101,7 @@ struct Work {
     command: Vec<String>,
 }
 
-/// The number of each job, and the key that proves it is the one that was sent.
-fn submit(settings: &Settings, work: Work) -> Res<Vec<(i64, String)>> {
+fn submit(settings: &Settings, work: Work) -> Res<Vec<i64>> {
     let Work { command, parts, .. } = work;
     if parts.is_some() && !command.iter().any(|word| word.contains(PART)) {
         return Err(
@@ -144,8 +142,7 @@ fn submit(settings: &Settings, work: Work) -> Res<Vec<(i64, String)>> {
             }
         }
         request.part = part;
-        let Submitted { job } = insist(settings, || call(settings, &request))?;
-        Ok((job, request.request))
+        Ok(insist(settings, || call(settings, &request))?.job)
     };
     match parts {
         Some(parts) => (1..=parts.get()).map(|part| send(Some(part))).collect(),
@@ -184,18 +181,18 @@ fn bring_back(settings: &Settings, job: &Job, before: &mut Brought) -> Res<()> {
 /// An agent's tools may keep only the start of a long output, so the first line says how to see the end.
 fn run(settings: &Settings, work: Work) -> Res<i32> {
     let jobs = submit(settings, work)?;
-    for (job, _) in &jobs {
+    for job in &jobs {
         eprintln!(
             "caribou: job {job}. Its last lines: caribou status {job}. To follow it again: caribou attach {job}"
         );
     }
     let (mut before, mut worst) = (Brought::new(), 0);
     let several = jobs.len() > 1;
-    for (job, key) in jobs {
+    for job in jobs {
         if several {
             eprintln!("caribou: output of job {job}");
         }
-        let code = attach(settings, job, Some(key), &mut before).unwrap_or_else(|e| {
+        let code = attach(settings, job, &mut before).unwrap_or_else(|e| {
             eprintln!("caribou: {e}");
             NOT_THE_COMMAND
         });
@@ -214,10 +211,9 @@ fn show_end(job: &Job) {
     eprintln!("caribou: job {} {end}", job.job);
 }
 
-fn attach(settings: &Settings, id: i64, key: Option<String>, before: &mut Brought) -> Res<i32> {
+fn attach(settings: &Settings, id: i64, before: &mut Brought) -> Res<i32> {
     let mut seen = Follow {
         job: id,
-        key,
         attempt: None,
         at: 0,
         state: None,
@@ -255,7 +251,6 @@ fn attach(settings: &Settings, id: i64, key: Option<String>, before: &mut Brough
         }
         seen = Follow {
             job: id,
-            key: Some(job.key),
             attempt: job.attempt,
             at,
             state: Some(job.state),
@@ -362,11 +357,11 @@ fn obey(what: Do) -> Res<i32> {
     match what {
         Do::Run(work) => return run(settings, work),
         Do::Submit(work) => {
-            for (job, _) in submit(settings, work)? {
+            for job in submit(settings, work)? {
                 say(&job.to_string())?;
             }
         }
-        Do::Attach { job } => return attach(settings, job, None, &mut Brought::new()),
+        Do::Attach { job } => return attach(settings, job, &mut Brought::new()),
         Do::Status { job, json } => status(settings, job, json)?,
         Do::Cancel { jobs } => {
             for job in jobs {

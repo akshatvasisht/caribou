@@ -771,9 +771,6 @@ impl Coordinator {
 
     fn followed(&self, seen: &Follow) -> Res<Option<Followed>> {
         let job = self.jobs(Some(seen.job))?.pop().ok_or(NO_SUCH_JOB)?;
-        if seen.key.as_ref().is_some_and(|key| *key != job.key) {
-            return Err("this job is gone: the coordinator lost its database".into());
-        }
         let same_attempt = job.attempt == seen.attempt;
         let at = if same_attempt { seen.at } else { 0 };
         let text = match job.attempt {
@@ -903,7 +900,7 @@ impl Coordinator {
 
     fn jobs(&self, only: Option<i64>) -> Res<Vec<Job>> {
         let mut query = self.db.prepare(
-            "SELECT id, request, command, outcome, submitter, project, source, result, delivered, machine, paths, part,
+            "SELECT id, command, outcome, submitter, project, source, result, delivered, machine, paths, part,
                (SELECT json_group_array(json_object('attempt', attempt, 'machine', name, 'how', how, 'exit', exit,
                   'run_ms', run_ms, 'peak_mb', peak_mb) ORDER BY attempt)
                 FROM attempts JOIN nodes ON nodes.id = attempts.machine WHERE job = jobs.id)
@@ -918,20 +915,19 @@ impl Coordinator {
         let mut jobs = Vec::new();
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
-            let (command, source): (String, Option<String>) = (row.get(2)?, row.get(6)?);
-            let outcome: Option<String> = row.get(3)?;
-            let attempts: Vec<PastAttempt> = serde_json::from_str(&row.get::<_, String>(12)?)?;
+            let (command, source): (String, Option<String>) = (row.get(1)?, row.get(5)?);
+            let outcome: Option<String> = row.get(2)?;
+            let attempts: Vec<PastAttempt> = serde_json::from_str(&row.get::<_, String>(11)?)?;
             let mut job = Job {
                 job: id,
-                key: row.get(1)?,
-                command: command_of(&command, row.get(11)?)?,
+                command: command_of(&command, row.get(10)?)?,
                 closed: outcome.is_some(),
                 state: outcome.unwrap_or_default(),
-                submitter: row.get(4)?,
-                project: row.get(5)?,
+                submitter: row.get(3)?,
+                project: row.get(4)?,
                 source: source.map(|s| serde_json::from_str(&s)).transpose()?,
-                result: row.get(7)?,
-                delivered: row.get(8)?,
+                result: row.get(6)?,
+                delivered: row.get(7)?,
                 attempt: attempts.last().map(|last| last.attempt),
                 attempts,
                 placed_seconds_ago: None,
@@ -944,8 +940,8 @@ impl Coordinator {
                 let ago = wire::now_ms(self.scale).saturating_sub(alloc.since);
                 job.placed_seconds_ago = Some(ago / SECOND_MS);
             } else if !job.closed {
-                let paths: Vec<String> = serde_json::from_str(&row.get::<_, String>(10)?)?;
-                job.state = self.why_it_waits(id, row.get(9)?, &paths)?;
+                let paths: Vec<String> = serde_json::from_str(&row.get::<_, String>(9)?)?;
+                job.state = self.why_it_waits(id, row.get(8)?, &paths)?;
             }
             jobs.push(job);
         }

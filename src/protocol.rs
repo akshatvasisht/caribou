@@ -318,7 +318,6 @@ pub struct Heard {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Follow {
     pub job: i64,
-    pub key: Option<String>,
     pub attempt: Option<i64>,
     pub at: u64,
     pub state: Option<String>,
@@ -378,7 +377,6 @@ impl std::fmt::Display for PastAttempt {
 #[derive(Serialize, Deserialize)]
 pub struct Job {
     pub job: i64,
-    pub key: String,
     pub command: Vec<String>,
     pub state: String,
     pub closed: bool,
