@@ -1,6 +1,6 @@
 # Caribou
 
-A scheduler and load balancer for one owner's machines on one Tailscale network. It takes a command, picks where it
+A job scheduler for one owner's machines on one Tailscale network. It takes a command, picks where it
 runs, starts it fast, and recovers it. Its main users are coding agents in T3 Code. A Rust program does the work,
 and a kernel in Lean, `cariboukernel`, takes every scheduling decision. "The pool" is the machines together.
 

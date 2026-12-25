@@ -4,7 +4,7 @@
 
 <h1 align="center">Caribou</h1>
 
-<p align="center">A job scheduler and load balancer for your own Linux machines.</p>
+<p align="center">A job scheduler for your own Linux machines.</p>
 
 Caribou runs a shell command on whichever of your machines should finish it first. It is designed for coding agents and
 works from any shell.
@@ -18,71 +18,64 @@ test result: ok. 6 passed; 0 failed
 caribou: job 1798182179123 completed after 10 s, exit code 0
 ```
 
-## Features
-
-- **Runs uncommitted code.** Sends your working tree, streams the output, and returns the exit code and the files you
-  name.
-- **Places each job where it should finish first.** Accounts for machine speed, load, queued work, and earlier runs of
-  the same command.
-- **Learns what a command needs.** Reserves the cores and memory that earlier runs used, unless you set `--cores`,
-  `--ram-mb`, or `--vram-mb`.
-- **Recovers from failures.** Reruns the jobs of a lost machine on another one, from a checkpoint with `--resume`.
-- **Shares the machines.** Submitters take turns, and `--parts` runs a job array on several machines.
+- **Uncommitted code.** Sends your working tree, streams the output, and returns the exit code and the files you name.
+- **Placement by finish time.** Accounts for machine speed, load, queued work, and earlier runs of the same command.
+- **Learned resource needs.** Reserves the cores and memory that earlier runs used, unless you set them.
+- **Failure recovery.** Reruns the jobs of a lost machine on another one, from a checkpoint if the command saves one.
+- **Fair sharing.** Submitters take turns, so one with many jobs does not block the rest.
 - **Formal verification.** Proved in Lean: the scheduler never overbooks a machine or loses a job. Model-checked in
   TLA+: no job runs on two machines at once.
 
-## Architecture
+## Installation
 
-- **Coordinator.** Runs on one machine. Keeps the queue and history in SQLite, and code and results in a Git repository.
-  The command line and the workers connect only to it. While it is down, running jobs go on until their leases end, and
-  no new ones start.
-- **Scheduler.** A separate Lean program that decides where each job goes. It keeps no state: the coordinator sends it
-  the current state with each event, and saves the new state before acting on it.
-- **Worker.** Runs on every machine that takes jobs, each job in its own systemd scope with a memory limit. Heartbeats
-  renew a lease on every job. A worker that loses contact stops its jobs before their leases end, and only then do they
-  start on another machine.
+> **Security:** jobs run as your user, without a sandbox. With several machines, every user and program on your
+> [Tailscale](https://tailscale.com) devices can submit jobs.
 
-## Getting started
+Caribou needs Linux with systemd, and Git 2.41 or newer. It is built from source with [Rust](https://rustup.rs) and
+[Lean](https://lean-lang.org/install/).
 
-> **Security:** jobs run as your user, without a sandbox. With [Tailscale](https://tailscale.com), every user and
-> program on your devices can submit jobs.
+### One machine
 
-You need Linux with systemd, Git 2.41 or newer, [Rust](https://rustup.rs), and [Lean](https://lean-lang.org/install/).
+```
+git clone https://github.com/akshatvasisht/caribou && cd caribou
+cargo install --path .
+(cd lean && lake build) && install lean/.lake/build/bin/cariboukernel ~/.cargo/bin
+```
 
-1. Build and install Caribou on each machine:
+Start the coordinator and a worker, and run a job:
 
-   ```
-   git clone https://github.com/akshatvasisht/caribou && cd caribou
-   (cd lean && lake build)
-   cargo install --path .
-   loginctl enable-linger   # start the services at boot and keep them after logout
-   ```
+```
+caribou coordinator
+caribou worker
+caribou run -- hostname
+```
 
-2. Create `~/.config/caribou/settings.json` on each machine, with full paths:
+systemd keeps both running. To start them at boot, before you log in, run `loginctl enable-linger`.
+
+### More machines
+
+1. Put all machines in one Tailscale network. Machines with a Tailscale tag are refused.
+
+2. On every machine, create `~/.config/caribou/settings.json` with the Tailscale address of the machine that runs the
+   coordinator:
 
    ```json
-   {
-     "listen": "127.0.0.1:7171",
-     "kernel": "/home/you/caribou/lean/.lake/build/bin/cariboukernel",
-     "data": "/home/you/.local/share/caribou"
-   }
+   { "listen": "100.101.102.103:7171" }
    ```
 
-   `listen` is the address of the coordinator. For more than one machine, use the coordinator's Tailscale address on all
-   of them. Machines with a Tailscale tag are refused.
+3. On that machine, stop the coordinator and the worker with the commands that they printed, and start them again.
 
-3. Start the services. With Tailscale, `NAME` is the machine's Tailscale name, with `_` for each dash.
-
-   ```
-   caribou coordinator      # on one machine
-   caribou worker NAME      # on every machine that runs jobs
-   ```
-
-4. Run a job. This one prints the name of the machine that ran it:
+4. On each other machine, install Caribou without the Lean part, and start a worker:
 
    ```
-   caribou run -- hostname
+   cargo install --git https://github.com/akshatvasisht/caribou
+   caribou worker
    ```
+
+A machine that only submits jobs needs no worker. If a machine's Tailscale name is not its hostname, pass it to
+`caribou worker`, with `_` for each dash.
+
+### Coding agents
 
 To let Claude Code use Caribou in every project, link the skill:
 
@@ -94,42 +87,55 @@ mkdir -p ~/.claude/skills && ln -s "$PWD/skills/caribou" ~/.claude/skills/caribo
 
 | Task | Command |
 |---|---|
-| Submit a job without waiting for it | `caribou submit -- ./train.sh` |
-| Follow a job | `caribou attach JOB` |
-| Show the pool, or one job | `caribou status`, `caribou status JOB` |
-| Cancel a job | `caribou cancel JOB` |
-| Fetch the files that a job makes | `caribou run --out dist -- npm run build` |
+| Run a command and wait for it | `caribou run -- cargo test` |
+| Fetch the files that it makes | `caribou run --out dist -- npm run build` |
 | Send a file that Git ignores | `caribou run --in labels.csv -- ./train.sh` |
 | Use only machines that have a dataset | `caribou run --in /data/images -- ./train.sh` |
+| Reserve more memory | `caribou run --ram-mb 8000 -- cargo build` |
+| Continue from a checkpoint after a failure | `caribou run --resume checkpoints -- ./train.sh` |
+| Split work over machines | `caribou run --parts 4 -- pytest --splits 4 --group {part}` |
+| Submit without waiting | `caribou submit -- ./train.sh` |
+| Follow, inspect, or cancel a job | `caribou attach JOB`, `caribou status JOB`, `caribou cancel JOB` |
+| Show the machines and jobs | `caribou status` |
 
 `caribou help run` lists all options.
 
-- **Dependencies.** Caribou does not send files that Git ignores, such as `node_modules`. Install them with a setup
-  script in `t3.json`. It runs once per copy of the project, and again when the script changes:
+**Dependencies.** Files that Git ignores, such as `node_modules`, are not sent. Install them with a setup script in
+`t3.json`. It runs once per copy of the project, and again when the script changes:
 
-  ```json
-  { "scripts": [{ "name": "Setup", "command": "npm ci", "runOnWorktreeCreate": true }] }
-  ```
-
-- **Limits.** A new command gets 1 GB of memory and is stopped if it uses more, unless you pass `--ram-mb`. Later runs
-  book what it used. Cores are a share, not a limit. GPU memory is booked but not enforced.
-- **Docker.** Containers run outside a job's limits, and Caribou does not see what they use. Run them with
-  `docker run --init` and without `-d`, so that they stop with the job.
-- **Exit code 125.** Caribou could not finish the job or fetch its files, and it prints the reason. Any other exit code
-  comes from the command.
+```json
+{ "scripts": [{ "name": "Setup", "command": "npm ci", "runOnWorktreeCreate": true }] }
+```
 
 ## Configuration
 
-[defaults.json](defaults.json) lists all other settings. Override any of them in your `settings.json`. This example
-lends six cores of one machine, and none while someone is using it:
+Settings go into `~/.config/caribou/settings.json`. [defaults.json](defaults.json) lists them with their defaults. This
+example lends six cores of one machine, and none while someone is using it:
 
 ```json
-"machines": { "desktop": { "cores": 6, "yields_to_owner": true } }
+{ "machines": { "desktop": { "cores": 6, "yields_to_owner": true } } }
 ```
 
-To apply new settings or an upgrade, stop each service with the `systemctl` command that it printed when it started.
-Then start it again. All machines must run the same version.
+Restart the services to apply a change. All machines must show the same `caribou --version`.
 
-## Development
+## How it works
 
-[AGENTS.md](AGENTS.md) has the rules and checks for contributors.
+- The **coordinator** runs on one machine. It keeps the queue and history in SQLite, and code and results in a Git
+  repository. The command line and the workers connect only to it.
+- The **scheduler** is a separate Lean program that decides where each job goes. It keeps no state: the coordinator
+  sends it the current state with each event, and saves the new state before acting on it.
+- A **worker** runs on every machine that takes jobs. It runs each job in its own systemd scope and renews a lease on
+  it with heartbeats. If it loses contact, it stops its jobs before their leases end, and only then do they start on
+  another machine.
+
+## Limitations
+
+- **Memory.** A new command gets 1 GB and is stopped if it uses more, unless you pass `--ram-mb`.
+- **Cores and GPUs.** Reserved cores are a share, not a limit. GPU memory is reserved but not enforced.
+- **Docker.** A container runs outside the job's limits. Use `docker run --init` without `-d`, so that it stops with the
+  job.
+- **Coordinator.** While it is down no new jobs start, and running ones stop when their leases end.
+
+## Contributing
+
+[AGENTS.md](AGENTS.md) has the rules and checks.
