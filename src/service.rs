@@ -1,6 +1,7 @@
 use crate::tool;
 use crate::wire::{Res, SETTINGS_VARIABLE, Settings, TIMEOUT, say};
 use std::os::unix::net::UnixDatagram;
+use std::path::Path;
 use std::process::Command;
 
 pub fn systemctl(args: &[&str]) -> Res<String> {
@@ -76,13 +77,16 @@ pub fn start(settings: &Settings, unit: &str, args: &[&str], more: &str) -> Res<
     }
     let file = settings.data.join(unit);
     let path = format!("PATH={}", std::env::var("PATH")?);
-    let chosen = format!("{SETTINGS_VARIABLE}={}", settings.file.display());
+    let chosen = settings.file.iter().map(|file| {
+        let chosen = format!("{SETTINGS_VARIABLE}={}", file.display());
+        format!("Environment={}\n", quoted(&chosen))
+    });
+    let chosen: String = chosen.collect();
     let text = format!(
         "[Unit]\nStartLimitIntervalSec=0\n[Service]\nType=notify\nRestart=always\nRestartSec=1\n\
-         WatchdogSignal=SIGKILL\n{more}\nEnvironment={}\nEnvironment={}\nWorkingDirectory=-{}/\n\
+         WatchdogSignal=SIGKILL\n{more}\nEnvironment={}\n{chosen}WorkingDirectory=-{}/\n\
          ExecStart={} {}\n[Install]\nWantedBy=default.target\n",
         quoted(&path),
-        quoted(&chosen),
         std::env::current_dir()?
             .display()
             .to_string()
@@ -103,5 +107,10 @@ pub fn start(settings: &Settings, unit: &str, args: &[&str], more: &str) -> Res<
         return not_ready();
     }
     let said = systemctl(&["show", "--property=StatusText", "--value", unit])?;
-    say(&format!("started {}\n{where_to}", said.trim()))
+    say(&format!("started {}\n{where_to}", said.trim()))?;
+    let lingers = Path::new("/var/lib/systemd/linger").join(std::env::var("USER")?);
+    if !lingers.exists() {
+        say("it runs only while you are logged in; to change that: loginctl enable-linger")?;
+    }
+    Ok(())
 }

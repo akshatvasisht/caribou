@@ -1106,7 +1106,10 @@ pub fn run(settings: &Settings) -> Res<()> {
     let mut cleaned: Option<Instant> = None;
     let mut held: Vec<Held> = Vec::new();
     println!("coordinator ready on {address}");
-    service::ready("", coordinator.config.hang_limit / coordinator.scale)?;
+    service::ready(
+        &format!("at {address}"),
+        coordinator.config.hang_limit / coordinator.scale,
+    )?;
     loop {
         still_alive()?;
         if cleaned.is_none_or(|t| t.elapsed() > Duration::from_millis(DAY_MS)) {

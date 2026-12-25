@@ -93,7 +93,7 @@ impl Git<'_> {
                 .command(&["-c", "protocol.ext.allow=always"])
                 .args(if tries == 0 { first } else { &[] })
                 .args(args)
-                .env(SETTINGS_VARIABLE, &settings.file)
+                .envs(settings.file.iter().map(|file| (SETTINGS_VARIABLE, file)))
                 .stdin(Stdio::null())
                 .output()?;
             if out.status.success() {

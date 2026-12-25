@@ -382,7 +382,12 @@ impl Worker {
             .arg("job")
             .arg(self.file(attempt, "order"))
             .arg(self.file(attempt, "report"))
-            .env(SETTINGS_VARIABLE, &self.settings.file)
+            .envs(
+                self.settings
+                    .file
+                    .iter()
+                    .map(|file| (SETTINGS_VARIABLE, file)),
+            )
             .env("CARIBOU_JOB", attempt.0.to_string())
             .env("CARIBOU_ATTEMPT", attempt.1.to_string())
             .stdin(Stdio::null())
@@ -804,20 +809,34 @@ pub fn goodbye(settings: &Settings, name: &str) -> Res<()> {
 /// Jobs read the settings their worker started with, so that a mistake in the file fails none of them.
 fn keep_settings(settings: &Settings, dir: &Path) -> Res<Settings> {
     let file = dir.join("settings.json");
-    std::fs::copy(&settings.file, &file)?;
+    match &settings.file {
+        Some(own) => std::fs::copy(own, &file).map(drop)?,
+        None => std::fs::write(&file, "{}")?,
+    }
     Ok(Settings {
-        file,
+        file: Some(file),
         ..settings.clone()
     })
 }
 
-pub fn run(settings: &Settings, name: &str) -> Res<()> {
+/// As the coordinator names a machine from its Tailscale name.
+fn own_name() -> Res<String> {
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")?.to_lowercase();
+    let first = host.trim_end().split('.').next().unwrap_or("");
+    Ok(first.replace('-', "_"))
+}
+
+pub fn run(settings: &Settings, name: Option<String>) -> Res<()> {
+    let name = &*name.map_or_else(own_name, Ok)?;
     if name.is_empty()
         || !name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     {
-        return Err("a worker name may only have lowercase letters, digits and _".into());
+        return Err(format!(
+            "{name:?}: a worker name may only have lowercase letters, digits and _"
+        )
+        .into());
     }
     code::check_git()?;
     let unit = worker_unit(name);

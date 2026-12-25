@@ -62,8 +62,9 @@ const DEFAULTS: &str = include_str!("../defaults.json");
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    /// None if there is no such file: every setting has a default.
     #[serde(skip)]
-    pub file: PathBuf,
+    pub file: Option<PathBuf>,
     pub listen: String,
     pub kernel: PathBuf,
     pub data: PathBuf,
@@ -113,18 +114,25 @@ fn real_time() -> NonZeroU64 {
 
 impl Settings {
     pub fn load() -> Res<Settings> {
-        let path = std::env::var(SETTINGS_VARIABLE).or_else(|_| {
-            std::env::var("HOME").map(|home| format!("{home}/.config/caribou/settings.json"))
-        })?;
-        let text = std::fs::read_to_string(&path).map_err(|e| {
-            format!("{path}: {e}. It needs listen, kernel and data, as Caribou's README.md shows")
-        })?;
-        let mut settings = Settings::parse(&text).map_err(|e| format!("{path}: {e}"))?;
-        settings.file = Path::new(&path).canonicalize()?;
-        Ok(settings)
+        let home = std::env::var("HOME")?;
+        let usual = format!("{home}/.config/caribou/settings.json");
+        let path = match std::env::var(SETTINGS_VARIABLE) {
+            Ok(named) => named,
+            Err(_) if Path::new(&usual).exists() => usual,
+            Err(_) => return Settings::parse("{}", &home),
+        };
+        let read = || -> Res<Settings> {
+            let mut settings = Settings::parse(&std::fs::read_to_string(&path)?, &home)?;
+            settings.file = Some(Path::new(&path).canonicalize()?);
+            Ok(settings)
+        };
+        read().map_err(|e| format!("{path}: {e}").into())
     }
-    fn parse(own: &str) -> Res<Settings> {
+    fn parse(own: &str, home: &str) -> Res<Settings> {
         let mut all: serde_json::Map<String, Value> = serde_json::from_str(DEFAULTS)?;
+        let kernel = std::env::current_exe()?.with_file_name("cariboukernel");
+        all.insert("kernel".into(), serde_json::to_value(kernel)?);
+        all.insert("data".into(), format!("{home}/.local/share/caribou").into());
         all.extend(serde_json::from_str::<serde_json::Map<String, Value>>(own)?);
         let settings: Settings = serde_json::from_value(all.into())?;
         if settings.most_time_saving_percent.get() > 100 {
@@ -200,8 +208,8 @@ pub fn fingerprint(text: &str) -> i32 {
 }
 
 /// Another version could take a message for something else, or not understand the reply to one that counted.
-fn version() -> Value {
-    fingerprint(include_str!("protocol.rs")).into()
+pub fn version() -> i32 {
+    fingerprint(include_str!("protocol.rs"))
 }
 
 pub fn read_request(input: &mut impl BufRead) -> Res<Request> {
@@ -228,7 +236,7 @@ pub fn write(mut stream: &TcpStream, message: &impl Serialize) -> Res<()> {
 
 pub fn write_request(stream: &TcpStream, request: &Request) -> Res<()> {
     let mut message = serde_json::to_value(request)?;
-    message["version"] = version();
+    message["version"] = version().into();
     write(stream, &message)
 }
 
@@ -312,13 +320,14 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_unknown_or_impossible_setting_is_refused() {
+    fn an_unknown_or_impossible_setting_is_refused() {
         let refusal = |more: &str| {
             let text = format!(r#"{{"listen": "", "data": "/d"{more}}}"#);
-            Settings::parse(&text).err().map(|e| e.to_string())
+            Settings::parse(&text, "/home/me")
+                .err()
+                .map(|e| e.to_string())
         };
         for (more, why) in [
-            ("", "missing field `kernel`"),
             (r#", "kernel": "~/k""#, "full paths"),
             (
                 r#", "kernel": "/k", "machines": {"a": {"core": 2}}"#,

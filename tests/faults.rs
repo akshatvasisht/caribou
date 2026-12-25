@@ -1442,11 +1442,38 @@ fn a_mistake_in_the_settings_fails_no_job_of_a_running_worker() {
 }
 
 #[test]
+fn one_machine_needs_no_settings() {
+    let mut pool = Pool::coordinator(&[], 1);
+    pool.kill_coordinator();
+    let own = pool.dir.join("bin/caribou");
+    std::fs::copy(env!("CARGO_BIN_EXE_caribou"), &own).unwrap();
+    std::os::unix::fs::symlink(KERNEL, pool.dir.join("bin/cariboukernel")).unwrap();
+    let caribou = |args: &[&str]| {
+        let mut caribou = Command::new(&own);
+        caribou.args(args).env_remove("CARIBOU_SETTINGS");
+        caribou.env("HOME", &pool.dir);
+        caribou
+    };
+    let (_, _, said) = result(&mut caribou(&["status"]));
+    assert!(said.is_empty() || said.contains("127.0.0.1:7171"), "{said}");
+    let settings = pool.dir.join(".config/caribou/settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let listen = json!({"listen": format!("127.0.0.1:{}", pool.port)});
+    write(&settings, &listen.to_string());
+    let mut coordinator = caribou(&["coordinator", "here"]).spawn().unwrap();
+    pool.wait("start", |_| result(&mut caribou(&["status"])).0 == 0);
+    coordinator.kill().unwrap();
+    coordinator.wait().unwrap();
+    assert!(pool.dir.join(".local/share/caribou/caribou.db").exists());
+}
+
+#[test]
 fn a_mistake_in_the_arguments_is_named_and_sends_nothing() {
     let pool = Pool::coordinator(&[], 1);
+    let dashed = pool.name(0) + "-";
     let mut nowhere = pool.command(&["status"]);
     let (_, _, said) = result(nowhere.env("CARIBOU_SETTINGS", "/nowhere"));
-    assert!(said.contains("README.md"), "{said}");
+    assert!(said.contains("/nowhere: "), "{said}");
     for (args, says) in [
         (&["statsu"][..], "'status'"),
         (&["run", "cargo", "test"], "-- <COMMAND>"),
@@ -1454,6 +1481,7 @@ fn a_mistake_in_the_arguments_is_named_and_sends_nothing() {
         (&["run", "--"], "<COMMAND>"),
         (&["attach", "1", "2"], "'2'"),
         (&["cancel", "999"], "no such job"),
+        (&["worker", &dashed], "lowercase letters"),
     ] {
         let (code, shown, said) = result(&mut pool.command(args));
         assert!(

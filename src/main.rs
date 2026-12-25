@@ -23,6 +23,7 @@ use protocol::{
 use std::io::Write;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use wire::{NOT_THE_COMMAND, Res, Settings, call, insist, say};
 
 const EXIT_CODES: &str = "Example: caribou run --out dist -- npm run build
@@ -30,9 +31,17 @@ const EXIT_CODES: &str = "Example: caribou run --out dist -- npm run build
 Exit code 125: the command did not run to its own end or what it made at --out is not here, for the reason shown,
 such as too little memory, a failed setup, a cancel or a mistake in these arguments";
 
+static VERSION: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{} protocol {:08x}",
+        env!("CARGO_PKG_VERSION"),
+        wire::version()
+    )
+});
+
 /// Runs commands on whichever of your machines suits them best
 #[derive(Parser)]
-#[command(name = "caribou", after_help = EXIT_CODES)]
+#[command(name = "caribou", version = VERSION.as_str(), after_help = EXIT_CODES)]
 enum Do {
     /// Runs a command, shows its output, exits with its code
     #[command(after_help = EXIT_CODES)]
@@ -60,7 +69,10 @@ enum Do {
         here: Option<String>,
     },
     /// The same for a worker, on each machine that runs jobs
-    Worker { name: String },
+    Worker {
+        /// The machine's own name if not given
+        name: Option<String>,
+    },
     #[command(hide = true)]
     Job { order: PathBuf, report: PathBuf },
     #[command(hide = true)]
@@ -325,10 +337,7 @@ fn status(settings: &Settings, job: Option<i64>, json: bool) -> Res<()> {
             show_machine(&mut out, machine)?;
         }
         if shown.nodes.is_empty() {
-            writeln!(
-                out,
-                "no machine has joined yet: run caribou worker NAME on each"
-            )?;
+            writeln!(out, "no machine has joined yet: run caribou worker on each")?;
         }
     }
     for one in &shown.jobs {
@@ -374,7 +383,7 @@ fn obey(what: Do) -> Res<i32> {
         }
         Do::Coordinator { here: Some(_) } => coordinator::run(settings)?,
         Do::Coordinator { here: None } => coordinator::start(settings)?,
-        Do::Worker { name } => worker::run(settings, &name)?,
+        Do::Worker { name } => worker::run(settings, name)?,
         Do::Job { order, report } => runner::run(settings, &order, &report)?,
         Do::Git { service } => code::connect(settings, &service)?,
         Do::Goodbye { name } => worker::goodbye(settings, &name)?,
