@@ -88,9 +88,10 @@ enum Do {
 
 #[derive(Args)]
 struct Work {
-    /// Learned from earlier runs if not given, as is --ram-mb
+    /// Learned from earlier runs if not given
     #[arg(long, value_name = "N")]
     cores: Option<u64>,
+    /// Memory limit. Learned as well, so set it for a new command that needs much
     #[arg(long, value_name = "N")]
     ram_mb: Option<u64>,
     /// GPU memory, which is not learned. Without it the command sees no GPU
@@ -104,7 +105,7 @@ struct Work {
     #[arg(long, value_name = "PATH")]
     out: Vec<String>,
     /// What the command saves as it runs and can continue from. If its machine is lost, the next one gets the last
-    /// whole save
+    /// whole save. Write each save under another name, then rename it
     #[arg(long, value_name = "PATH")]
     resume: Vec<String>,
     /// Uses only this machine
@@ -114,6 +115,7 @@ struct Work {
     /// is the worst one
     #[arg(long, value_name = "N")]
     parts: Option<NonZeroU32>,
+    /// Not run by a shell: for &&, |, > or NAME=value, use sh -c '...'
     #[arg(last = true, required = true)]
     command: Vec<String>,
 }
