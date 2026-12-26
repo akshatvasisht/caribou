@@ -4,7 +4,7 @@
 
 <h1 align="center">Caribou</h1>
 
-<p align="center">A job scheduler for your own Linux machines.</p>
+<p align="center">A job scheduler for your Linux machines.</p>
 
 Caribou runs a shell command on whichever of your machines should finish it first. It is designed for coding agents and
 works from any shell.
