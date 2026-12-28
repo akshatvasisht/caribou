@@ -1165,12 +1165,12 @@ pub fn run(settings: &Settings) -> Res<()> {
         if cleaned.is_none_or(|t| t.elapsed() > Duration::from_millis(DAY_MS)) {
             survive("old history not deleted", coordinator.forget_old_history())?;
             let (data, store) = (coordinator.data.clone(), coordinator.store.clone());
-            let full = coordinator.disk_full;
+            let (full, reserve) = (coordinator.disk_full, coordinator.settings.disk_reserve_mb);
             std::thread::spawn(move || {
                 if !full && let Err(e) = database::back_up(&data) {
                     println!("the database was not backed up: {e}");
                 }
-                if let Err(e) = code::repack(&store) {
+                if let Err(e) = code::repack(&store, reserve) {
                     println!("unneeded code and results not deleted: {e}");
                 }
             });

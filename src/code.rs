@@ -1,5 +1,5 @@
 use crate::folder;
-use crate::machine::measure;
+use crate::machine::{disk_free_mb, measure};
 use crate::protocol::{self, PART, Request, Source, Status};
 use crate::wire::{self, MB, Refused, Res, SETTINGS_VARIABLE, STALLED, Settings};
 use serde::Deserialize;
@@ -621,6 +621,8 @@ pub fn open_store(store: &Path) -> Res<()> {
     std::fs::create_dir_all(store)?;
     delete_locks(store)?;
     at(store).run(&["init", "--quiet", "--bare"])?;
+    at(store).run(&["config", "core.bigFileThreshold", "32m"])?;
+    at(store).run(&["config", "receive.autogc", "false"])?;
     Ok(())
 }
 
@@ -659,8 +661,12 @@ pub fn delete_unneeded(folder: &Path) -> Res<()> {
     at(folder).run(&args).map(drop)
 }
 
-pub fn repack(store: &Path) -> Res<()> {
+pub fn repack(store: &Path, reserve_mb: u64) -> Res<()> {
     delete_unneeded(store)?;
+    let needed = reserve_mb + measure(&store.join("objects")).0 / MB;
+    if disk_free_mb(store)? < needed {
+        return Err(format!("it needs {needed} MB of free disk").into());
+    }
     let options = [
         "core.fsync=all",
         "repack.updateServerInfo=false",
