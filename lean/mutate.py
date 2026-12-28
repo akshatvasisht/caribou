@@ -1,5 +1,3 @@
-"""Breaks the project on purpose, one way at a time. Every break must fail `lake build`.
-Run after changing any definition: python3 mutate.py"""
 import os, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 

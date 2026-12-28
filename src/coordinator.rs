@@ -31,8 +31,7 @@ use std::time::{Duration, Instant};
 const TAIL_BYTES: u64 = 2000;
 const CLOSED_JOBS_SHOWN: i64 = 20;
 const NO_SUCH_JOB: &str = "no such job";
-/// The number of an event is the length of all logged up to it, so that one range of numbers bounds the log's size,
-/// however large its events are.
+/// An event's number is the length of all logged up to it, so a range of numbers has a known size.
 const EVENT_LOG_BYTES: i64 = 16 << 20;
 
 struct Held {
@@ -413,7 +412,6 @@ impl Coordinator {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// An error exit counts only if the same code and command finished well on another machine.
     fn machines_in_trouble(&self) -> Res<Vec<(i64, (i64, i64))>> {
         let mut query = self.db.prepare_cached(
             "SELECT nodes.id, count(DISTINCT job), max(ended) FROM nodes JOIN attempts AS bad ON machine = nodes.id
@@ -430,7 +428,6 @@ impl Coordinator {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// A run that continued from saved progress has no time.
     fn runs_like(&self, job: i64) -> Res<HashMap<i64, Vec<u64>>> {
         let most = self.settings.learn_from_runs;
         let mut query = self.db.prepare_cached(
@@ -453,8 +450,6 @@ impl Coordinator {
         Ok(runs)
     }
 
-    /// What a command used lately. No crashed or cancelled run pushes out one that shows what it needs. If it needs a
-    /// path, also where it ran: booking more than any of those machines has would leave the job waiting for ever.
     fn used_before(&self, request: &Submit) -> Res<(Amounts, Option<Vec<i64>>)> {
         let mut query = self.db.prepare_cached(
             "SELECT max(peak_mb), CAST(max((cpu_ms + run_ms - 1) / run_ms) AS INTEGER), json_group_array(DISTINCT machine) FROM
@@ -545,7 +540,6 @@ impl Coordinator {
         Ok(self.has_now(Some(node), attempt) || self.db.query_row(before, ended, |r| r.get(0))?)
     }
 
-    /// A join delayed by the network must not take back jobs the worker has started since.
     fn is_next_join(&self, node: i64, joins: i64) -> Res<bool> {
         let counted = self.db.execute(
             "UPDATE nodes SET joins = joins + 1 WHERE id = ?1 AND joins = ?2",
@@ -636,7 +630,6 @@ impl Coordinator {
         Ok(Done {})
     }
 
-    /// It lasts through every restart, since only the owner knows when the machine is ready again.
     fn drain(&mut self, drain: &Drain) -> Res<Done> {
         let node = self.known(&drain.machine)?;
         let change = "UPDATE nodes SET drained = ?2 WHERE id = ?1";
@@ -658,7 +651,7 @@ impl Coordinator {
         Ok(Some(Assigned { jobs }))
     }
 
-    /// The worker deletes its copy of the output once this is answered.
+    /// Sync before answering: the worker then deletes its copy of the output.
     fn end(&mut self, ended: Ended) -> Res<InPool<Done>> {
         let Some(node) = self.heard_from(&ended.worker)? else {
             return Ok(None);
@@ -673,7 +666,6 @@ impl Coordinator {
         Ok(Some(Done {}))
     }
 
-    /// A nearly full disk still takes the start of each output, which is small, or no job that ends could be reported.
     fn output(&mut self, output: &Output) -> Res<InPool<Stored>> {
         let Some(node) = self.heard_from(&output.worker)? else {
             return Ok(None);
@@ -771,7 +763,6 @@ impl Coordinator {
         Ok(orders)
     }
 
-    /// Writes at the position given, so a repeated or late message changes nothing.
     fn save_output(&self, output: &Output) -> Res<()> {
         let mut file = File::options()
             .create(true)
@@ -1098,7 +1089,6 @@ fn is_fatal(e: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
     e.is::<Fatal>() || database.is_some_and(|e| e.sqlite_error_code().is_some())
 }
 
-/// A broken database or clock ends the coordinator. Anything else is only this request's problem.
 fn answer(result: Res<Answer>) -> Res<Answer> {
     match result {
         Err(e) if is_fatal(&*e) => Err(e),
@@ -1117,8 +1107,7 @@ fn survive(what: &str, done: Res<()>) -> Res<()> {
     }
 }
 
-/// A clock that is ahead ends leases early, and then a job could run twice. The kernel forgets that it
-/// was set after hours without internet.
+/// `NTPSynchronized` turns back to `no` after hours without internet; the file stays.
 fn clock_was_set() -> bool {
     let args = ["show", "--property=NTPSynchronized", "--value"];
     let said = tool::ask("timedatectl", &args, tool::QUICK);

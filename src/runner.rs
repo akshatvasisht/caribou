@@ -14,13 +14,11 @@ use std::time::{Duration, Instant};
 
 const NOT_FOUND: i32 = 127;
 const NOT_RUNNABLE: i32 = 126;
-/// SIGHUP, SIGINT, SIGKILL and SIGTERM. A program that ends by any other signal crashed by itself.
 const FROM_OUTSIDE: [i32; 4] = [1, 2, 9, 15];
 const CRASHED: i32 = 128;
 const SAMPLE: Duration = Duration::from_millis(100);
-/// When the machine runs out of memory, a job should die before the worker, which would take every job along.
 const KILLED_FIRST: &str = "1000";
-/// AMD's HIP reads it too, but takes an empty one for not set.
+/// HIP takes an empty value for not set.
 const NO_GPU: (&str, &str) = ("CUDA_VISIBLE_DEVICES", "-1");
 
 pub struct Scope(PathBuf);
@@ -43,13 +41,13 @@ impl Scope {
             })
             .unwrap_or(0)
     }
-    /// Something was killed because the job reached its own limit, not because the machine was full.
+    /// `oom` is the job's own limit; `oom_kill` alone may be the machine running out.
     fn is_over_its_memory(&self) -> bool {
         ["oom", "oom_kill"]
             .iter()
             .all(|key| self.number("memory.events", key) > 0)
     }
-    /// Without file caches, which the system takes back when memory is short.
+    /// Not `memory.current`: it counts file caches, which are taken back when memory is short.
     pub fn memory(&self) -> u64 {
         self.number("memory.stat", "anon") + self.number("memory.stat", "shmem")
     }
@@ -65,7 +63,7 @@ pub struct Errand {
 }
 
 impl Outcome {
-    /// One line, as a tool may print more than fits in a request, and then no report would ever arrive.
+    /// One line, or a report too long for a request would never arrive.
     pub fn failed(why: &str, measured: Measured) -> Outcome {
         Outcome::Fail {
             why: why.lines().next().unwrap_or_default().into(),
@@ -82,7 +80,6 @@ impl Outcome {
     }
 }
 
-/// As a shell counts it. Nothing if the command was killed.
 fn exit_code(status: ExitStatus) -> Option<i64> {
     let crash = status.signal().filter(|s| !FROM_OUTSIDE.contains(s));
     let code = status.code().or(crash.map(|signal| CRASHED + signal));
@@ -132,7 +129,6 @@ impl Runner {
         })
     }
 
-    /// Python keeps what it prints to itself until it ends, and if it is killed that is lost.
     fn command(&self, words: &[&str], folder: &Path, hide_gpu: bool) -> Res<ExitStatus> {
         let (program, args) = words.split_first().ok_or("no command given")?;
         let status = Command::new(program)
@@ -154,7 +150,7 @@ impl Runner {
         })
     }
 
-    /// What it builds is used by later jobs too, which may book the GPU.
+    /// Sees the GPU even if the job booked none: later jobs use what it builds.
     fn set_up(&self) -> Res<bool> {
         let Some(source) = &self.errand.order.source else {
             return Ok(true);
@@ -347,8 +343,7 @@ impl Runner {
     }
 }
 
-/// What it leaves in `report` is how the worker learns it finished. Its output stays open for reading here too: if
-/// the worker dies, a command that prints would else be stopped by a signal and taken for one that failed.
+/// `_reader` stops SIGPIPE from killing a command that prints after its worker died.
 pub fn run(settings: &Settings, order: &Path, report: &Path) -> Res<()> {
     let _reader = std::fs::File::open("/proc/self/fd/1")?;
     std::fs::write("/proc/self/oom_score_adj", KILLED_FIRST)?;

@@ -4,11 +4,8 @@ use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// For tools that only look at this machine.
 pub const QUICK: Duration = Duration::from_secs(2);
 
-/// Runs a program and waits no longer than this, since a broken driver, disk or service can keep its own
-/// tools waiting for ever. Nothing if this machine does not have the program.
 pub fn output(tool: &str, args: &[&str], limit: Duration) -> Res<Option<Output>> {
     let started = Command::new(tool)
         .args(args)

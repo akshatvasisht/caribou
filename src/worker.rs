@@ -46,7 +46,6 @@ struct Worker {
     sent: HashMap<Attempt, u64>,
     round: Instant,
     more_output: bool,
-    /// Halved each time one is not answered, since a slow link must pass it before the request times out.
     piece: u64,
     reports: VecDeque<Ended>,
     refused: bool,
@@ -57,7 +56,6 @@ struct Running {
     lease: u64,
     child: Child,
     copy: PathBuf,
-    /// Closes with the output, which `child` holds open until it ends.
     writing: Receiver<()>,
 }
 
@@ -81,7 +79,6 @@ impl<E: Into<Box<dyn std::error::Error + Send + Sync>>> From<E> for Trouble {
     }
 }
 
-/// A size given in the settings is not measured: asking a busy GPU can take seconds.
 fn capacity(settings: &Settings, name: &str) -> Res<Amounts> {
     let own = settings.machines.get(name).cloned().unwrap_or_default();
     let all = std::thread::available_parallelism()?.get() as u64;
@@ -108,7 +105,6 @@ fn first_look(settings: &Settings, name: &str) -> Res<Option<(bool, Instant)>> {
     }
 }
 
-/// Looks for paths here because a dead network disk can take seconds to answer, and heartbeats cannot wait.
 /// After no answer any answer is news: a coordinator that was away gives no work to a machine it has not heard.
 fn listen_for_news(settings: Settings, worker: String, news: Arc<AtomicBool>, main: Thread) {
     let mut ask = News {
@@ -135,7 +131,6 @@ fn listen_for_news(settings: Settings, worker: String, news: Arc<AtomicBool>, ma
     }
 }
 
-/// Keeps what fits, and of the rest only the end, where a command says what went wrong.
 fn keep_both_ends(mut output: impl Read, log: &mut File, most: u64) -> std::io::Result<()> {
     if std::io::copy(&mut output.by_ref().take(most), log)? < most {
         return Ok(());
@@ -223,12 +218,10 @@ impl Worker {
         sleep(self.settings.pause());
     }
 
-    /// Leaves most of `stopTime` for the one request that may be timing out when the lease ends.
     fn grace(&self) -> Duration {
         Duration::from_millis(self.config.stop_time / self.scale / 3)
     }
 
-    /// A job so new that it has no unit yet is killed, and then looked for again.
     fn stop_units(patterns: &[String], mut starting: Vec<Child>) -> Res<()> {
         loop {
             let units = running_units(patterns)?;
@@ -277,7 +270,6 @@ impl Worker {
         self.dir.join("trash")
     }
 
-    /// Deleting can take minutes, so the main loop only moves the folder out of the way.
     fn throw_away(&self, path: Option<&Path>) -> Res<()> {
         let trash = self.trash();
         std::fs::create_dir_all(&trash)?;
@@ -324,7 +316,6 @@ impl Worker {
         Ok(())
     }
 
-    /// Rather the one that this worktree used last, where less has to be built again.
     fn free_copy(&self, order: &Order) -> Res<PathBuf> {
         let root = self.copies();
         let worktree = order.source.as_ref().map(|source| &source.top);
@@ -426,7 +417,6 @@ impl Worker {
         Ok(())
     }
 
-    /// Sends the next piece of an attempt's output. True if it was full, so there may be more.
     fn send_output(&mut self, attempt: Attempt) -> Result<bool, Trouble> {
         let at = self.sent.get(&attempt).copied().unwrap_or(0);
         let mut bytes = Vec::new();
@@ -465,7 +455,6 @@ impl Worker {
         Ok(full)
     }
 
-    /// False when it stopped early because a heartbeat is due.
     fn send_rest_of_output(&mut self, attempt: Attempt) -> Result<bool, Trouble> {
         while self.send_output(attempt)? {
             still_alive()?;
@@ -517,7 +506,6 @@ impl Worker {
         Ok(())
     }
 
-    /// What an earlier worker had no time to report.
     fn find_reports(&mut self) -> Res<()> {
         for file in folder::entries(&self.dir.join("attempts"))? {
             let name = file
@@ -543,8 +531,7 @@ impl Worker {
         Ok(())
     }
 
-    /// Joining takes back everything on this machine, and with it what finished but was not reported. This can take
-    /// longer than systemd waits for a program to be ready.
+    /// READY goes first: sending can take longer than systemd waits for it.
     fn send_last_reports(&mut self) -> Res<()> {
         if !self.reports.is_empty() {
             tell_systemd("READY=1\nSTATUS=and sending what had finished before")?;
@@ -565,7 +552,6 @@ impl Worker {
         }
     }
 
-    /// The coordinator then takes every earlier attempt back.
     fn join(&mut self) -> Res<()> {
         for (attempt, outcome) in self.stop(|_, _| true)? {
             if let Some(outcome) = outcome {
@@ -629,8 +615,6 @@ impl Worker {
         Ok(())
     }
 
-    /// The heartbeat goes first when it is due, as output may be too much for a slow link. Output waits for a pause, or a
-    /// job that prints steadily costs a request for every few bytes.
     fn talk(&mut self) -> Result<(), Trouble> {
         self.heartbeat()?;
         self.send_reports(false)?;
@@ -645,7 +629,6 @@ impl Worker {
         self.heartbeat()
     }
 
-    /// A report waits until its output is stored, but not if a join comes next, which takes back what is not reported.
     fn send_reports(&mut self, joining: bool) -> Result<(), Trouble> {
         while let Some(report) = self.reports.front().cloned()
             && !self.refused
@@ -798,9 +781,7 @@ impl Worker {
     }
 }
 
-/// systemd runs this when the worker has ended. If someone stopped it, what finished is reported, and its
-/// other jobs can start elsewhere at once and need not wait for the lease to end. If a report is left they do wait,
-/// since the next worker may still send it.
+/// `SERVICE_RESULT` is `success` only if someone stopped the worker.
 pub fn goodbye(settings: &Settings, name: &str) -> Res<()> {
     if std::env::var("SERVICE_RESULT").as_deref() != Ok("success") {
         return Ok(());
@@ -827,7 +808,6 @@ pub fn goodbye(settings: &Settings, name: &str) -> Res<()> {
     Ok(())
 }
 
-/// Jobs read the settings their worker started with, so that a mistake in the file fails none of them.
 fn keep_settings(settings: &Settings, dir: &Path) -> Res<Settings> {
     let file = dir.join("settings.json");
     match &settings.file {
@@ -840,7 +820,7 @@ fn keep_settings(settings: &Settings, dir: &Path) -> Res<Settings> {
     })
 }
 
-/// As the coordinator names a machine from its Tailscale name.
+/// Must match what `Access` makes of a Tailscale name, or the coordinator refuses this worker.
 fn own_name() -> Res<String> {
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname")?.to_lowercase();
     let first = host.trim_end().split('.').next().unwrap_or("");

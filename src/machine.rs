@@ -19,7 +19,6 @@ pub fn machine_time() -> (u64, u64) {
     (total - idle, total)
 }
 
-/// How often the machine could sort some numbers in a second. The best try counts, as other programs run too.
 pub fn speed() -> u64 {
     let tries = (0..20).map(|_| {
         let scattered = |n: u64| n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -40,7 +39,7 @@ pub fn disk_free_mb(folder: &Path) -> Res<u64> {
     Ok(text.lines().last().unwrap_or("").trim().parse()?)
 }
 
-/// An empty folder does not count: it may be where a disk belongs that is not mounted.
+/// `-not -empty`: an empty folder may be where a disk belongs that is not mounted.
 pub fn can_read(path: &str) -> bool {
     let args = "-maxdepth 0 -readable ( -not -type d -o -not -empty )".split(' ');
     let args: Vec<&str> = ["-L", path].into_iter().chain(args).collect();

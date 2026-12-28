@@ -1,35 +1,14 @@
-/-!
-# Timing
-
-These are statements about a cost model. They hold for whatever numbers are measured; they do not
-say the measurements are right. Core Lean only.
--/
-
 set_option autoImplicit false
-
-/-! ## Lease timing: when is it safe to hand a job to another machine?
-
-Worker and coordinator run on different clocks. All durations are natural numbers in one unit.
-Clock rates are bounded by the fractions `a/M` (slowest) and `b/M` (fastest). -/
 
 namespace Lease
 
-/-- `a/M` is the slowest clock rate we allow, `b/M` the fastest.  `L` is the lease length,
-`δ` the extra wait before re-queueing, `σ` the worst-case time from "worker decides to stop"
-(including its polling period) until nothing of that attempt is running. -/
 def MarginOK (M a b L δ σ : Nat) : Prop := L * M * b + σ * a * b ≤ (L + δ) * M * a
 
 instance (M a b L δ σ : Nat) : Decidable (MarginOK M a b L δ σ) :=
   inferInstanceAs (Decidable (_ ≤ _))
 
-/-- **Lease safety.**  Real times `r ≤ c ≤ q`:
-* `r`: the worker starts its lease timer (it does so *before* sending the renewal);
-* `c`: the coordinator receives the renewal and starts its timer;
-* `q`: the coordinator re-queues, only after its own timer shows `L + δ`.
-
-Assumptions: (hW) the worker obeys its timer: once a clock running at least at rate `a/M` has had
-time to count `L`, it is fully stopped `σ` later; (hC) the coordinator waited until a clock running at
-most at rate `b/M` could have counted `L + δ`.  Conclusion: the old attempt is dead by `q`. -/
+/-- Clocks run at rates from `a/M` to `b/M`. `L` is the lease, `δ` the extra wait, and `σ` the longest a stop takes.
+The worker starts its timer at `r`, before it sends the renewal, which arrives at `c`. The job is handed on at `q`. -/
 theorem lease_safe (M a b L δ σ : Nat) (ha : 0 < a) (hb : 0 < b)
     (margin : MarginOK M a b L δ σ)
     (r c q dead : Nat) (hrc : r ≤ c) (hcq : c ≤ q)

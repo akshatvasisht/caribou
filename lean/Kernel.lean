@@ -1,19 +1,7 @@
-/-!
-# Caribou kernel
-
-`step : State → Event → State` is the whole decision core. It is pure. Every event that would break
-an invariant is rejected or repaired, so callers cannot put it in a bad state.
-
-A job runs on one machine or is split over several. Both are the same thing here: a list of parts.
-Resource kinds are an arbitrary type `ι`, so adding a kind needs no new proof. Core Lean only.
--/
-
 set_option autoImplicit false
 set_option linter.unusedSectionVars false
 
 namespace Caribou
-
-/-! ## Resource vectors -/
 
 abbrev Res (ι : Type) := ι → Nat
 
@@ -38,31 +26,23 @@ end Res
 instance {k : Nat} : DecidableRel (Res.le (ι := Fin k)) :=
   fun a b => inferInstanceAs (Decidable (∀ i, a i ≤ b i))
 
-/-! ## Data -/
-
 inductive Mode
-  | up          -- accepts new work
-  | ownerBusy   -- holds no work, takes none
+  | up
+  | ownerBusy
   deriving DecidableEq, Repr
 
 structure Spec (ι : Type) where
   id : Nat
-  /-- Total needed, summed over every machine that runs a part. -/
   demand : Res ι
-  /-- Minimum that EVERY machine running a part must grant. Also how permissions are expressed:
-  a job that must stay local asks for 1 of a `local` resource that rented machines have 0 of. -/
   each : Res ι
-  /-- Attempts lost so far. This is the fencing token of the current or next attempt. -/
   attempts : Nat
 
 structure Node (ι : Type) where
   id : Nat
   cap : Res ι
   mode : Mode
-  /-- How fast it did a short test when it joined. -/
   speed : Nat
 
-/-- One machine's share of a job. Each part has its own lease, so losing any one machine is seen. -/
 structure Part (ι : Type) where
   node : Nat
   demand : Res ι
@@ -70,7 +50,6 @@ structure Part (ι : Type) where
 
 structure Alloc (ι : Type) where
   spec : Spec ι
-  /-- Its lease grows with the time since it was placed. -/
   since : Nat
   parts : List (Part ι)
 
@@ -78,7 +57,6 @@ structure State (ι : Type) where
   nodes : List (Node ι)
   queue : List (Spec ι)
   alloc : List (Alloc ι)
-  /-- Every job number below this was used. One that is neither waiting nor running is closed. -/
   next : Nat
   clock : Nat
 
@@ -89,22 +67,16 @@ def State.empty : State ι := ⟨[], [], [], 0, 0⟩
 def State.ids (s : State ι) : List Nat :=
   s.queue.map (·.id) ++ s.alloc.map (·.spec.id)
 
-/-- What the parts on the chosen machines were granted. -/
 def sum (on : Nat → Bool) : List (Part ι) → Res ι
   | [] => Res.zero
   | p :: t => if on p.node then Res.add p.demand (sum on t) else sum on t
 
-/-- Total granted on node `n`. -/
 def load (l : List (Alloc ι)) (n : Nat) : Res ι := sum (· == n) (l.flatMap (·.parts))
 
-/-- Total granted to one job. -/
 def total (l : List (Part ι)) : Res ι := sum (fun _ => true) l
-
-/-! ## Operations -/
 
 def requeue (a : Alloc ι) : Spec ι := { a.spec with attempts := a.spec.attempts + 1 }
 
-/-- Take back whole jobs. The token advances, so reports from the old attempt are ignored. -/
 def evict (s : State ι) (pred : Alloc ι → Bool) : State ι :=
   { s with queue := s.queue ++ (s.alloc.filter pred).map requeue
            alloc := s.alloc.filter (fun a => !pred a) }
@@ -121,8 +93,6 @@ def doLeave (s : State ι) (nid : Nat) : State ι :=
   let s₁ := evict s (onNode nid)
   { s₁ with nodes := s₁.nodes.filter (fun nd => nd.id != nid) }
 
-/-- The worker has just started and is running nothing. Anything recorded on this machine is taken
-back, and its capacity is replaced. This is why a fast reboot cannot strand a job. -/
 def doJoin (s : State ι) (nd : Node ι) : State ι :=
   let s₁ := doLeave s nd.id
   { s₁ with nodes := nd :: s₁.nodes }
@@ -132,19 +102,14 @@ def redate (s : State ι) (now : Nat) (due : Alloc ι → Part ι → Nat) : Sta
     clock := now
     alloc := s.alloc.map fun a => { a with parts := a.parts.map fun p => { p with deadline := due a p } } }
 
-/-- Heartbeat. It names the attempts it has as `(job, attempt)`, and only those are renewed. `L` is the lease for how
-long ago the attempt was placed. It never ends sooner than before: the worker may still go by an earlier answer. -/
 def doRenew (L : Nat → Nat) (s : State ι) (nid : Nat) (held : List (Nat × Nat)) : State ι :=
   redate s s.clock fun a p =>
     if (a.spec.id, a.spec.attempts) ∈ held ∧ p.node = nid then max p.deadline (s.clock + L (s.clock - a.since))
     else p.deadline
 
-/-- The time the coordinator was away counts against no lease. No machine could reach it, and one may have finished
-its job meanwhile. -/
 def doAway (s : State ι) (now : Nat) : State ι :=
   redate s (s.clock + (now - s.clock)) fun _ p => p.deadline + (now - s.clock)
 
-/-- The admission check for a proposed allocation. -/
 def Admissible (s : State ι) (a : Alloc ι) : Prop :=
   a.parts.isEmpty = false ∧
   Res.le a.spec.demand (total a.parts) ∧
@@ -158,7 +123,6 @@ instance [DecidableRel (@Res.le ι)] (s : State ι) (a : Alloc ι) : Decidable (
 def mkAlloc (L : Nat → Nat) (now : Nat) (sp : Spec ι) (split : List (Nat × Res ι)) : Alloc ι :=
   ⟨sp, now, split.map fun x => ⟨x.1, x.2, now + L 0⟩⟩
 
-/-- A proposal `(machine, share)` list from an untrusted planner. All parts are placed or none. -/
 def doPlace [DecidableRel (@Res.le ι)] (L : Nat → Nat) (s : State ι) (jid : Nat)
     (split : List (Nat × Res ι)) : State ι :=
   match s.queue.find? (·.id == jid) with
@@ -171,10 +135,8 @@ def doPlace [DecidableRel (@Res.le ι)] (L : Nat → Nat) (s : State ι) (jid : 
 def doComplete (s : State ι) (jid att : Nat) : State ι :=
   { s with alloc := s.alloc.filter (!isAttempt jid att ·) }
 
-/-- The attempt died but the machine is fine. The job goes back to the queue. -/
 def doFail (s : State ι) (jid att : Nat) : State ι := evict s (isAttempt jid att)
 
-/-- Close a waiting or running job for good. -/
 def doCancel (s : State ι) (jid : Nat) : State ι :=
   { s with queue := s.queue.filter (fun q => q.id != jid)
            alloc := s.alloc.filter (fun a => a.spec.id != jid) }
@@ -186,7 +148,6 @@ inductive Event (ι : Type)
   | submit (sp : Spec ι)
   | cancel (jid : Nat)
   | join (nd : Node ι)
-  /-- Refused while the machine has work: cut off is not dead, and that work may still be running. -/
   | leave (nid : Nat)
   | renew (nid : Nat) (running : List (Nat × Nat))
   | place (jid : Nat) (split : List (Nat × Res ι))
@@ -207,26 +168,15 @@ def step [DecidableRel (@Res.le ι)] (L : Nat → Nat) (s : State ι) : Event ι
   | .tick t => doTick s t
   | .away t => doAway s t
 
-/-! ## Invariants -/
-
 structure Inv (s : State ι) : Prop where
-  /-- No machine is granted more than its capacity in any resource kind. -/
   cap : ∀ nd ∈ s.nodes, Res.le (load s.alloc nd.id) nd.cap
-  /-- A job is waiting or running, never both or twice. -/
   ids : s.ids.Nodup
-  /-- A new job number was never used before. -/
   fresh : ∀ j ∈ s.ids, j < s.next
-  /-- Every part sits on a known machine whose owner is not using it. -/
   ref : ∀ a ∈ s.alloc, ∀ p ∈ a.parts, ∃ nd ∈ s.nodes, nd.id = p.node ∧ nd.mode ≠ Mode.ownerBusy
-  /-- No part outlives its lease. -/
   lease : ∀ a ∈ s.alloc, ∀ p ∈ a.parts, s.clock < p.deadline
-  /-- A machine id names one machine. -/
   nodes : (s.nodes.map (·.id)).Nodup
-  /-- A running job was granted everything it asked for, on every machine. -/
   granted : ∀ a ∈ s.alloc, a.parts.isEmpty = false ∧ Res.le a.spec.demand (total a.parts) ∧
     ∀ p ∈ a.parts, Res.le a.spec.each p.demand
-
-/-! ## Lemmas -/
 
 theorem inj_of_nodup_map {α β : Type} (f : α → β) {l : List α} (hn : (l.map f).Nodup)
     {a b : α} (ha : a ∈ l) (hb : b ∈ l) (h : f a = f b) : a = b := by
@@ -297,9 +247,6 @@ def Free (s : State ι) (nid : Nat) : Prop := ∀ a ∈ s.alloc, ∀ p ∈ a.par
 theorem evict_free (s : State ι) (nid : Nat) : Free (evict s (onNode nid)) nid := by
   grind [Free, evict, onNode]
 
-/-! ## Every event preserves `Inv` -/
-
-/-- Shrinking the running set, with everything else fixed, is safe. -/
 theorem Inv.shrink {s s' : State ι} (h : Inv s) (hn : s'.nodes = s.nodes)
     (ha : s'.alloc.Sublist s.alloc) (hc : s'.clock = s.clock) (hi : s'.ids.Nodup)
     (hf : ∀ j ∈ s'.ids, j < s'.next) : Inv s' where
@@ -338,7 +285,6 @@ theorem doSubmit_inv {s : State ι} (h : Inv s) (sp : Spec ι) : Inv (doSubmit s
 theorem redate_ids (s : State ι) (now : Nat) (due : Alloc ι → Part ι → Nat) :
     (redate s now due).ids = s.ids := by simp [redate, State.ids, Function.comp_def]
 
-/-- New deadlines are safe while none has passed. -/
 theorem redate_inv {s : State ι} (h : Inv s) {now : Nat} {due : Alloc ι → Part ι → Nat}
     (hd : ∀ a ∈ s.alloc, ∀ p ∈ a.parts, now < due a p) : Inv (redate s now due) := by
   have part {a p} (ha : a ∈ (redate s now due).alloc) (hp : p ∈ a.parts) :
@@ -383,7 +329,6 @@ theorem doPlace_inv {s : State ι} (h : Inv s) (L : Nat → Nat) (hL : ∀ t, 0 
     · exact h
 end ops
 
-/-- Closing one job takes away its number and no other. -/
 theorem doComplete_ids (s : State ι) (jid att : Nat) :
     (doComplete s jid att).ids.Sublist s.ids ∧
     ∀ j ∈ s.ids, j ∈ (doComplete s jid att).ids ∨ j = jid := by
@@ -395,7 +340,6 @@ theorem doComplete_inv {s : State ι} (h : Inv s) (jid att : Nat) : Inv (doCompl
   have hsub := (doComplete_ids s jid att).1
   h.shrink rfl List.filter_sublist rfl (h.ids.sublist hsub) fun j hj => h.fresh j (hsub.subset hj)
 
-/-- Cancelling closes the job wherever it was, and no other. -/
 theorem doCancel_ids (s : State ι) (jid j : Nat) : j ∈ (doCancel s jid).ids ↔ j ∈ s.ids ∧ j ≠ jid := by
   simp only [doCancel, State.ids, List.mem_append, List.mem_map, List.mem_filter, bne_iff_ne]
   grind
@@ -408,7 +352,6 @@ theorem doCancel_inv {s : State ι} (h : Inv s) (jid : Nat) : Inv (doCancel s ji
 section main
 variable [DecidableRel (@Res.le ι)]
 
-/-- **Every event preserves every invariant.** -/
 theorem step_inv {s : State ι} (h : Inv s) (L : Nat → Nat) (hL : ∀ t, 0 < L t) (e : Event ι) :
     Inv (step L s e) := by
   cases e with
@@ -429,27 +372,19 @@ theorem step_inv {s : State ι} (h : Inv s) (L : Nat → Nat) (hL : ∀ t, 0 < L
 theorem empty_inv : Inv (State.empty : State ι) := by
   constructor <;> simp [State.empty, State.ids]
 
-/-- **No job is lost.** Only cancelling or completing a job closes it. -/
 theorem step_keeps (L : Nat → Nat) (s : State ι) (e : Event ι) {j : Nat} (hj : j ∈ s.ids)
     (hc : e ≠ .cancel j) (hd : ∀ a, e ≠ .complete j a) : j ∈ (step L s e).ids := by
   cases e <;> grind [step, doSubmit, doJoin, doLeave, doFail, doTick, State.ids, doCancel_ids, evict_ids,
     doRenew, doAway, redate_ids, doPlace_ids, doComplete_ids]
 
-/-- **A closed job never comes back,** and nothing appears that was not submitted. -/
 theorem step_closed (L : Nat → Nat) (s : State ι) (e : Event ι) {j : Nat} (hn : j < s.next) (hj : j ∉ s.ids) :
     j < (step L s e).next ∧ j ∉ (step L s e).ids := by
   cases e <;> grind [step, doSubmit, doCancel, doJoin, doLeave, doRenew, doPlace, doComplete, doFail, doTick,
     doAway, redate, evict, State.ids, doCancel_ids, evict_ids, redate_ids, doPlace_ids, doComplete_ids]
 
-/-! ## What that buys -/
-
-/-- **Owner first.** A machine whose owner is active holds no part of any job. -/
 theorem owner_busy_holds_nothing {s : State ι} (h : Inv s) {nd : Node ι} (hnd : nd ∈ s.nodes)
     (hb : nd.mode = Mode.ownerBusy) : Free s nd.id := by grind [Free, Inv, inj_of_nodup_map]
 
-/-- **Permissions hold.** A job that needs any amount of resource `i` on every machine never has a
-part on a machine with none of it, however it was split. With `i` a `local` resource, this says a
-job without rent permission never runs on a rented machine. -/
 theorem never_on_node_lacking {s : State ι} (h : Inv s) {nd : Node ι} (hnd : nd ∈ s.nodes)
     {i : ι} (h0 : nd.cap i = 0) {a : Alloc ι} (ha : a ∈ s.alloc) (hi : 0 < a.spec.each i) :
     ∀ p ∈ a.parts, p.node ≠ nd.id := by
@@ -460,20 +395,16 @@ theorem never_on_node_lacking {s : State ι} (h : Inv s) {nd : Node ι} (hnd : n
   have h3 : load s.alloc nd.id i ≤ nd.cap i := h.cap nd hnd i
   omega
 
-/-- **Forgetting a machine never takes a job back,** so none can start again while it still runs there. -/
 theorem leave_keeps_work (L : Nat → Nat) (s : State ι) (n : Nat) :
     (step L s (.leave n)).alloc = s.alloc ∧ (step L s (.leave n)).queue = s.queue := by
   simp only [step]; split
   · simp
   · simp_all [doLeave, evict]
 
-/-! ### Fencing -/
-
 theorem alloc_unique {s : State ι} (h : Inv s) {a b : Alloc ι} (ha : a ∈ s.alloc) (hb : b ∈ s.alloc)
     (e : a.spec.id = b.spec.id) : a = b :=
   inj_of_nodup_map (·.spec.id) (List.nodup_append.mp h.ids).2.1 ha hb e
 
-/-- **A report from an old attempt changes nothing.** -/
 theorem stale_report {s : State ι} (h : Inv s) {a₀ : Alloc ι} (ha₀ : a₀ ∈ s.alloc) {att : Nat}
     (hatt : att ≠ a₀.spec.attempts) : doComplete s a₀.spec.id att = s ∧ doFail s a₀.spec.id att = s := by
   have hf : ∀ a ∈ s.alloc, isAttempt a₀.spec.id att a = false := by grind [isAttempt, alloc_unique]
@@ -481,17 +412,11 @@ theorem stale_report {s : State ι} (h : Inv s) {a₀ : Alloc ι} (ha₀ : a₀ 
   have gone : s.alloc.filter (isAttempt a₀.spec.id att) = [] := by simpa using hf
   simp [doComplete, doFail, evict, keep, gone]
 
-/-! ### Recovery -/
-
-/-- Whatever takes a job back puts it in the queue with the next token and nothing else changed. -/
 theorem evict_requeues (s : State ι) (pred : Alloc ι → Bool) {a : Alloc ι} (ha : a ∈ s.alloc)
     (hp : pred a = true) :
     ⟨a.spec.id, a.spec.demand, a.spec.each, a.spec.attempts + 1⟩ ∈ (evict s pred).queue :=
   List.mem_append_right _ (List.mem_map.mpr ⟨a, List.mem_filter.mpr ⟨ha, hp⟩, rfl⟩)
 
-/-- **A crashed job is recovered even though its machine stays healthy.** However many heartbeats
-arrive, from any machines, if none of them lists this attempt then the job is back in the queue at
-the first tick past its deadline. -/
 theorem unlisted_job_recovered (L : Nat → Nat) {a : Alloc ι} {p : Part ι} (hp : p ∈ a.parts)
     (beats : List (Nat × List (Nat × Nat))) {s : State ι} (ha : a ∈ s.alloc)
     (hb : ∀ b ∈ beats, (a.spec.id, a.spec.attempts) ∉ b.2) {now : Nat} (hc : s.clock < now)
@@ -503,7 +428,6 @@ theorem unlisted_job_recovered (L : Nat → Nat) {a : Alloc ι} {p : Part ι} (h
     refine ih (List.mem_map.mpr ⟨a, ha, ?_⟩) (fun c hc => hb c (by simp [hc])) hc
     simp [hb b (by simp)]
 
-/-- **A heartbeat renews what it lists,** so a job is not handed on while its machine still reports it. -/
 theorem listed_job_renewed (L : Nat → Nat) {s : State ι} {a : Alloc ι} (ha : a ∈ s.alloc) (nid : Nat)
     {held : List (Nat × Nat)} (hh : (a.spec.id, a.spec.attempts) ∈ held) :
     { a with parts := a.parts.map fun p =>
@@ -511,14 +435,10 @@ theorem listed_job_renewed (L : Nat → Nat) {s : State ι} {a : Alloc ι} (ha :
       ∈ (doRenew L s nid held).alloc :=
   List.mem_map.mpr ⟨a, ha, by simp [hh]⟩
 
-/-- **A reboot strands nothing.** When a machine joins, every job with a part on it is requeued. -/
 theorem join_requeues (s : State ι) (nd : Node ι) {a : Alloc ι} (ha : a ∈ s.alloc)
     {p : Part ι} (hp : p ∈ a.parts) (hn : p.node = nd.id) : requeue a ∈ (doJoin s nd).queue :=
   evict_requeues s _ ha (List.any_eq_true.mpr ⟨p, hp, by simp [hn]⟩)
 
-/-! ## Filling idle machines -/
-
-/-- What a job needs when it runs whole on one machine. -/
 def need (q : Spec ι) : Res ι := Res.max q.demand q.each
 
 def Fits (s : State ι) (q : Spec ι) (nd : Node ι) : Prop :=
@@ -537,7 +457,6 @@ theorem doPlace_mono (L : Nat → Nat) (s : State ι) (j : Nat) (sp : List (Nat 
     (doPlace L s j sp).nodes = s.nodes ∧ (doPlace L s j sp).queue.Sublist s.queue ∧
     s.alloc.Sublist (doPlace L s j sp).alloc := by grind [doPlace]
 
-/-- **A placement that fits is always accepted.** -/
 theorem placeOn_accepts (L : Nat → Nat) {s : State ι} (h : Inv s) {q : Spec ι} (hq : q ∈ s.queue)
     {nd : Node ι} (hnd : nd ∈ s.nodes) (hup : nd.mode = Mode.up) (hfit : Fits s q nd) :
     q.id ∉ (placeOn L s q nd.id).queue.map (·.id) := by

@@ -1,5 +1,3 @@
-"""Model-checks the protocol, then checks that breaking each rule is detected.
-Needs Java. Usage: JAR=path/to/tla2tools.jar python3 run.py"""
 import os, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 

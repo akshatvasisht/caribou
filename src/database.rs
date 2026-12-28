@@ -4,8 +4,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use std::fs::File;
 use std::path::Path;
 
-/// Only add to the end: a database is known by the steps it has had. A saved state of another form needs a step too,
-/// which may convert it. If it cannot be read after its step, the jobs in it are closed.
+/// Only add to the end, also for a new form of saved state: a database is known by its steps.
 const STEPS: &[&str] = &["
   CREATE TABLE IF NOT EXISTS state (one INTEGER PRIMARY KEY CHECK (one = 1), json TEXT NOT NULL,
     last_event INTEGER NOT NULL);
@@ -35,8 +34,6 @@ pub const BROKEN: &str = "broken-database-";
 const DATABASE: &str = "caribou.db";
 const BACKUP: &str = "caribou-backup.db";
 
-/// Only the saved state says what runs where. Without it a job could be handed out twice, so all are closed. Every
-/// worker has to join again, and joining stops its jobs.
 fn close_open_jobs(db: &Connection, now: u64, how: &str) -> Res<()> {
     db.execute(
         "UPDATE jobs SET closed = ?1, outcome = ?2 WHERE closed IS NULL",
@@ -45,7 +42,6 @@ fn close_open_jobs(db: &Connection, now: u64, how: &str) -> Res<()> {
     Ok(db.execute_batch("DELETE FROM state; DELETE FROM events")?)
 }
 
-/// All or nothing, so that after a failure the version that made the database can still use it.
 fn upgrade(db: &mut Connection, steps: &[&str], now: u64) -> Res<()> {
     let tx = db.transaction()?;
     let made_by: i32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -90,7 +86,7 @@ fn use_database(path: &Path, now: u64) -> Res<Connection> {
     Ok(db)
 }
 
-/// The files SQLite keeps for one database, the main one last.
+/// The main file last: a WAL left behind would be taken for the next database's.
 fn files_of(name: &str) -> [String; 3] {
     ["-wal", "-shm", ""].map(|end| format!("{name}{end}"))
 }
@@ -118,7 +114,6 @@ fn open_or_set_aside(data: &Path, name: &str, now: u64) -> Res<Option<Connection
     Ok(None)
 }
 
-/// What ran or waited may have finished since the backup.
 fn restore(data: &Path, now: u64) -> Res<()> {
     if !data.join(BACKUP).exists() {
         return Ok(());
@@ -166,7 +161,6 @@ mod tests {
     use crate::wire::Res;
     use rusqlite::Connection;
 
-    /// As the first version left it, with a job that ended and one that runs.
     fn first(state: &str) -> Res<Connection> {
         let db = Connection::open_in_memory()?;
         db.execute_batch(STEPS[0])?;

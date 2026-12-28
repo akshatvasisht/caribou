@@ -6,10 +6,8 @@ use std::path::PathBuf;
 
 pub const PART: &str = "{part}";
 
-/// A job's number, then the attempt's.
 pub type Attempt = (i64, i64);
 
-/// Ties each request to its reply, so that both ends are checked when they are built.
 pub trait Ask: Clone + Into<Request> {
     type Reply: Serialize + DeserializeOwned;
 }
@@ -77,7 +75,6 @@ impl Request {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Done {}
 
-/// Nothing for a worker that is not in the pool, which must join first.
 pub type InPool<T> = Option<T>;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -108,7 +105,7 @@ pub struct Source {
     pub resume: Vec<String>,
 }
 
-/// Parts are saved with the same command, so that they learn from each other's runs.
+/// The command is saved unfilled, so that parts learn from each other's runs.
 pub fn fill_in(text: &str, part: Option<u32>) -> String {
     match part {
         Some(part) => text.replace(PART, &part.to_string()),
@@ -116,7 +113,6 @@ pub fn fill_in(text: &str, part: Option<u32>) -> String {
     }
 }
 
-/// The key makes a repeated request the same job, so it cannot run twice.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Submit {
     pub request: String,
@@ -176,7 +172,6 @@ pub struct Join {
     pub speed: u64,
 }
 
-/// `Again` gives the number that the next join must have.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Joined {
@@ -199,13 +194,11 @@ pub struct Load {
     pub job: i64,
 }
 
-/// The saved progress follows, if there is any.
 #[derive(Serialize, Deserialize)]
 pub struct Loaded {
     pub bytes: Option<u64>,
 }
 
-/// The progress follows once this is answered, and then a second answer says if it was saved.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Save {
     pub worker: String,
@@ -224,7 +217,6 @@ pub struct Git {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Usage {
     pub busy_percent: u64,
-    /// What programs outside the pool leave.
     pub ram_for_jobs_mb: u64,
     pub disk_free_mb: u64,
 }
@@ -245,7 +237,6 @@ pub struct Assigned {
 pub struct Order {
     pub job: i64,
     pub attempt: i64,
-    /// How long after asking the worker must stop it, unless a newer answer says otherwise.
     pub lease: u64,
     pub command: Vec<String>,
     pub project: String,
@@ -269,7 +260,6 @@ pub struct Stored {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Report {
-    /// Nothing if it was stopped for using more memory than it booked.
     pub exit: Option<i64>,
     pub result: Option<String>,
     #[serde(flatten)]
@@ -284,8 +274,6 @@ pub struct Measured {
     pub peak_mb: Option<u64>,
 }
 
-/// `Complete` is a command that ended by itself, whatever its exit code. `Fail` is any other end, and `lost`
-/// means that its machine was cut off, which is rarely the job's fault.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Outcome {
@@ -307,8 +295,6 @@ pub struct Ended {
     pub outcome: Outcome,
 }
 
-/// Held open until the worker's jobs are no longer the ones it has seen, or a job needs a path it has not
-/// looked for.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct News {
     pub worker: String,
@@ -322,7 +308,6 @@ pub struct Heard {
     pub look_for: Vec<String>,
 }
 
-/// Held open until the job has changed since what this says. The answer is empty if nothing did.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Follow {
     pub job: i64,
@@ -395,7 +380,6 @@ pub struct Job {
     pub result: Option<String>,
     pub delivered: bool,
     pub attempts: Vec<PastAttempt>,
-    /// The one placed now, else the last that ended.
     pub attempt: Option<i64>,
     pub placed_seconds_ago: Option<u64>,
     pub output: Option<PathBuf>,

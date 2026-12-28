@@ -5,7 +5,6 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-/// How long a program may hang before it knows `Config.hangLimit`, which a worker is told when it joins.
 const FIRST_LIMIT: Duration = TIMEOUT.saturating_mul(10);
 
 pub fn systemctl(args: &[&str]) -> Res<String> {
@@ -17,8 +16,7 @@ pub fn systemctl(args: &[&str]) -> Res<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Fails when systemd does not answer, since that is not the same as nothing running. A failed unit is
-/// listed only while something in it could not be killed.
+/// A failed unit is listed only while something in it could not be killed.
 pub fn running_units(patterns: &[String]) -> Res<Vec<String>> {
     let mut args = vec!["--user", "list-units", "--plain", "--no-legend"];
     args.push("--state=active,activating,deactivating,failed");
@@ -35,7 +33,6 @@ pub fn tell_systemd(message: &str) -> Res<()> {
     Ok(())
 }
 
-/// From now on systemd kills this program if it goes that long without calling `still_alive`.
 pub fn ready(status: &str, limit_ms: u64) -> Res<()> {
     let limit = limit_ms * 1000;
     tell_systemd(&format!("READY=1\nSTATUS={status}\nWATCHDOG_USEC={limit}"))
@@ -45,13 +42,11 @@ pub fn still_alive() -> Res<()> {
     tell_systemd("WATCHDOG=1")
 }
 
-/// systemd would take a `%` or a backslash in a unit file for something else.
 pub fn quoted(text: &str) -> String {
     let text = text.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{}\"", text.replace('%', "%%"))
 }
 
-/// systemd starts it again when it ends, and after a reboot.
 pub fn start(settings: &Settings, unit: &str, args: &[&str], more: &str) -> Res<()> {
     let where_to =
         format!("log: journalctl --user -u {unit}\nstop: systemctl --user disable --now {unit}");

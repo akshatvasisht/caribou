@@ -14,7 +14,7 @@ const ANSWERS_IN: Duration = Duration::from_secs(2);
 const TRIES: u32 = 2;
 const _: () = assert!(ANSWERS_IN.as_millis() * (TRIES as u128) < TIMEOUT.as_millis());
 
-/// The kernel gets back exactly what it gave, so a part that is not known here must not be dropped.
+/// Unknown fields are refused, or they would be lost when the state goes back to the kernel.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
@@ -26,7 +26,6 @@ pub struct State {
 }
 
 impl State {
-    /// The clock moves with every event.
     pub fn same_but_for_the_clock(&self, other: &State) -> bool {
         (&self.nodes, &self.queue, &self.alloc, self.next)
             == (&other.nodes, &other.queue, &other.alloc, other.next)
@@ -229,7 +228,6 @@ impl Kernel {
         }
     }
 
-    /// A kernel from another version could refuse every job, or go by other rules.
     pub fn config(&mut self) -> Res<Config> {
         let reply: Value = self.ask(&serde_json::json!({"config": true}))?;
         if reply["source"] != SOURCE {

@@ -11,7 +11,6 @@ use std::process::Command;
 use std::time::{Instant, SystemTime};
 
 const CHANGING: &str = "it never stops changing. Name only what the command continues from";
-/// A save that is being written settles sooner than this.
 const TRIES_BEFORE_WORD: u32 = 10;
 
 fn check_room(folder: &Path, reserve_mb: u64, bytes: u64) -> Res<()> {
@@ -21,7 +20,6 @@ fn check_room(folder: &Path, reserve_mb: u64, bytes: u64) -> Res<()> {
     Ok(())
 }
 
-/// Copies exactly this many bytes, or fails: a connection that was cut can look like one that ended.
 fn copy_all(from: impl Read, mut to: impl Write, bytes: u64) -> Res<()> {
     if std::io::copy(&mut from.take(bytes), &mut to)? < bytes {
         return Err(Error::new(ErrorKind::UnexpectedEof, "cut off").into());
@@ -39,7 +37,6 @@ pub struct Progress {
 }
 
 impl Progress {
-    /// An earlier job may have left its own progress in this copy of the project.
     pub fn clear(&self) -> Res<()> {
         self.paths.iter().try_for_each(|path| {
             check_no_link_above(&self.code, path.as_ref())?;

@@ -13,10 +13,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// Enough that a link losing half of everything does not cost a finished job its results.
 const TRIES: usize = 12;
 
-/// Asks for the machines alone. No job has the number 0.
 pub const NO_JOBS: Status = Status {
     job: Some(0),
     project: None,
@@ -27,11 +25,9 @@ const SUBMODULE: &str = "160000 ";
 /// Git offers this many commits in its first message, which is often the last.
 const OFFERED: i32 = 16;
 
-/// Python takes a compiled file for current while its source has the same size and was written in the same second.
-/// The time given to a file is that of the system's last tick, up to 10 ms ago.
+/// Python reuses a compiled file while the source keeps its size and second; file times lag up to 10 ms.
 const SAME_TIME: Duration = Duration::from_millis(1010);
 
-/// T3 Code decides what `t3.json` looks like.
 #[derive(Deserialize)]
 struct Project {
     #[serde(default)]
@@ -48,7 +44,6 @@ struct Script {
 struct Git<'a> {
     folder: &'a Path,
     index: Option<&'a Path>,
-    /// Takes what arrives in place of the project, whose Git would keep it.
     apart: Option<&'a Path>,
     borrowed: &'a str,
     options: Vec<String>,
@@ -81,7 +76,6 @@ impl Git<'_> {
     fn run(&self, args: &[&str]) -> Res<String> {
         Ok(String::from_utf8(self.bytes(args)?)?.trim_end().into())
     }
-    /// The name of a file need not be valid text.
     fn bytes(&self, args: &[&str]) -> Res<Vec<u8>> {
         let out = self.command(args).stdin(Stdio::null()).output();
         let out = out.map_err(|e| format!("git could not start: {e}"))?;
@@ -91,7 +85,6 @@ impl Git<'_> {
         }
         Ok(out.stdout)
     }
-    /// The files here that Git lists.
     fn files(&self, which: &[&str]) -> Res<HashSet<PathBuf>> {
         let listed = self.bytes(&[&["ls-files", "-z"], which].concat())?;
         let paths = listed
@@ -103,8 +96,6 @@ impl Git<'_> {
         };
         Ok(paths.filter(here).map(Path::to_path_buf).collect())
     }
-    /// Runs a transfer with the store, waiting for as long as the coordinator does not answer. A try that fails is
-    /// repeated without `first`.
     fn transfer(&self, settings: &Settings, first: &[&str], args: &[&str], kind: &str) -> Res<()> {
         let waiting = format!("still trying to {} the {kind}", args[0]);
         let mut told = false;
@@ -136,7 +127,7 @@ impl Git<'_> {
             std::thread::sleep(settings.pause());
         }
     }
-    /// A push sends uncommitted files again although the store has them, unless Git takes the repository for shallow.
+    /// Unless Git takes the repository for shallow, a push resends uncommitted files that the store has.
     fn send(&self, settings: &Settings, commit: &str, kind: &str) -> Res<()> {
         let refspec = format!("{commit}:refs/{kind}/{commit}");
         let store = store();
@@ -191,7 +182,6 @@ fn objects(folder: &Path) -> Res<String> {
     Ok(format!("\"{quoted}\""))
 }
 
-/// The main Git folder, which every worktree of a project shares.
 pub fn project(folder: &Path) -> String {
     let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
     let found = at(folder).run(&args);
@@ -199,7 +189,7 @@ pub fn project(folder: &Path) -> String {
     found.trim_end_matches("/.git").into()
 }
 
-/// Without `..`. Links stay, since they may lead elsewhere on another machine.
+/// Not `canonicalize`: a link may lead elsewhere on another machine.
 fn full(folder: &Path, path: &Path) -> PathBuf {
     let mut full = PathBuf::new();
     for part in folder.join(path).components() {
@@ -226,8 +216,6 @@ fn inside(top: &Path, folder: &Path, path: &str, flag: &str) -> Res<String> {
     text(rest)
 }
 
-/// What the command reads is sent if it is in the project. Otherwise its machine must have it. What a link leads
-/// to is read as well.
 fn sort_out(
     settings: &Settings,
     top: Option<&Path>,
@@ -265,7 +253,6 @@ fn sort_out(
     Ok((send, there))
 }
 
-/// A command that was killed leaves its files beside the project's index.
 fn remove_abandoned(folder: &Path) -> Res<()> {
     for path in folder::entries(folder)? {
         let name = path.file_name().and_then(OsStr::to_str).unwrap_or("");
@@ -280,8 +267,7 @@ fn remove_abandoned(folder: &Path) -> Res<()> {
     Ok(())
 }
 
-/// The copied index keeps its time, or Git would take a file changed just after the index was written
-/// for unchanged.
+/// The copy keeps the index's time, or Git takes a file changed just after it was written for unchanged.
 fn whole(top: &Path, ignored: &[&str]) -> Res<(String, String)> {
     let args = ["rev-parse", "--path-format=absolute", "--git-path"];
     let place = |name| at(top).run(&[&args[..], &[name]].concat());
@@ -301,8 +287,6 @@ fn whole(top: &Path, ignored: &[&str]) -> Res<(String, String)> {
     Ok((tree, objects.join(":")))
 }
 
-/// Files travel as they are here, since the machine that runs the job may not have the filter or the server its
-/// large files are kept on.
 fn without_filters<'a>(git: &Git<'a>) -> Git<'a> {
     let every = r"^filter\..*\.(clean|smudge|process|required)$";
     let keys = git.run(&["config", "--name-only", "--get-regexp", every]);
@@ -353,7 +337,6 @@ fn write_tree(
     Ok((git.run(&["write-tree"])?, objects))
 }
 
-/// A machine may not reach the server that a submodule comes from.
 fn fill_submodules(git: &Git, objects: &mut Vec<String>) -> Res<()> {
     let listed = git.bytes(&["ls-files", "-z", "--stage"])?;
     for entry in String::from_utf8_lossy(&listed).split('\0') {
@@ -380,8 +363,7 @@ fn fill_submodules(git: &Git, objects: &mut Vec<String>) -> Res<()> {
     Ok(())
 }
 
-/// The paths are not sent, so only a machine that has them can run this. Two commands started in the same second need
-/// commits of their own, since the store takes one push of a commit at a time.
+/// The commit message must differ between callers: the store takes one push of a commit at a time.
 pub fn snapshot(
     settings: &Settings,
     folder: &Path,
@@ -435,7 +417,6 @@ pub fn snapshot(
     Ok((Some(source), there))
 }
 
-/// A Git command that was killed leaves its lock, and every later one that needs it fails.
 fn delete_locks(repository: &Path) -> Res<()> {
     Command::new("find")
         .arg(repository)
@@ -444,10 +425,7 @@ fn delete_locks(repository: &Path) -> Res<()> {
     Ok(())
 }
 
-/// Files that Git ignores stay, as they hold packages and build caches. Those where the results go do not, or
-/// an earlier job's results would come back with this one's. Git fetches again what no ref leads to, so most
-/// worktrees have one of their own. A clean-up in the background would be stopped with the job, and leave more behind
-/// each time.
+/// The ref stops Git fetching the same objects again. A detached gc would be stopped with the job.
 pub fn check_out(settings: &Settings, folder: &Path, source: &Source) -> Res<()> {
     let commit = &source.commit;
     std::fs::create_dir_all(folder)?;
@@ -474,14 +452,12 @@ pub fn check_out(settings: &Settings, folder: &Path, source: &Source) -> Res<()>
     Ok(())
 }
 
-/// Older versions cannot leave attributes out, and would be found out only when a job's results are saved.
 pub fn check_git() -> Res<()> {
     let found = at(Path::new("/")).run(&["--attr-source=HEAD", "version"]);
     let why = |e| format!("Caribou needs Git 2.41 or newer: {e}");
     Ok(found.map(drop).map_err(why)?)
 }
 
-/// Reads no attributes, so that results arrive exactly as they were made.
 fn exactly<'a>(git: &Git<'a>) -> Res<Git<'a>> {
     let empty = git.run(&["hash-object", "-w", "-t", "tree", "/dev/null"])?;
     let mut git = without_filters(git);
@@ -518,7 +494,6 @@ pub fn send_results(settings: &Settings, folder: &Path, paths: &[&str]) -> Res<S
     Ok(commit)
 }
 
-/// What was changed here while the job ran is nowhere else.
 fn check_no_edit_is_lost(git: &Git, edited: &HashSet<PathBuf>) -> Res<()> {
     let differ = git.files(&["--modified"])?;
     let Some(lost) = differ.intersection(edited).next() else {
@@ -532,7 +507,6 @@ fn check_no_edit_is_lost(git: &Git, edited: &HashSet<PathBuf>) -> Res<()> {
     )
 }
 
-/// A command that replaced a folder or a link must not do so here, where it may hold other work.
 fn check_nothing_is_replaced(git: &Git) -> Res<()> {
     let mut seen = HashSet::new();
     for name in git.bytes(&["ls-files", "-z"])?.split(|b| *b == 0) {
@@ -564,7 +538,6 @@ type FilePath = Vec<u8>;
 type FileContent = Vec<u8>;
 pub type Brought = HashMap<FilePath, FileContent>;
 
-/// Each part of a job has its own results, and the last to come back must not silently replace the others.
 fn check_parts_agree(git: &Git, commit: &str, out: &[&String], before: &mut Brought) -> Res<()> {
     let mut args = vec!["--literal-pathspecs", "ls-tree", "-r", "-z", commit, "--"];
     args.extend(out.iter().map(|path| path.as_str()));
@@ -661,7 +634,6 @@ pub fn stored(store: &Path) -> Res<Vec<(String, String, u64)>> {
     Ok(list.lines().filter_map(read).collect())
 }
 
-/// One Git for all of them, since each on its own rewrites the file that holds packed refs.
 pub fn forget(store: &Path, names: &[String]) -> Res<()> {
     let mut child = at(store)
         .command(&["update-ref", "--stdin"])
@@ -680,7 +652,7 @@ pub fn forget(store: &Path, names: &[String]) -> Res<()> {
     Ok(told?)
 }
 
-/// Git itself does so only once there are many, however large they are. What is new may still be arriving.
+/// Not `--expire=now`: what is new may still be arriving.
 pub fn delete_unneeded(folder: &Path) -> Res<()> {
     let args = ["prune", "--expire=1.day.ago"];
     at(folder).run(&args).map(drop)
@@ -710,7 +682,6 @@ fn pump(mut from: impl Read, mut to: impl Write) {
     {}
 }
 
-/// Git runs this to reach the store: it passes bytes between Git and the coordinator.
 pub fn connect(settings: &Settings, service: &str) -> Res<()> {
     let stream = wire::connect(settings)?;
     stream.set_read_timeout(Some(STALLED))?;
@@ -726,11 +697,11 @@ pub fn connect(settings: &Settings, service: &str) -> Res<()> {
     Ok(())
 }
 
-/// Git leaves out only what was committed. With `--shallow` it leaves out everything the machine already has.
+/// Without `--shallow`, Git leaves out only what was committed, not all that the machine has.
 const LEAVE_OUT_MORE: &str =
     r#"uploadpack.packObjectsHook=f() { shift 2; git pack-objects --shallow "$@"; }; f"#;
 
-/// Git refuses what is larger than the room there is. It takes 0 for no limit.
+/// To Git, a `receive.maxInputSize` of 0 is no limit.
 pub fn serve(store: &Path, service: &str, room: u64, input: BufReader<TcpStream>) -> Res<()> {
     if !["upload-pack", "receive-pack"].contains(&service) {
         return Err("unknown Git service".into());

@@ -11,13 +11,11 @@ pub fn entries(folder: &Path) -> Res<Vec<PathBuf>> {
     list.map(|e| Ok(e?.path())).collect()
 }
 
-/// Holds code and commands, which other users of the machine have no business with.
 pub fn make_private(folder: &Path) -> Res<()> {
     let mut maker = std::fs::DirBuilder::new();
     Ok(maker.recursive(true).mode(OWNER_MAY_ALL).create(folder)?)
 }
 
-/// What a linked folder leads to may be the owner's own files, which no job may delete or carry off.
 pub fn check_no_link_above(top: &Path, path: &Path) -> Res<()> {
     let mut above = path.ancestors().skip(1);
     let link = above.find(|part| *part != Path::new("") && top.join(part).is_symlink());
@@ -41,7 +39,6 @@ fn unlock(path: &Path) {
     }
 }
 
-/// Also deletes what a command made read-only, as Go does with its module cache.
 pub fn delete(path: &Path) -> Res<()> {
     let once = || match path.symlink_metadata() {
         Ok(found) if found.is_dir() => std::fs::remove_dir_all(path),
@@ -62,7 +59,6 @@ pub fn delete(path: &Path) -> Res<()> {
     }
 }
 
-/// Works even when something inside cannot be deleted, such as a file that belongs to root.
 pub fn move_into(path: &Path, trash: &Path) -> Res<PathBuf> {
     if let Ok(found) = path.symlink_metadata() {
         let mode = found.permissions().mode() | OWNER_MAY_ALL;

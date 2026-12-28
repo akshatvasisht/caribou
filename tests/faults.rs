@@ -20,8 +20,6 @@ const GOOD: u8 = 1;
 const BAD: u8 = 2;
 const SLOW: u8 = 3;
 
-/// A bad link loses requests, loses replies, repeats and delays. A slow one does not get
-/// long requests through in time.
 fn carry(mut near: TcpStream, port: u32, mode: u8, number: usize) -> Option<()> {
     let mut request = String::new();
     let mut input = BufReader::new(near.try_clone().ok()?);
@@ -83,7 +81,6 @@ fn lines(path: &Path) -> usize {
     std::fs::read_to_string(path).map_or(0, |s| s.lines().count())
 }
 
-/// Runs a program: its exit code, what it printed, and what it said on the side.
 fn result(command: &mut Command) -> (i32, String, String) {
     let out = command.output().unwrap();
     let text = |bytes| String::from_utf8(bytes).unwrap();
@@ -200,7 +197,6 @@ impl Pool {
     fn count(&self, filter: &str) -> usize {
         self.query::<i64>(&format!("SELECT count(*) FROM jobs WHERE {filter}")) as usize
     }
-    /// What the kernel was last told before it placed anything.
     fn facts(&self) -> Value {
         self.run(&["status"]);
         let last = "SELECT json_set(json_extract(event, '$.facts'), '$.now', now) FROM events
@@ -210,7 +206,6 @@ impl Pool {
     fn name(&self, worker: usize) -> String {
         format!("{}w{worker}", self.tag)
     }
-    /// What a worker keeps on its machine.
     fn kept(&self, worker: usize, what: &str) -> PathBuf {
         self.dir.join("data").join(self.name(worker)).join(what)
     }
@@ -239,7 +234,6 @@ impl Pool {
             .lines()
             .any(|l| l.contains(&name) && l.contains(&mode))
     }
-    /// Starts a worker that reaches the coordinator only through the returned link.
     fn worker_on_a_link(&self, worker: usize) -> Arc<AtomicU8> {
         let link = Arc::new(AtomicU8::new(GOOD));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -262,7 +256,6 @@ impl Pool {
         let signal = format!("--signal={signal}");
         systemctl(&["kill", &signal, &self.worker_unit(worker)]);
     }
-    /// Puts a script in place of one of the system's tools, for everything this pool runs.
     fn fake(&self, tool: &str, script: &str) -> PathBuf {
         let path = self.dir.join("bin").join(tool);
         let script = script.replace("DIR", self.dir.to_str().unwrap());
@@ -294,7 +287,6 @@ impl Pool {
         let (code, shown, _) = result(&mut self.command(args));
         (code == 0, shown)
     }
-    /// `caribou run` in a folder: its exit code, what it printed, and what Caribou said about it.
     fn run_in(&self, folder: &Path, args: &[&str]) -> (i32, String, String) {
         result(self.command(&[&["run"], args].concat()).current_dir(folder))
     }
@@ -329,7 +321,6 @@ impl Pool {
     fn status(&self, job: i64) -> String {
         self.run(&["status", &job.to_string()]).1
     }
-    /// The pretended machine a job was placed on.
     fn placed(&self, job: i64) -> Option<usize> {
         let shown = self.status(job);
         let first = shown.lines().next().unwrap();
@@ -345,13 +336,11 @@ impl Pool {
         BufReader::new(stream).read_line(&mut answer).unwrap();
         serde_json::from_str(&answer).unwrap()
     }
-    /// Sends what a worker would.
     fn tell(&self, what: &str, worker: usize, mut message: Value) -> Value {
         message["do"] = what.into();
         message["worker"] = self.name(worker).into();
         self.send(&message)
     }
-    /// Joins as a machine that only exists in messages.
     fn pretend(&self, worker: usize, cores: u32) {
         self.pretend_as_fast(worker, cores, 1);
     }
@@ -373,7 +362,6 @@ impl Pool {
         assert_eq!(self.tell("ended", worker, report), json!({}));
         assert_eq!(self.count(&format!("id = {job} AND closed > 0")), 1);
     }
-    /// Sends saved progress that should have five bytes.
     fn save(&self, worker: usize, job: i64, sent: &str) -> String {
         let name = self.name(worker);
         let save = json!({"do": "save", "worker": name, "job": job, "attempt": 0, "bytes": 5});
@@ -386,7 +374,6 @@ impl Pool {
         let _ = stream.read_to_string(&mut answer);
         answer
     }
-    /// A project with a committed file, an ignored one, and changes that are not committed.
     fn project(&self) -> PathBuf {
         let folder = self.dir.join("project");
         std::fs::create_dir_all(folder.join("part")).unwrap();
@@ -463,7 +450,6 @@ impl Drop for Pool {
     }
 }
 
-/// Returns the moment events are saved, which is before the coordinator can answer.
 fn wait_for_saves(db: &rusqlite::Connection, saves: i64) {
     let last = || -> i64 {
         db.query_row("SELECT count(*) FROM events", [], |r| r.get(0))
@@ -473,7 +459,6 @@ fn wait_for_saves(db: &rusqlite::Connection, saves: i64) {
     while last() < first + saves && begun.elapsed() < Duration::from_millis(500) {}
 }
 
-/// Records each start in a result too, and any moment two copies of a job overlap. The first four to end are killed.
 fn tracked_script(pool: &Pool, seconds: f32) -> String {
     let dir = pool.dir.display();
     format!(
@@ -586,7 +571,6 @@ fn only_a_job_that_books_the_gpu_sees_it() {
     assert!(!said.contains("GPU hidden"), "{said}");
 }
 
-/// The job ignores requests to stop, and has a child in another session.
 #[test]
 fn a_frozen_worker_takes_its_jobs_down_and_comes_back() {
     let pool = Pool::start();
@@ -1732,7 +1716,6 @@ fn a_change_made_just_after_git_looked_is_sent() {
     pool.prints(&folder, "cat part/file", "new");
 }
 
-/// The job writes its step number, and waits until told to go on.
 const STEPS: &str = "n=$(cat state{part}/step 2>/dev/null || echo 0); echo began at $n; \
     if [ $n = 0 ]; then mkdir state{part}; cd state{part}; echo 7 > new; mv new step; sleep 60; fi";
 
@@ -2042,7 +2025,6 @@ fn a_job_goes_to_the_least_busy_machine_with_room() {
     assert!(shown.contains("90% busy, 8000 MB of memory"), "{shown}");
 }
 
-/// However many jobs of other projects ended since.
 #[test]
 fn status_in_a_project_lists_its_own_jobs() {
     let pool = Pool::coordinator(&[], 1);
@@ -2160,7 +2142,6 @@ fn a_job_is_sent_what_it_reads_or_waits_for_a_machine_that_has_it() {
     }
 }
 
-/// Stands in for the system's record of who is at the keyboard.
 fn seat(pool: &Pool, idle: &str) {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let text = format!("IdleHint={idle}\nIdleSinceHint={}\n", since.as_micros());
@@ -2884,7 +2865,6 @@ fn a_job_lost_with_its_machine_too_often_is_given_up() {
     }
 }
 
-/// Stands between the coordinator and the kernel, to refuse to fill or to hang once.
 const BAD_KERNEL: &str = r#"while read -r line; do
     if [ -e DIR/hang ]; then rm DIR/hang; exec sleep 600; fi
     case "$line" in *'"type":"fill"'*)
@@ -2919,7 +2899,6 @@ fn a_kernel_that_hangs_or_refuses_does_not_stop_running_jobs() {
     assert!(!shown.contains("cannot be placed"), "{shown}");
 }
 
-/// A coordinator that does exactly what each test needs, so that one worker rule can be checked alone.
 struct Script {
     pool: Pool,
     listener: TcpListener,
@@ -2965,7 +2944,6 @@ impl Script {
             sleep(5);
         }
     }
-    /// Waits for one kind of request and answers it, or hangs up on null. Others are answered as if nothing happened.
     fn answer(&self, kind: &str, reply: impl Fn(&Value) -> Value) -> Value {
         for _ in 0..200 {
             let (mut stream, request) = self.next_request();
@@ -2984,7 +2962,6 @@ impl Script {
         }
         panic!("the worker never sent {kind}");
     }
-    /// Answers two heartbeats with these jobs, after which they start.
     fn give(&self, scripts: &[&str]) -> Value {
         let job = |(number, script): (usize, &&str)| {
             let script = format!("echo $CARIBOU_ATTEMPT >> {}; {script}", self.mark.display());

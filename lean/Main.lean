@@ -2,13 +2,6 @@ import Lean.Data.Json
 import Config
 import Order
 
-/-!
-# The kernel as a program
-
-One JSON object per line in, one per line out. It keeps no state of its own. The caller stores the
-returned state durably before acting on it, and passes it back next time.
--/
-
 open Lean Caribou Config
 
 abbrev R := Res Kind
@@ -70,7 +63,7 @@ instance : ToJson Why := ⟨fun
   | .shut nodes => .mkObj [("shut", toJson nodes)]
   | .next n => .mkObj [("next", toJson n)] | .behind n => .mkObj [("behind", toJson n)]⟩
 
-/-- Every request advances the clock first, so an expired lease can never be renewed. -/
+/-- The clock advances first, or an expired lease could be renewed. -/
 def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind × List (String × Json)) := do
   let s := if s.clock + Config.away < now then step coordinatorLease s (.away now) else s
   let told := [("expired", toJson ((s.alloc.filter (expired now)).map (·.spec.id)))]
@@ -102,12 +95,11 @@ def apply (now : Nat) (s : State Kind) (j : Json) : Except String (State Kind ×
       ("silent", toJson ((s.nodes.filter (!answers f ·)).map (·.id)))])
   | t => throw s!"unknown event {t}"
 
--- A job outlives an absence of the coordinator, and a heartbeat is granted its lease, not the worker's.
 #guard ((apply 9999999 ⟨[], [], [⟨⟨7, Res.zero, Res.zero, 0⟩, 2, [⟨1, Res.zero, 9⟩]⟩], 8, 0⟩
     (.mkObj [("type", "renew"), ("node", 1), ("running", toJson [(7, 0)])])).toOption.map fun r =>
       r.1.alloc.flatMap (·.parts.map (·.deadline))) = some [9999999 + coordinatorLease 9999997]
 
--- The program refuses a kernel that was built from other rules than its own copy of these files.
+-- Must list the same files as `SOURCE` in `src/kernel.rs`.
 def source : String :=
   (include_str "Kernel.lean") ++ (include_str "Order.lean") ++ (include_str "Config.lean") ++ (include_str "Main.lean")
 

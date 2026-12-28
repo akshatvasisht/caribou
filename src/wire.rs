@@ -23,7 +23,6 @@ impl std::fmt::Display for Fatal {
 
 impl std::error::Error for Fatal {}
 
-/// The exit code when the command did not run to its own end, so that it is not taken for a failing command.
 pub const NOT_THE_COMMAND: i32 = 125;
 
 #[derive(Debug)]
@@ -62,7 +61,6 @@ const DEFAULTS: &str = include_str!("../defaults.json");
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    /// None if there is no such file: every setting has a default.
     #[serde(skip)]
     pub file: Option<PathBuf>,
     pub listen: String,
@@ -86,7 +84,6 @@ pub struct Settings {
     pub default_job: DefaultJob,
     pub owner_gone_after_minutes: u64,
     pub machines: HashMap<String, MachineSettings>,
-    /// Tests speed the clock up with this.
     #[serde(default = "real_time")]
     pub time_scale: NonZeroU64,
 }
@@ -182,7 +179,6 @@ impl Stamp {
             wall: wall_ms(),
         })
     }
-    /// Either clock can stand still while the machine sleeps.
     pub fn elapsed(&self, scale: u64) -> Res<u64> {
         let now = Stamp::now()?;
         Ok(now
@@ -193,7 +189,6 @@ impl Stamp {
     }
 }
 
-/// One character per byte, so output that is not valid text survives JSON unchanged.
 pub fn bytes_to_text(bytes: &[u8]) -> String {
     bytes.iter().map(|b| char::from(*b)).collect()
 }
@@ -212,7 +207,6 @@ pub fn fingerprint(text: &str) -> i32 {
     text.bytes().fold(1, mix)
 }
 
-/// Another version could take a message for something else, or not understand the reply to one that counted.
 pub fn version() -> i32 {
     fingerprint(include_str!("protocol.rs"))
 }
@@ -248,7 +242,6 @@ pub fn write_request(stream: &TcpStream, request: &Request) -> Res<()> {
     write(stream, &message)
 }
 
-/// Made by `reply` or `refusal` alone, so that a reply always fits its request.
 pub struct Answer(Value);
 
 impl Answer {
@@ -274,7 +267,7 @@ pub fn connect(settings: &Settings) -> Res<TcpStream> {
     Ok(stream)
 }
 
-/// Fails with an `io::Error` only when it is unknown whether the request arrived.
+/// An `io::Error` only if it is unknown whether the request arrived: `insist` retries on it.
 pub fn call<A: Ask>(settings: &Settings, ask: &A) -> Res<A::Reply> {
     let request = ask.clone().into();
     if serde_json::to_string(&request)?.len() as u64 >= LONGEST_REQUEST {
@@ -288,7 +281,7 @@ pub fn call<A: Ask>(settings: &Settings, ask: &A) -> Res<A::Reply> {
     read_reply(&mut BufReader::new(&stream))
 }
 
-/// The request must be safe to repeat, since an answer that was lost is asked for again.
+/// The request must be safe to repeat.
 pub fn insist<T>(settings: &Settings, ask: impl Fn() -> Res<T>) -> Res<T> {
     let mut told = false;
     loop {

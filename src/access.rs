@@ -11,7 +11,6 @@ pub enum Access {
     Tailscale { owner: u64 },
 }
 
-/// Why the caller is refused, or the one name its worker may have. A caller on this machine may use any.
 type Caller = Result<Option<String>, &'static str>;
 
 #[derive(Deserialize)]
@@ -49,7 +48,6 @@ struct Device {
 }
 
 impl Device {
-    /// A worker's name has no dashes, and no machine's has a `_`.
     fn worker_of(&self, owner: u64) -> Caller {
         if self.user != owner || self.sharer != 0 || is_tagged(self.tags.as_ref()) {
             return Err("this is not one of the owner's devices");
@@ -69,12 +67,10 @@ fn who_is(address: IpAddr) -> Res<Device> {
     Ok(node)
 }
 
-/// A tagged machine belongs to nobody.
 fn is_tagged(tags: Option<&Vec<String>>) -> bool {
     tags.is_some_and(|tags| !tags.is_empty())
 }
 
-/// An address as `/proc/net/tcp` writes it: each four bytes as one number of this machine.
 fn as_listed(address: SocketAddr) -> String {
     let bytes = match address.ip() {
         IpAddr::V4(ip) => ip.octets().to_vec(),
@@ -112,8 +108,6 @@ impl Access {
         Ok(Access::Tailscale { owner: this.user })
     }
 
-    /// The coordinator's address can lead to another user's machine, or a local one to a program of another user.
-    /// Whoever answers there would get the code and have commands run.
     pub fn check_coordinator(stream: &TcpStream) -> Res<()> {
         let (here, coordinator) = (stream.local_addr()?, stream.peer_addr()?);
         let owner = match Access::on(here.ip())? {
@@ -134,7 +128,6 @@ impl Access {
         Ok(())
     }
 
-    /// Fails when nothing can say who the caller is, which is not a refusal.
     pub fn look_up(&self, caller: SocketAddr, here: SocketAddr) -> Res<Caller> {
         match self {
             Access::ThisMachine { owner } => {

@@ -2,7 +2,7 @@ name = "caribou"
 defaultTargets = ["CaribouLib", "cariboukernel"]
 
 [leanOptions]
-warningAsError = true   # `sorry` is a warning, so this makes it fail the build
+warningAsError = true
 
 [[lean_lib]]
 name = "CaribouLib"

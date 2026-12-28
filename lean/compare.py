@@ -1,9 +1,3 @@
-"""Gives the same seeded jobs to a simple rule, the fastest machine with room, and to the kernel. First a steady stream
-of repeated commands, each of which suits some machines better than their speed says: prints the mean and 95th percentile
-of seconds from submitted to finished. Then batches that fill mixed machines, with run times known to 10% or 50%: prints
-the finish time over the least any schedule could need, and the mean. Fails if the kernel's mean is worse than the simple
-rule's over all streams together or in a batch, or if a batch ends later.
-Run after changing how a machine is chosen: python3 compare.py"""
 import heapq, json, os, random, subprocess, sys
 from multiprocessing import Pool
 from statistics import mean
@@ -44,7 +38,7 @@ class Kernel:
     def tell(self, now, event):
         for a in self.state["alloc"]:
             for part in a["parts"]:
-                part["deadline"] = int(now * 1000) + 1  # every machine has just sent a heartbeat
+                part["deadline"] = int(now * 1000) + 1
         line = json.dumps({"now": int(now * 1000), "state": self.state, "event": event})
         self.process.stdin.write(line + "\n")
         self.process.stdin.flush()
