@@ -1,13 +1,13 @@
 <p align="center">
-  <img src="logo.svg" alt="Caribou logo" width="180">
+  <img src="logo.svg" alt="Caribou logo" width="128" height="128">
 </p>
 
 <h1 align="center">Caribou</h1>
 
 <p align="center">A job scheduler for your Linux machines.</p>
 
-Caribou runs a shell command on whichever of your machines should finish it first. It is designed for coding agents and
-works from any shell.
+Caribou runs a shell command on whichever machine should finish it first, judging by speed, load, and earlier runs of the
+same command. It is designed for coding agents and works from any shell.
 
 ```
 $ caribou run -- cargo test
@@ -19,7 +19,6 @@ caribou: job 1798182179123 completed after 10 s, exit code 0
 ```
 
 - **Uses your code as it is.** Uncommitted changes are sent, and the files that you name come back.
-- **Picks the fastest machine** by its speed, its load, and earlier runs of the same command.
 - **Learns what a command needs,** and reserves that many cores and that much memory.
 - **Recovers from failures.** If a machine is lost, its jobs run again on another one, from a checkpoint if they save one.
 - **Shares fairly.** One project with many jobs does not block the others.
@@ -30,11 +29,15 @@ caribou: job 1798182179123 completed after 10 s, exit code 0
 
 ## Install and update
 
-> **Security:** jobs run as your user, without a sandbox. With several machines, every user and program on your
-> [Tailscale](https://tailscale.com) devices can submit jobs.
+> **Security:** jobs run as your user, without a sandbox. With several machines, every user and program on your Tailscale
+> devices can submit jobs.
 
-Caribou needs Linux with systemd, or WSL, and Git 2.41 or newer. It is built from source with [Rust](https://rustup.rs)
-and [Lean](https://lean-lang.org/install/).
+Requirements:
+
+- Linux with systemd (WSL works too)
+- Git 2.41 or newer
+- [Rust](https://rustup.rs), and on the first machine [Lean](https://lean-lang.org/install/), to build it
+- [Tailscale](https://tailscale.com) if you have several machines, signed in as the same user on each
 
 **First machine:** install both programs, link the skill for Claude Code, and start the two services.
 
@@ -47,21 +50,22 @@ caribou coordinator
 caribou worker
 ```
 
-**More machines:** put them all in one Tailscale network. On each, the first included, put the first machine's Tailscale
-address into `~/.config/caribou/settings.json`:
+**More machines:** on each, the first included, put the first machine's Tailscale address into
+`~/.config/caribou/settings.json`:
 
 ```json
 { "listen": "100.101.102.103:7171" }
 ```
 
-Restart both services on the first machine, with the commands that they printed. The others need no Lean, and no worker if
-they only submit jobs. If a machine's Tailscale name is not its hostname, pass it to `caribou worker`, with `_` for each
-dash.
+Restart both services on the first machine, with the commands that they printed. On the others, install only the main
+program, and start a worker unless they only submit jobs:
 
 ```
 cargo install --git https://github.com/akshatvasisht/caribou
 caribou worker
 ```
+
+If a machine's Tailscale name is not its hostname, pass it to `caribou worker`, with `_` for each dash.
 
 **Settings:** [defaults.json](defaults.json) lists them all. This one lends six cores of a machine, and none until its
 keyboard and mouse have been idle for 10 minutes. Restart the services to apply a change.
