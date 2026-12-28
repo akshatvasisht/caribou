@@ -1,7 +1,7 @@
 use crate::code;
 use crate::folder;
 use crate::machine::{
-    can_read, disk_free_mb, largest_gpu_mb, machine_time, memory_mb, owner_is_here, speed,
+    can_read, disk_free_mb, is_wsl, largest_gpu_mb, look_for_owner, machine_time, memory_mb, speed,
 };
 use crate::protocol::{
     Amounts, Ask, Assigned, Attempt, Config, Ended, Heard, InPool, Join, Joined, Measured, Mode,
@@ -23,7 +23,6 @@ use std::thread::{self, Thread, park_timeout, sleep};
 use std::time::{Duration, Instant, SystemTime};
 
 const POLL: Duration = Duration::from_millis(100);
-const OWNER_POLL: Duration = Duration::from_secs(1);
 const MAX_CPU_WEIGHT: u64 = 10_000;
 const LAST_OUTPUT: Duration = Duration::from_secs(1);
 
@@ -40,7 +39,7 @@ struct Worker {
     news: Arc<AtomicBool>,
     load: Option<Usage>,
     measured: Option<(Stamp, (u64, u64))>,
-    owner: Option<(bool, Instant)>,
+    owner_is_here: Arc<AtomicBool>,
     joined_with_owner: bool,
     ended: HashSet<Attempt>,
     sent: HashMap<Attempt, u64>,
@@ -98,11 +97,28 @@ fn older_than(path: &Path, days: u64, scale: u64) -> bool {
     age.is_ok_and(|age| age.as_millis() as u64 * scale >= days * wire::DAY_MS)
 }
 
-fn first_look(settings: &Settings, name: &str) -> Res<Option<(bool, Instant)>> {
-    match settings.machines.get(name) {
-        Some(own) if own.yields_to_owner => Ok(Some((owner_is_here(settings)?, Instant::now()))),
-        _ => Ok(None),
+fn watch_for_owner(settings: &Settings, name: &str, is_here: &Arc<AtomicBool>) -> Res<()> {
+    if !settings
+        .machines
+        .get(name)
+        .is_some_and(|own| own.yields_to_owner)
+    {
+        return Ok(());
     }
+    let wsl = is_wsl()?;
+    let mut owner = look_for_owner(settings, wsl, true)?;
+    is_here.store(owner.here, Ordering::Relaxed);
+    let (settings, is_here) = (settings.clone(), is_here.clone());
+    thread::spawn(move || {
+        loop {
+            sleep(owner.ask_again);
+            if let Ok(now) = look_for_owner(&settings, wsl, owner.here) {
+                is_here.store(now.here, Ordering::Relaxed);
+                owner = now;
+            }
+        }
+    });
+    Ok(())
 }
 
 /// After no answer any answer is news: a coordinator that was away gives no work to a machine it has not heard.
@@ -163,7 +179,7 @@ impl Worker {
             ready: HashSet::new(),
             running: HashMap::new(),
             news: Arc::new(AtomicBool::new(false)),
-            owner: None,
+            owner_is_here: Arc::new(AtomicBool::new(false)),
             joined_with_owner: false,
             load: None,
             measured: None,
@@ -187,15 +203,8 @@ impl Worker {
     fn log(&self, attempt: Attempt) -> PathBuf {
         self.file(attempt, "log")
     }
-    fn owner_is_here(&mut self) -> bool {
-        let Some((here, asked)) = &mut self.owner else {
-            return false;
-        };
-        if asked.elapsed() >= OWNER_POLL {
-            *here = owner_is_here(&self.settings).unwrap_or(*here);
-            *asked = Instant::now();
-        }
-        *here
+    fn owner_is_here(&self) -> bool {
+        self.owner_is_here.load(Ordering::Relaxed)
     }
 
     fn ask<T, A: Ask<Reply = InPool<T>>>(&mut self, request: &A) -> Result<T, Trouble> {
@@ -857,9 +866,8 @@ pub fn run(settings: &Settings, name: Option<String>) -> Res<()> {
     std::fs::create_dir_all(dir.join("attempts"))?;
     std::fs::create_dir_all(dir.join("kept"))?;
     let settings = keep_settings(settings, &dir)?;
-    let owner = first_look(&settings, name)?;
     let mut worker = Worker::new(settings, name)?;
-    worker.owner = owner;
+    watch_for_owner(&worker.settings, name, &worker.owner_is_here)?;
     worker.find_reports()?;
     worker.work()
 }

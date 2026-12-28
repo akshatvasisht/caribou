@@ -4,6 +4,21 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const GPU_ANSWERS_IN: Duration = Duration::from_secs(20);
+const WINDOWS_ANSWERS_IN: Duration = Duration::from_secs(20);
+const OWNER_POLL_MS: u64 = 5_000;
+const WINDOWS_WATCHES_FOR: Duration = Duration::from_secs(600);
+const WINDOWS_AWAY_MS: &str = r#"
+$user = Add-Type -Name User -PassThru -MemberDefinition '
+[DllImport("user32.dll")] public static extern bool GetLastInputInfo(uint[] info);
+[DllImport("kernel32.dll")] public static extern uint GetTickCount();'
+$info = [uint32[]](8, 0)
+while ($true) {
+    if (-not $user::GetLastInputInfo($info)) { exit 1 }
+    $away = ([long]$user::GetTickCount() - $info[1] + 4294967296) % 4294967296
+    if ($away -lt $limit -or $seconds-- -le 0) { break }
+    Start-Sleep 1
+}
+$away"#;
 
 pub fn machine_time() -> (u64, u64) {
     let text = std::fs::read_to_string("/proc/stat").unwrap_or_default();
@@ -96,8 +111,13 @@ pub fn measure(path: &Path) -> (u64, SystemTime) {
     parts.fold((0, changed), |a, b| (a.0 + b.0, a.1.max(b.1)))
 }
 
+pub fn is_wsl() -> Res<bool> {
+    let seen = output("systemd-detect-virt", &["--container"], QUICK)?;
+    Ok(seen.is_some_and(|seen| seen.stdout.trim_ascii() == b"wsl"))
+}
+
 /// Remote logins do not count: the coding agents use those.
-pub fn owner_is_here(settings: &Settings) -> Res<bool> {
+fn linux_owner_away_ms() -> Res<u64> {
     let args = [
         "show-seat",
         "seat0",
@@ -105,15 +125,46 @@ pub fn owner_is_here(settings: &Settings) -> Res<bool> {
         "--property=IdleSinceHint",
     ];
     let seen = output("loginctl", &args, QUICK)?.ok_or("loginctl is missing")?;
-    if !seen.status.success() {
-        return Ok(false);
-    }
     let text = String::from_utf8(seen.stdout)?;
-    if text.contains("IdleHint=no") {
-        return Ok(true);
+    if seen.status.success() && text.contains("IdleHint=no") {
+        return Ok(0);
     }
     let left = text.lines().find_map(|l| l.strip_prefix("IdleSinceHint="));
     let left_ms = left.and_then(|t| t.parse::<u64>().ok()).unwrap_or(0) / 1000;
-    let away = now_ms(1).saturating_sub(left_ms) * settings.time_scale.get();
-    Ok(away < settings.owner_gone_after_minutes * MINUTE_MS)
+    Ok(now_ms(1).saturating_sub(left_ms))
+}
+
+/// Starting PowerShell costs far more than asking, so one process watches until the owner is back.
+fn windows_owner_away_ms(limit_ms: u64, watch: Duration) -> Res<u64> {
+    let seconds = watch.as_secs();
+    let script = format!("$limit = {limit_ms}; $seconds = {seconds}\n{WINDOWS_AWAY_MS}");
+    let args = ["-NoProfile", "-NonInteractive", "-Command", &script];
+    let said = ask("powershell.exe", &args, watch + WINDOWS_ANSWERS_IN)?;
+    let said = said.ok_or("powershell.exe is not in PATH, and yields_to_owner needs it in WSL")?;
+    Ok(said.trim().parse()?)
+}
+
+pub struct Presence {
+    pub here: bool,
+    pub ask_again: Duration,
+}
+
+pub fn look_for_owner(settings: &Settings, wsl: bool, was_here: bool) -> Res<Presence> {
+    let scale = settings.time_scale.get();
+    let limit = settings.owner_gone_after_minutes * MINUTE_MS / scale;
+    let (away, wait) = if wsl {
+        let watch = if was_here {
+            Duration::ZERO
+        } else {
+            WINDOWS_WATCHES_FOR
+        };
+        let away = windows_owner_away_ms(limit, watch)?;
+        (away, limit.saturating_sub(away))
+    } else {
+        (linux_owner_away_ms()?, 0)
+    };
+    Ok(Presence {
+        here: away < limit,
+        ask_again: Duration::from_millis(wait.max(OWNER_POLL_MS / scale)),
+    })
 }

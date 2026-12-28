@@ -2168,6 +2168,7 @@ fn seat(pool: &Pool, idle: &str) {
 #[test]
 fn a_machine_drops_its_jobs_when_its_owner_returns() {
     let pool = Pool::coordinator(&[json!({"yields_to_owner": true}), json!({})], 30);
+    pool.fake("systemd-detect-virt", "echo none; exit 1");
     pool.fake("loginctl", "cat DIR/seat");
     seat(&pool, "yes");
     pool.worker(0);
@@ -2199,6 +2200,23 @@ fn a_machine_drops_its_jobs_when_its_owner_returns() {
     let left = Instant::now();
     pool.wait("up", |p| p.is(0, "up"));
     assert!(left.elapsed().as_millis() > 1500, "it did not wait");
+}
+
+#[test]
+fn windows_says_when_the_owner_of_a_machine_in_wsl_is_here() {
+    let pool = Pool::coordinator(&[json!({"yields_to_owner": true})], 30);
+    pool.fake("systemd-detect-virt", "echo wsl");
+    pool.fake("powershell.exe", "cat DIR/idle");
+    let idle = |ms: &str| {
+        write(pool.dir.join("idle.new"), ms);
+        std::fs::rename(pool.dir.join("idle.new"), pool.dir.join("idle")).unwrap();
+    };
+    idle("3600000\r\n");
+    pool.worker(0);
+    idle("0\r\n");
+    pool.wait("owner", |p| p.is(0, "ownerBusy"));
+    idle("3600000\r\n");
+    pool.wait("up", |p| p.is(0, "up"));
 }
 
 #[test]
@@ -2558,6 +2576,7 @@ fn a_job_that_ended_as_the_owner_returned_is_not_run_again() {
     let pool = Pool::coordinator(&[json!({"yields_to_owner": true})], 30);
     let ended = "ls DIR/data/*/attempts/*.report > /dev/null 2>&1";
     let wait = format!("until test -e DIR/before || {ended}; do sleep 0.02; done; cat DIR/seat");
+    pool.fake("systemd-detect-virt", "echo none; exit 1");
     pool.fake("loginctl", &wait);
     seat(&pool, "yes");
     write(pool.dir.join("before"), "");

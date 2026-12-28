@@ -103,7 +103,8 @@ copy of the project:
 ## Configuration
 
 Settings go into `~/.config/caribou/settings.json`, and [defaults.json](defaults.json) lists them all. This example
-lends six cores of one machine, and none while someone is using it:
+lends six cores of one machine, and none until its keyboard and mouse have been idle for 10 minutes. This works on
+Linux, and on Windows in WSL. When its owner returns, its jobs start again on another machine:
 
 ```json
 { "machines": { "desktop": { "cores": 6, "yields_to_owner": true } } }
