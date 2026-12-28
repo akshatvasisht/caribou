@@ -466,7 +466,7 @@ impl Drop for Pool {
 /// Returns the moment events are saved, which is before the coordinator can answer.
 fn wait_for_saves(db: &rusqlite::Connection, saves: i64) {
     let last = || -> i64 {
-        db.query_row("SELECT coalesce(max(id), 0) FROM events", [], |r| r.get(0))
+        db.query_row("SELECT count(*) FROM events", [], |r| r.get(0))
             .unwrap()
     };
     let (first, begun) = (last(), Instant::now());
@@ -896,7 +896,8 @@ fn no_query_reads_every_finished_job() {
             let mut words = step.split(' ');
             let [how, table] = [(); 2].map(|()| words.next().unwrap_or(""));
             let first = words.find_map(|word| word.strip_prefix('('));
-            let range = first.is_some_and(|by| by.replace("<expr>", "").contains(['<', '>']));
+            let range = table != "events"
+                && first.is_some_and(|by| by.replace("<expr>", "").contains(['<', '>']));
             let all = how == "SCAN" && !table.starts_with('(') && !small.contains(&table)
                 || how == "SEARCH" && range && !query.contains(" LIMIT ")
                 || step.ends_with("(project=?)");
@@ -1907,16 +1908,19 @@ fn results_do_not_stay_in_git() {
 }
 
 #[test]
-fn old_heartbeats_are_not_kept() {
-    let mut pool = Pool::coordinator(&[], 1);
+fn the_event_log_keeps_only_the_newest_events() {
+    let pool = Pool::coordinator(&[], 1);
     pool.pretend(0, 1);
-    pool.beat(0, json!([]));
-    pool.kill_coordinator();
-    pool.db().execute("UPDATE events SET now = 0", []).unwrap();
-    pool.restart_with(json!({}));
-    let old =
-        "SELECT json_group_array(DISTINCT json_extract(event, '$.type')) FROM events WHERE now = 0";
-    assert_eq!(pool.query::<String>(old), r#"["join"]"#);
+    let large = json!(vec![(i64::MAX, 0); 40_000]);
+    for _ in 0..24 {
+        pool.beat(0, large.clone());
+    }
+    let kept = "SELECT sum(length(event)) - (SELECT length(event) FROM events ORDER BY id LIMIT 1)
+        FROM events";
+    let kept: i64 = pool.query(kept);
+    assert!((8 << 20..=16 << 20).contains(&kept), "{kept}");
+    let newest = "SELECT (SELECT max(id) FROM events) = (SELECT last_event FROM state)";
+    assert!(pool.query::<bool>(newest));
 }
 
 #[test]

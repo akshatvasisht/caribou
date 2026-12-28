@@ -30,6 +30,9 @@ use std::time::{Duration, Instant};
 const TAIL_BYTES: u64 = 2000;
 const CLOSED_JOBS_SHOWN: i64 = 20;
 const NO_SUCH_JOB: &str = "no such job";
+/// The number of an event is the length of all logged up to it, so that one range of numbers bounds the log's size,
+/// however large its events are.
+const EVENT_LOG_BYTES: i64 = 16 << 20;
 
 struct Held {
     request: Request,
@@ -224,13 +227,19 @@ impl Coordinator {
             save_job(&tx, now, *job, submit, only)?;
         }
         tx.execute(
-            "INSERT INTO events (now, event) VALUES (?1, ?2)",
+            "INSERT INTO events
+             VALUES (coalesce((SELECT max(id) FROM events), 0) + length(?2), ?1, ?2)",
             params![now as i64, serde_json::to_string(event)?],
+        )?;
+        let logged = tx.last_insert_rowid();
+        tx.execute(
+            "DELETE FROM events WHERE id <= ?1",
+            [logged - EVENT_LOG_BYTES],
         )?;
         tx.execute(
             "INSERT INTO state VALUES (1, ?1, ?2)
              ON CONFLICT (one) DO UPDATE SET json = excluded.json, last_event = excluded.last_event",
-            params![serde_json::to_string(&next)?, tx.last_insert_rowid()],
+            params![serde_json::to_string(&next)?, logged],
         )?;
         let (outcome, _) = how_it_ended(event);
         let result = match event {
@@ -996,10 +1005,6 @@ impl Coordinator {
 
     fn forget_old_history(&self) -> Res<()> {
         let now = wire::now_ms(self.scale);
-        self.db.execute(
-            "DELETE FROM events WHERE now < ?1 AND json_extract(event, '$.type') IN ('renew', 'fill')",
-            [now.saturating_sub(DAY_MS) as i64],
-        )?;
         let cutoff = now.saturating_sub(self.settings.keep_results_days * DAY_MS);
         for (job, _, path) in self.outputs()? {
             still_alive()?;
