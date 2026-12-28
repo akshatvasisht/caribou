@@ -686,6 +686,21 @@ pub fn delete_unneeded(folder: &Path) -> Res<()> {
     at(folder).run(&args).map(drop)
 }
 
+pub fn repack(store: &Path) -> Res<()> {
+    delete_unneeded(store)?;
+    let options = [
+        "core.fsync=all",
+        "repack.updateServerInfo=false",
+        "pack.threads=1",
+        "pack.windowMemory=100m",
+    ];
+    let git = Git {
+        options: options.map(|o| ["-c".into(), o.into()]).concat(),
+        ..at(store)
+    };
+    git.run(&["gc", "--quiet", "--prune=1.day.ago"]).map(drop)
+}
+
 fn pump(mut from: impl Read, mut to: impl Write) {
     let mut bytes = [0; 1 << 16];
     while let Ok(count) = from.read(&mut bytes)

@@ -1868,7 +1868,6 @@ fn unused_copies_and_sent_code_are_deleted() {
     assert_eq!(code, 0, "{said}");
 }
 
-/// Git deletes only what is many files, so a few large ones would stay for good.
 #[test]
 fn results_do_not_stay_in_git() {
     let mut pool = Pool::coordinator(&[json!({})], 30);
@@ -1895,6 +1894,7 @@ fn results_do_not_stay_in_git() {
 
     let store = pool.dir.join("data/code.git");
     let first = name(&made);
+    git(&store, &["repack", "-a", "-d", "--quiet"]);
     let old = "-type f -exec touch -d 2days-ago {} +";
     for place in [&store, &copy.join(".git")] {
         let mut find = Command::new("find");

@@ -1176,7 +1176,7 @@ pub fn run(settings: &Settings) -> Res<()> {
                 if !full && let Err(e) = database::back_up(&data) {
                     println!("the database was not backed up: {e}");
                 }
-                if let Err(e) = code::delete_unneeded(&store) {
+                if let Err(e) = code::repack(&store) {
                     println!("unneeded code and results not deleted: {e}");
                 }
             });
