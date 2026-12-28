@@ -44,6 +44,8 @@ struct Worker {
     joined_with_owner: bool,
     ended: HashSet<Attempt>,
     sent: HashMap<Attempt, u64>,
+    round: Instant,
+    more_output: bool,
     /// Halved each time one is not answered, since a slow link must pass it before the request times out.
     piece: u64,
     reports: VecDeque<Ended>,
@@ -172,6 +174,8 @@ impl Worker {
             measured: None,
             ended: HashSet::new(),
             sent: HashMap::new(),
+            round: Instant::now(),
+            more_output: false,
             piece: OUTPUT_BYTES,
             reports: VecDeque::new(),
             refused: false,
@@ -422,7 +426,7 @@ impl Worker {
         Ok(())
     }
 
-    /// Sends the next piece of an attempt's output. False when there is no more for now.
+    /// Sends the next piece of an attempt's output. True if it was full, so there may be more.
     fn send_output(&mut self, attempt: Attempt) -> Result<bool, Trouble> {
         let at = self.sent.get(&attempt).copied().unwrap_or(0);
         let mut bytes = Vec::new();
@@ -439,6 +443,7 @@ impl Worker {
         if bytes.is_empty() {
             return Ok(false);
         }
+        let full = bytes.len() as u64 == self.piece;
         let text = wire::bytes_to_text(&bytes);
         let output = Output {
             worker: self.name.clone(),
@@ -457,7 +462,7 @@ impl Worker {
             return Ok(false);
         }
         self.sent.insert(attempt, at + bytes.len() as u64);
-        Ok(true)
+        Ok(full)
     }
 
     /// False when it stopped early because a heartbeat is due.
@@ -624,13 +629,17 @@ impl Worker {
         Ok(())
     }
 
-    /// The heartbeat goes first when it is due, as output may be too much for a slow link.
+    /// The heartbeat goes first when it is due, as output may be too much for a slow link. Output waits for a pause, or a
+    /// job that prints steadily costs a request for every few bytes.
     fn talk(&mut self) -> Result<(), Trouble> {
         self.heartbeat()?;
         self.send_reports(false)?;
-        for attempt in self.running.keys().copied().collect::<Vec<_>>() {
-            if !self.refused && !self.heartbeat_due()? {
-                self.send_output(attempt)?;
+        if std::mem::take(&mut self.more_output) || self.round.elapsed() >= self.settings.pause() {
+            self.round = Instant::now();
+            for attempt in self.running.keys().copied().collect::<Vec<_>>() {
+                if !self.refused && !self.heartbeat_due()? {
+                    self.more_output |= self.send_output(attempt)?;
+                }
             }
         }
         self.heartbeat()
@@ -765,8 +774,13 @@ impl Worker {
         let main = thread::current();
         thread::spawn(move || listen_for_news(settings, name, news, main));
         loop {
-            if self.ready.is_empty() {
-                park_timeout(POLL);
+            if self.ready.is_empty() && !self.more_output {
+                let idle = self.running.is_empty() && self.reports.is_empty();
+                park_timeout(if idle {
+                    self.settings.pause().max(POLL)
+                } else {
+                    POLL
+                });
             }
             still_alive()?;
             self.stop_if_lease_ran_out()?;

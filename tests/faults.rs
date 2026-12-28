@@ -874,21 +874,6 @@ fn a_late_join_does_not_take_back_running_jobs() {
 }
 
 #[test]
-fn a_job_starts_while_a_large_output_is_still_being_sent() {
-    let pool = Pool::coordinator(&[json!({})], 30);
-    pool.set("largest_transfer_mb", 1000.into());
-    pool.worker(0);
-    let mark = pool.dir.join("written");
-    let script = "head -c 300000000 /dev/zero | tr '\\0' a; echo >";
-    let large = pool.submit_script(&format!("{script} {}", mark.display()));
-    pool.wait("all written", |_| mark.exists());
-    sleep(500);
-    let small = pool.submit(&["--", "true"]);
-    pool.wait_for(small, "completed");
-    assert!(pool.status(large).contains("placed on"));
-}
-
-#[test]
 fn no_query_reads_every_finished_job() {
     let pool = Pool::coordinator(&[], 1);
     let small = ["state", "nodes", "events", "json_each", "CONSTANT"];
@@ -3047,6 +3032,36 @@ fn output_of_many_jobs_does_not_hold_up_a_heartbeat() {
         stream.write_all(b"{\"later\": false}\n").unwrap();
     }
     assert!(pieces < 6, "{pieces} pieces came first");
+}
+
+#[test]
+fn a_job_starts_while_a_large_output_is_still_being_sent() {
+    let script = Script::start();
+    let mut jobs = script.give(&["head -c 1000000 /dev/zero | tr '\\0' a"]);
+    script.answer("output", |_| {
+        script.pool.wait("ended", |_| !script.running());
+        json!({"later": false})
+    });
+    let mut second = jobs["jobs"][0].clone();
+    second["job"] = json!(2);
+    let touch = format!("echo >> {}; sleep 600", script.mark.display());
+    second["command"] = json!(["sh", "-c", touch]);
+    jobs["jobs"].as_array_mut().unwrap().push(second);
+    script.jobs.replace(jobs);
+    loop {
+        let (mut stream, request) = script.next_request();
+        let answer = match request["do"].as_str().unwrap() {
+            "ended" => break,
+            "output" => {
+                sleep(400);
+                json!({"later": false})
+            }
+            "renew" => script.jobs.borrow().clone(),
+            _ => continue,
+        };
+        writeln!(stream, "{answer}").unwrap();
+    }
+    assert_eq!(lines(&script.mark), 2, "the output went first");
 }
 
 #[test]
