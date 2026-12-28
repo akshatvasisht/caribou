@@ -1,3 +1,4 @@
+use crate::access;
 use crate::code;
 use crate::folder;
 use crate::machine::{
@@ -831,15 +832,11 @@ fn keep_settings(settings: &Settings, dir: &Path) -> Res<Settings> {
     })
 }
 
-/// Must match what `Access` makes of a Tailscale name, or the coordinator refuses this worker.
-fn own_name() -> Res<String> {
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")?.to_lowercase();
-    let first = host.trim_end().split('.').next().unwrap_or("");
-    Ok(first.replace('-', "_"))
-}
-
 pub fn run(settings: &Settings, name: Option<String>) -> Res<()> {
-    let name = &*name.map_or_else(own_name, Ok)?;
+    let name = &*match name {
+        Some(name) => name,
+        None => access::own_name(settings.address()?.ip())?,
+    };
     if name.is_empty()
         || !name
             .bytes()

@@ -2506,8 +2506,10 @@ fn only_the_owners_devices_are_answered_through_tailscale() {
         tr '\\0' ' ' < /proc/$PPID/cmdline | grep -q ' coordinator ' && exec cat DIR/caller
         cat DIR/coordinator",
     );
+    let name = pool.name(0);
     let this = |address: &str, state: &str| {
-        let this = json!({"BackendState": state, "Self": {"TailscaleIPs": [address], "UserID": 7}});
+        let own = json!({"DNSName": format!("{name}.example.ts.net."), "TailscaleIPs": [address], "UserID": 7});
+        let this = json!({"BackendState": state, "Self": own});
         write(dir.join("self"), &this.to_string());
     };
     let device = |file: &str, name: &str, user: u32| {
@@ -2517,12 +2519,12 @@ fn only_the_owners_devices_are_answered_through_tailscale() {
         std::fs::rename(dir.join("new"), dir.join(file)).unwrap();
     };
     let caller = |name: &str, user: u32| device("caller", name, user);
-    let name = pool.name(0);
     device("coordinator", "host", 7);
     this(&address, "Running");
     caller(&name, 7);
     pool.restart_with(json!({"listen": format!("{address}:{}", pool.port)}));
-    pool.worker(0);
+    assert_eq!(result(&mut pool.command(&["worker"])).0, 0);
+    pool.wait("a worker with its name in Tailscale", |p| p.is(0, "up"));
     let folder = pool.project();
     pool.prints(&folder, "cat part/file", "new\n");
 

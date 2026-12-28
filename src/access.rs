@@ -23,6 +23,8 @@ struct Status {
 
 #[derive(Deserialize)]
 struct ThisDevice {
+    #[serde(rename = "DNSName")]
+    name: String,
     #[serde(rename = "TailscaleIPs")]
     addresses: Vec<IpAddr>,
     #[serde(rename = "UserID")]
@@ -52,9 +54,26 @@ impl Device {
         if self.user != owner || self.sharer != 0 || is_tagged(self.tags.as_ref()) {
             return Err("this is not one of the owner's devices");
         }
-        let name = self.name.split('.').next().unwrap_or("");
-        Ok(Some(name.replace('-', "_")))
+        Ok(Some(worker_name(&self.name)))
     }
+}
+
+fn worker_name(host: &str) -> String {
+    let first = host.trim_end().split('.').next().unwrap_or("");
+    first.to_lowercase().replace('-', "_")
+}
+
+pub fn own_name(coordinator: IpAddr) -> Res<String> {
+    if coordinator.is_loopback() {
+        let host = std::fs::read_to_string("/proc/sys/kernel/hostname")?;
+        return Ok(worker_name(&host));
+    }
+    let Status { this, .. } = this_device()?;
+    Ok(worker_name(&this.name))
+}
+
+fn this_device() -> Res<Status> {
+    tailscale(&["status", "--json", "--peers=false"])
 }
 
 fn tailscale<T: DeserializeOwned>(args: &[&str]) -> Res<T> {
@@ -98,7 +117,7 @@ impl Access {
             let owner = std::fs::metadata("/proc/self")?.uid();
             return Ok(Access::ThisMachine { owner });
         }
-        let Status { state, this } = tailscale(&["status", "--json", "--peers=false"])?;
+        let Status { state, this } = this_device()?;
         if state != "Running" || !this.addresses.contains(&address) {
             return Err(format!("{address} is not this machine's address in Tailscale").into());
         }

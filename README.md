@@ -39,36 +39,34 @@ Requirements:
 - [Rust](https://rustup.rs), and on the first machine [Lean](https://lean-lang.org/install/), to build it
 - [Tailscale](https://tailscale.com) if you have several machines, signed in as the same user on each
 
-**First machine:** install both programs, link the skill for Claude Code, and start the two services.
+**First machine:** install both programs, and link the skill for Claude Code.
 
 ```
 git clone https://github.com/akshatvasisht/caribou && cd caribou
 cargo install --path .
 (cd lean && lake build) && install lean/.lake/build/bin/cariboukernel ~/.cargo/bin
 mkdir -p ~/.claude/skills && ln -s "$PWD/skills/caribou" ~/.claude/skills/caribou
+```
+
+If there will be more machines, let it listen on its Tailscale address. Then start the two services:
+
+```
+mkdir -p ~/.config/caribou
+echo "{\"listen\": \"$(tailscale ip -4):7171\"}" > ~/.config/caribou/settings.json
 caribou coordinator
 caribou worker
 ```
 
-**More machines:** on each, the first included, put the first machine's Tailscale address into
-`~/.config/caribou/settings.json`:
-
-```json
-{ "listen": "100.101.102.103:7171" }
-```
-
-Restart both services on the first machine, with the commands that they printed. On the others, install only the main
-program, and start a worker unless they only submit jobs:
+**More machines:** copy that `settings.json` to each, and start a worker unless it only submits jobs.
 
 ```
 cargo install --git https://github.com/akshatvasisht/caribou
 caribou worker
 ```
 
-If a machine's Tailscale name is not its hostname, pass it to `caribou worker`, with `_` for each dash.
-
 **Settings:** [defaults.json](defaults.json) lists them all. This one lends six cores of a machine, and none until its
-keyboard and mouse have been idle for 10 minutes. Restart the services to apply a change.
+keyboard and mouse have been idle for 10 minutes. Restart the services to apply a change, with the commands that they
+printed.
 
 ```json
 { "machines": { "desktop": { "cores": 6, "yields_to_owner": true } } }
