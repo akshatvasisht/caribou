@@ -133,7 +133,12 @@ impl Settings {
         let kernel = std::env::current_exe()?.with_file_name("cariboukernel");
         all.insert("kernel".into(), serde_json::to_value(kernel)?);
         all.insert("data".into(), format!("{home}/.local/share/caribou").into());
-        all.extend(serde_json::from_str::<serde_json::Map<String, Value>>(own)?);
+        for (key, value) in serde_json::from_str::<serde_json::Map<String, Value>>(own)? {
+            match (all.get_mut(&key), value) {
+                (Some(Value::Object(usual)), Value::Object(own)) => usual.extend(own),
+                (_, value) => drop(all.insert(key, value)),
+            }
+        }
         let settings: Settings = serde_json::from_value(all.into())?;
         if settings.most_time_saving_percent.get() > 100 {
             return Err("most_time_saving_percent is over 100".into());
@@ -337,6 +342,10 @@ mod tests {
                 "unknown field `core`",
             ),
             (
+                r#", "kernel": "/k", "default_job": {"ram": 2}"#,
+                "unknown field `ram`",
+            ),
+            (
                 r#", "kernel": "/k", "most_time_saving_percent": 101"#,
                 "over 100",
             ),
@@ -348,6 +357,14 @@ mod tests {
             assert!(refusal(more).is_some_and(|e| e.contains(why)), "{why}");
         }
         assert_eq!(refusal(r#", "kernel": "/k""#), None);
+    }
+
+    #[test]
+    fn a_part_of_the_default_job_may_be_set() -> Res<()> {
+        let own = r#"{"data": "/d", "kernel": "/k", "default_job": {"ram_mb": 2048}}"#;
+        let job = Settings::parse(own, "/home/me")?.default_job;
+        assert_eq!((job.cores.get(), job.ram_mb.get()), (1, 2048));
+        Ok(())
     }
 
     #[test]
