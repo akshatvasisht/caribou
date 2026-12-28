@@ -49,7 +49,7 @@ enum Do {
     Run(Work),
     /// Like run, but only prints the job's number and does not wait
     Submit(Work),
-    /// Follows a job again. Stopping run or attach does not stop the job
+    /// Follows a job again. Stopping run or attach does not stop the job. Results that are gone from here come back
     Attach { job: i64 },
     /// Shows the machines and this project's jobs, or outside a project all jobs. Or one job and the end of its output
     Status {
@@ -173,10 +173,6 @@ fn bring_back(settings: &Settings, job: &Job, before: &mut Brought) -> Res<()> {
     let (Some(commit), Some(source)) = (&job.result, &job.source) else {
         return Ok(());
     };
-    if job.delivered {
-        eprintln!("caribou: the results were brought back before");
-        return Ok(());
-    }
     let mut top = source.top.clone();
     if !top.exists() {
         let here = std::env::current_dir()?;
@@ -188,6 +184,16 @@ fn bring_back(settings: &Settings, job: &Job, before: &mut Brought) -> Res<()> {
             .into());
         }
         top = code::top(&here)?;
+    }
+    let mut out = source.out.iter().map(|path| top.join(path));
+    if job.delivered
+        && let Some(here) = out.find(|path| path.exists())
+    {
+        eprintln!(
+            "caribou: the results were brought back before; to get them again, move {} and attach again",
+            here.display()
+        );
+        return Ok(());
     }
     let brought = code::bring_back(settings, &top, commit, source, before)?;
     insist(settings, || call(settings, &Delivered { job: job.job }))?;
@@ -299,7 +305,7 @@ fn drain(settings: &Settings, machine: String) -> Res<()> {
     call(settings, &Drain { machine, on: true })?;
     let mut told = false;
     loop {
-        let shown = insist(settings, || call(settings, &Status::default()))?;
+        let shown = insist(settings, || call(settings, &code::NO_JOBS))?;
         let found = shown.nodes.iter().find(|node| node.name == name);
         match found.map(|node| node.mode.as_str()) {
             Some("draining") => wire::say_once(

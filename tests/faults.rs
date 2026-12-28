@@ -1648,7 +1648,17 @@ fn results_never_replace_what_was_edited_while_the_job_ran() {
         assert_eq!(attach().0, exit);
         assert_eq!(read(folder.join("part/file")), "new\nformatted\n");
         assert_eq!(read(folder.join("made")), "\n");
-        assert!(attach().2.contains("were brought back before"));
+        write(folder.join("made"), "worked on\n");
+        let (code, _, said) = attach();
+        assert!(
+            code == exit && said.contains("were brought back before"),
+            "{said}"
+        );
+        assert_eq!(read(folder.join("made")), "worked on\n");
+        std::fs::remove_file(folder.join("made")).unwrap();
+        std::fs::remove_file(folder.join("part/file")).unwrap();
+        assert_eq!(attach().0, exit);
+        assert_eq!(read(folder.join("part/file")), "new\nformatted\n");
     }
 }
 
