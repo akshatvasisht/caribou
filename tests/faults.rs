@@ -1838,17 +1838,24 @@ fn unused_copies_and_sent_code_are_deleted() {
     };
     assert_eq!(kept(&mut pool), [0, 0]);
     let args = ["--out", "made", "--", "sh", "-c", "echo; echo > made"];
+    let attach = |pool: &Pool, job: i64| {
+        let mut attach = pool.command(&["attach", &job.to_string()]);
+        result(attach.current_dir(&folder))
+    };
+    let ended = pool.submit_from("", &folder, &args);
+    pool.wait_for(ended, "completed");
+    git(&folder, &["prune", "--expire=now"]);
+    let (code, _, said) = attach(&pool, ended);
+    assert_eq!(code, 0, "{said}");
     let ended = pool.submit_from("", &folder, &args);
     pool.wait_for(ended, "completed");
     assert!(pool.output(ended).exists());
     write(folder.join("part/later"), "");
     pool.submit_from("", &folder, &["--in", "/no/such/path", "--", "true"]);
-    assert_eq!(kept(&mut pool), [2, 1], "a job still needs them");
+    assert_eq!(kept(&mut pool), [1, 0], "a job that waits still needs it");
     assert!(!pool.output(ended).exists());
-    git(&folder, &["prune", "--expire=now"]);
-    let mut attach = pool.command(&["attach", &ended.to_string()]);
-    let (code, _, said) = result(attach.current_dir(&folder));
-    assert_eq!(code, 0, "{said}");
+    let (code, _, said) = attach(&pool, ended);
+    assert!(code == 125 && said.contains("results"), "{said}");
 }
 
 #[test]

@@ -28,7 +28,8 @@ const STEPS: &[&str] = &["
   CREATE INDEX IF NOT EXISTS jobs_alike ON jobs (project, command, closed);
   CREATE INDEX IF NOT EXISTS jobs_same ON jobs (tree, command, part) WHERE tree IS NOT NULL;",
   "ALTER TABLE nodes ADD COLUMN drained INTEGER NOT NULL DEFAULT 0;",
-  "CREATE INDEX jobs_of ON jobs (project, closed);"];
+  "CREATE INDEX jobs_of ON jobs (project, closed);",
+  "DROP INDEX jobs_owed;"];
 
 pub const BROKEN: &str = "broken-database-";
 const DATABASE: &str = "caribou.db";
