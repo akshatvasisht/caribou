@@ -67,6 +67,10 @@ caribou coordinator
 caribou worker
 ```
 
+Run `loginctl enable-linger` once on each machine, or Caribou stops when you log out. In WSL, start a shell whenever
+Windows starts, and set `instanceIdleTimeout=-1` in the `[general]` part of
+[.wslconfig](https://learn.microsoft.com/windows/wsl/wsl-config), or Windows ends it once the last shell is closed.
+
 **More machines:** copy that `settings.json` to each, and start a worker unless it only submits jobs.
 
 ```

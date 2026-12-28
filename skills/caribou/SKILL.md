@@ -15,6 +15,7 @@ commands that change this machine directly instead.
 - **Files that Git ignores are not in the copy.** Name those that the command reads with `--in`, and those that it
   makes with `--out` to get them back.
 - **Data outside the project is not sent.** Name its full path with `--in`: only machines that have it are used.
+  Its content is not compared, so give changed data a new name.
 - **Packages** go into a folder that Git ignores, such as `node_modules` or `.venv`, never into the system. The copy
   keeps it for later jobs. A setup script in the project's `t3.json` installs them, or else the command must:
   `{"scripts": [{"name": "Setup", "command": "npm ci", "runOnWorktreeCreate": true}]}`. If a copy has bad leftovers,
@@ -22,7 +23,7 @@ commands that change this machine directly instead.
 - **Environment variables are not sent.** Set them in the command: `sh -c 'NAME=value COMMAND'`. Never put a secret
   there, as commands are kept and shown.
 - **A new command gets 1 GB of memory** and is stopped if it uses more. Add `--ram-mb N` if it may need more.
-- **A command sees no GPU** without `--vram-mb N`.
+- **A command sees no GPU** without `--vram-mb N`. That is booked but not enforced: using more can make others fail.
 - **Docker containers** do not obey the job's limits. Use `docker run --init` without `-d`, so that they stop with the
   job.
 - **Stopping `caribou run` does not stop the job.** `caribou attach JOB` follows it again.
