@@ -1778,8 +1778,8 @@ fn every_attempt_is_measured_and_logged() {
     let job = pool.submit_script(script);
     pool.wait_for(job, "completed");
     assert!(!pool.run(&["status"]).1.contains("exec python3"));
-    let log = "SELECT json_group_array(json_array(how, exit, name, run_ms, peak_mb, cpu_ms))
-        FROM attempts JOIN nodes ON id = machine";
+    let log = "SELECT json_group_array(json_array(how, exit, name, run_ms, peak_mb, cpu_ms,
+        ended - placed, ram_mb)) FROM attempts JOIN nodes ON id = machine";
     let log: Value = serde_json::from_str(&pool.query::<String>(log)).unwrap();
     let measured = |attempt: usize, column: usize| log[attempt][column].as_u64().unwrap();
     assert!(log[0][0] == "killed" && log[0][1].is_null(), "{log}");
@@ -1791,6 +1791,8 @@ fn every_attempt_is_measured_and_logged() {
     );
     assert!((40..64).contains(&measured(1, 4)), "{log}");
     assert!(measured(1, 5) > 0, "{log}");
+    assert!(measured(1, 6) >= measured(1, 3), "{log}");
+    assert_eq!(measured(1, 7), 64, "what it booked");
     let shown = pool.run(&["status", &job.to_string(), "--json"]).1;
     let shown: Value = serde_json::from_str(&shown).unwrap();
     let attempts = &shown["jobs"][0]["attempts"];
