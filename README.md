@@ -6,8 +6,9 @@
 
 <p align="center">A job scheduler for your Linux machines.</p>
 
-Caribou runs a shell command on whichever machine should finish it first, judging by speed, load, and earlier runs of the
-same command. It is designed for coding agents and works from any shell.
+Caribou runs a shell command on whichever of your machines should finish it first. It sends your project as it is,
+uncommitted changes included, and brings back the files that you name. It is designed for coding agents and works from any
+shell.
 
 ```
 $ caribou run -- cargo test
@@ -18,14 +19,23 @@ test result: ok. 6 passed; 0 failed
 caribou: job 1798182179123 completed after 10 s, exit code 0
 ```
 
-- **Uses your code as it is.** Uncommitted changes are sent, and the files that you name come back.
-- **Learns what a command needs,** and reserves that many cores and that much memory.
-- **Recovers from failures.** If a machine is lost, its jobs run again on another one, from a checkpoint if they save one.
-- **Shares fairly.** One project with many jobs does not block the others.
-- **Formally verified.** Proved in Lean: the scheduler never overbooks a machine or loses a job. Model-checked in TLA+: no
-  job runs on two machines at once.
-
 `caribou help` lists the commands, and [the skill](skills/caribou/SKILL.md) tells coding agents how to use them.
+
+## How it works
+
+One machine runs the coordinator, which keeps the queue and the results. Each machine that takes jobs runs a worker.
+
+- **A job goes where it should end first,** not to whatever is free. Caribou remembers how long a command took on each
+  machine, so it may wait a minute for the fast one instead of starting at once on a slow one.
+- **It books what the command used before.** Cores and memory come from earlier runs. A new command gets one core and
+  1 GB, and going over its memory stops that job, not the machine.
+- **A lost machine costs one attempt.** A worker that cannot reach the coordinator stops its jobs, and only then do they
+  start elsewhere, with `--resume` from their last save.
+- **A lost coordinator costs time.** Nothing new starts, and running jobs stop after a while. The queue is on disk and
+  continues when it is back.
+- **The scheduler is proved, not just tested.** It is a separate program in Lean, which does not build unless the proofs
+  hold: it never books more than a machine lends and never loses a job. A TLA+ model checks that no job runs on two
+  machines at once, whatever messages are lost. The rest is ordinary Rust with tests.
 
 ## Install and update
 
@@ -75,11 +85,3 @@ printed.
 **Update:** all machines must run the same version. Run `caribou drain MACHINE` for each, which waits for its last job.
 Install the new version and restart the services everywhere, then run `caribou undrain MACHINE` for each. Going back to an
 older version may not be possible.
-
-## How it works
-
-- The **coordinator** runs on one machine and keeps the queue, the history, and the code and results of jobs. While it is
-  down no new jobs start, and running ones stop after a while.
-- The **scheduler** is a separate Lean program that the coordinator asks where each job goes.
-- A **worker** on each machine runs the jobs. If it loses contact with the coordinator, it stops them before they start
-  elsewhere.
