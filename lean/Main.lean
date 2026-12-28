@@ -117,7 +117,7 @@ def handle (j : Json) : Except String Json := do
       ("stopTime", toJson stopTime), ("hangLimit", toJson hangLimit), ("heartbeat", toJson heartbeat)]
   let before : State Kind ← get j "state"
   let (now, told) ← apply (← get j "now") before (← j.getObjVal? "event")
-  let open' := now.ids
+  let open' := Std.HashSet.ofList now.ids
   let closed := before.ids.filter (!open'.contains ·)
   return .mkObj ([("state", toJson now), ("closed", toJson closed)] ++ told)
 

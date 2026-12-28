@@ -88,6 +88,7 @@ def small : List (Node (Fin 3)) := [⟨1, c 2 0, .up, 1⟩, ⟨2, c 4 0, .ownerB
 
 -- One submitter with many jobs does not block another.
 #guard (inTurn (facts [ask 1, ask 2, ask 3 1, ask 4 1])).map (·.2.job) = [1, 3, 2, 4]
+#guard (inTurn (facts [ask 1, ask 2, ask 3, ask 4 1, ask 5 1])).map (·.2.job) = [1, 4, 2, 5, 3]
 #guard (inTurn (facts [ask 1, ask 2, ask 3 1] (going := of [0]))).map (·.2.job) = [3, 1, 2]
 -- In one turn the shortest goes first, by the machine where it is fastest, and new commands before those.
 -- Another submitter's turn does not move.
@@ -169,6 +170,7 @@ def gpuIsFast (runs : List (Nat × List Nat)) (submitted := 1000) :=
 #guard gpuIsFast [(2, [10])] = [(1, [2])]
 #guard gpuIsFast [(2, [10])] (submitted := 300) = [(1, [2])]
 #guard gpuIsFast [(2, [10]), (1, [9])] = [(1, [1])]
+#guard gpuIsFast [(2, [10]), (1, [9])] (submitted := 300) = [(1, [1])]
 #guard gpuIsFast [(2, [10]), (1, [10])] = [(1, [2])]
 -- If it never ran at all, the fastest machine comes first, and the least busy of those about as fast.
 #guard rated 30 20 [] (busy := 50) = [(1, [1])]
