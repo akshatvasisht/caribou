@@ -664,15 +664,24 @@ fn a_machine_takes_no_work_while_something_there_cannot_be_killed() {
 
 #[test]
 fn jobs_of_a_worker_that_was_stopped_need_not_wait_for_its_lease() {
-    let pool = Pool::start();
+    let pool = Pool::coordinator(&[json!({"cores": 2})], 10);
+    let slow = "for arg; do case $arg in *.order) grep -q slow $arg && trap '' TERM;; esac; done";
+    pool.fake(
+        "systemd-run",
+        &format!("{slow}; exec /usr/bin/systemd-run \"$@\""),
+    );
+    pool.worker(0);
     let job = pool.submit(&["--", "sleep", "600"]);
-    pool.wait_for_start();
+    pool.submit_script("sleep 600 # slow");
+    pool.wait("start", |p| p.units().matches("running").count() == 2);
     pool.stop_worker(0);
     let shown = pool.wait_for(job, "waiting: the owner of");
     assert!(
         shown.contains("stopped it") && pool.units().is_empty(),
         "{shown}"
     );
+    let failed = "SELECT count(*) FROM attempts WHERE fault IS NOT NULL";
+    assert_eq!(pool.query::<i64>(failed), 0, "{shown}");
     pool.worker(0);
     pool.wait_for_start();
 }

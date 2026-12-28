@@ -378,7 +378,6 @@ impl Worker {
                 (booked.cores * 100).min(MAX_CPU_WEIGHT)
             ))
             .arg(format!("--property=BindsTo={owner}"))
-            .arg(format!("--property=After={owner}"))
             .arg(format!(
                 "--property=TimeoutStopSec={}ms",
                 self.grace().as_millis()
