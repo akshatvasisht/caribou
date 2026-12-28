@@ -16,6 +16,12 @@ use std::time::Duration;
 /// Enough that a link losing half of everything does not cost a finished job its results.
 const TRIES: usize = 12;
 
+/// Asks for the machines alone. No job has the number 0.
+pub const NO_JOBS: Status = Status {
+    job: Some(0),
+    project: None,
+};
+
 const SUBMODULE: &str = "160000 ";
 
 /// Git offers this many commits in its first message, which is often the last.
@@ -114,11 +120,7 @@ impl Git<'_> {
             if out.status.success() {
                 return Ok(());
             }
-            let no_jobs = Status {
-                job: Some(0),
-                project: None,
-            };
-            match wire::call(settings, &no_jobs) {
+            match wire::call(settings, &NO_JOBS) {
                 Ok(reply) if reply.full => {
                     let why = "the coordinator's disk is nearly full";
                     wire::say_once(&mut told, &format!("{waiting}: {why}"));
@@ -505,7 +507,14 @@ pub fn send_results(settings: &Settings, folder: &Path, paths: &[&str]) -> Res<S
     let tree = git.run(&["write-tree"])?;
     let commit = git.run(&["commit-tree", &tree, "-m", "caribou"])?;
     git.send(settings, &commit, "results")?;
-    let _ = delete_unneeded(folder);
+    let pruned = folder.join(".git/caribou-pruned");
+    let last = std::fs::metadata(&pruned).and_then(|marker| marker.modified());
+    let day = Duration::from_millis(wire::DAY_MS);
+    if !last.is_ok_and(|at| at.elapsed().is_ok_and(|age| age < day))
+        && delete_unneeded(folder).is_ok()
+    {
+        let _ = File::create(pruned);
+    }
     Ok(commit)
 }
 
@@ -611,11 +620,14 @@ pub fn bring_back<'a>(
     let from = format!("--source={commit}");
     let mut restore = vec!["restore", &from, "--worktree", "--overlay", "--"];
     restore.extend(there.iter().map(|path| path.as_str()));
+    let mut sent = vec!["--literal-pathspecs", "reset", "--quiet", "--no-refresh"];
+    sent.extend([&source.commit, "--"]);
+    sent.extend(there.iter().map(|path| path.as_str()));
     let done = git
-        .run(&["read-tree", &source.commit])
+        .run(&sent)
         .or_else(|_| {
             git.fetch(settings, &source.commit, "code")?;
-            git.run(&["read-tree", &source.commit])
+            git.run(&sent)
         })
         .and_then(|_| without_filters(&git).files(&["--modified"]))
         .and_then(|edited| {

@@ -1896,6 +1896,12 @@ fn results_do_not_stay_in_git() {
         let mut find = Command::new("find");
         result(find.arg(place.join("objects")).args(old.split(' ')));
     }
+    let mut marker = Command::new("touch");
+    result(
+        marker
+            .args(["-d", "2 days ago"])
+            .arg(copy.join(".git/caribou-pruned")),
+    );
     assert_eq!(pool.run_script(&folder, "made", "date +%N > made").0, 0);
     assert_eq!(
         [&first, &name(&made)].map(|name| has(&copy, name)),
