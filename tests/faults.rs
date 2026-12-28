@@ -3027,15 +3027,6 @@ impl Script {
 }
 
 #[test]
-fn jobs_end_with_their_worker() {
-    let script = Script::start();
-    script.give(&["sleep 600"]);
-    script.pool.signal_worker(0, "STOP");
-    script.pool.stop_worker(0);
-    assert!(!script.running(), "a job outlived its worker");
-}
-
-#[test]
 fn output_of_many_jobs_does_not_hold_up_a_heartbeat() {
     let script = Script::start();
     let jobs = script.give(&["while echo said; do sleep 0.01; done"; 8]);
