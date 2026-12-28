@@ -2493,19 +2493,23 @@ fn only_the_owners_devices_are_answered_through_tailscale() {
     let dir = pool.dir.clone();
     pool.fake(
         "tailscale",
-        "[ $1 = status ] && cat DIR/self || cat DIR/caller",
+        "[ $1 = status ] && exec cat DIR/self
+        tr '\\0' ' ' < /proc/$PPID/cmdline | grep -q ' coordinator ' && exec cat DIR/caller
+        cat DIR/coordinator",
     );
     let this = |address: &str, state: &str| {
         let this = json!({"BackendState": state, "Self": {"TailscaleIPs": [address], "UserID": 7}});
         write(dir.join("self"), &this.to_string());
     };
-    let caller = |name: &str, user: u32| {
+    let device = |file: &str, name: &str, user: u32| {
         let name = format!("{name}.example.ts.net.");
         let node = json!({"Node": {"Name": name, "User": user}});
         write(dir.join("new"), &node.to_string());
-        std::fs::rename(dir.join("new"), dir.join("caller")).unwrap();
+        std::fs::rename(dir.join("new"), dir.join(file)).unwrap();
     };
+    let caller = |name: &str, user: u32| device("caller", name, user);
     let name = pool.name(0);
+    device("coordinator", "host", 7);
     this(&address, "Running");
     caller(&name, 7);
     pool.restart_with(json!({"listen": format!("{address}:{}", pool.port)}));
@@ -2535,6 +2539,18 @@ fn only_the_owners_devices_are_answered_through_tailscale() {
     stranger.read_to_string(&mut answer).unwrap();
     assert!(answer.contains("not one of the owner's"), "{answer}");
     caller(&name, 7);
+
+    device("coordinator", "host", 8);
+    let (code, _, said) = result(&mut pool.command(&["status"]));
+    assert!(
+        code == 125 && said.contains("not one of the owner's"),
+        "{said}"
+    );
+    std::fs::remove_file(dir.join("coordinator")).unwrap();
+    let mut waiting = pool.command(&["run", "--", "true"]).spawn().unwrap();
+    sleep(500);
+    device("coordinator", "host", 7);
+    assert!(waiting.wait().unwrap().success(), "silence was a refusal");
 
     this(&address, "Stopped");
     let (code, _, said) = result(&mut pool.command(&["status"]));

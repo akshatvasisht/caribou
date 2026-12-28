@@ -64,6 +64,11 @@ fn tailscale<T: DeserializeOwned>(args: &[&str]) -> Res<T> {
     Ok(serde_json::from_str(&said)?)
 }
 
+fn who_is(address: IpAddr) -> Res<Device> {
+    let WhoIs { node } = tailscale(&["whois", "--json", &address.to_string()])?;
+    Ok(node)
+}
+
 /// A tagged machine belongs to nobody.
 fn is_tagged(tags: Option<&Vec<String>>) -> bool {
     tags.is_some_and(|tags| !tags.is_empty())
@@ -107,12 +112,16 @@ impl Access {
         Ok(Access::Tailscale { owner: this.user })
     }
 
-    /// Without Tailscale the coordinator's address can lead to anyone's machine, and a local one to a program of
-    /// another user. Whoever answers there would get the code and have commands run.
+    /// The coordinator's address can lead to another user's machine, or a local one to a program of another user.
+    /// Whoever answers there would get the code and have commands run.
     pub fn check_coordinator(stream: &TcpStream) -> Res<()> {
         let (here, coordinator) = (stream.local_addr()?, stream.peer_addr()?);
-        let Access::ThisMachine { owner } = Access::on(here.ip())? else {
-            return Ok(());
+        let owner = match Access::on(here.ip())? {
+            Access::ThisMachine { owner } => owner,
+            Access::Tailscale { owner } => {
+                let device = who_is(coordinator.ip())?;
+                return Ok(device.worker_of(owner).map(drop)?);
+            }
         };
         let (list, anyone): (_, IpAddr) = match here {
             SocketAddr::V4(_) => ("tcp", Ipv4Addr::UNSPECIFIED.into()),
@@ -137,10 +146,7 @@ impl Access {
                 }
                 Ok(Ok(None))
             }
-            Access::Tailscale { owner } => {
-                let WhoIs { node } = tailscale(&["whois", "--json", &caller.ip().to_string()])?;
-                Ok(node.worker_of(*owner))
-            }
+            Access::Tailscale { owner } => Ok(who_is(caller.ip())?.worker_of(*owner)),
         }
     }
 }
