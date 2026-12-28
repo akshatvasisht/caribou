@@ -139,7 +139,17 @@ impl Git<'_> {
             &store,
             &refspec,
         ];
-        self.transfer(settings, &["--shallow-file", "/dev/null"], &args, kind)
+        self.transfer(
+            settings,
+            &[
+                "-c",
+                "core.bigFileThreshold=4m",
+                "--shallow-file",
+                "/dev/null",
+            ],
+            &args,
+            kind,
+        )
     }
     fn fetch(&self, settings: &Settings, commit: &str, kind: &str) -> Res<()> {
         let (store, name) = (store(), format!("refs/{kind}/{commit}"));
@@ -621,7 +631,7 @@ pub fn open_store(store: &Path) -> Res<()> {
     std::fs::create_dir_all(store)?;
     delete_locks(store)?;
     at(store).run(&["init", "--quiet", "--bare"])?;
-    at(store).run(&["config", "core.bigFileThreshold", "32m"])?;
+    at(store).run(&["config", "core.bigFileThreshold", "4m"])?;
     at(store).run(&["config", "receive.autogc", "false"])?;
     Ok(())
 }
