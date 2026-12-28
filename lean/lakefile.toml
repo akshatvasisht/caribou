@@ -11,3 +11,4 @@ roots = ["Kernel", "Perf", "Order", "Config", "Audit"]
 [[lean_exe]]
 name = "cariboukernel"
 root = "Main"
+moreLinkArgs = ["-linitialize_minimal"]
