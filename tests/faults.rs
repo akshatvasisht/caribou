@@ -1866,6 +1866,8 @@ fn results_do_not_stay_in_git() {
     pool.set("keep_results_days", 0.into());
     pool.worker(0);
     let folder = pool.project();
+    let draft = folder.join("draft");
+    write(&draft, "first");
     assert_eq!(pool.run_script(&folder, "made", "date +%N > made").0, 0);
     let made = folder.join("made");
     let name = |file: &Path| git(&folder, &["hash-object", file.to_str().unwrap()]);
@@ -1885,7 +1887,9 @@ fn results_do_not_stay_in_git() {
     assert!(!left.any(|e| e.file_name().to_str().unwrap().contains("caribou")));
 
     let store = pool.dir.join("data/code.git");
-    let first = name(&made);
+    let (first, old_draft) = (name(&made), name(&draft));
+    assert!(has(&copy, &old_draft));
+    write(&draft, "second");
     git(&store, &["repack", "-a", "-d", "--quiet"]);
     let old = "-type f -exec touch -d 2days-ago {} +";
     for place in [&store, &copy.join(".git")] {
@@ -1900,8 +1904,8 @@ fn results_do_not_stay_in_git() {
     );
     assert_eq!(pool.run_script(&folder, "made", "date +%N > made").0, 0);
     assert_eq!(
-        [&first, &name(&made)].map(|name| has(&copy, name)),
-        [false, true]
+        [&first, &old_draft, &name(&made)].map(|name| has(&copy, name)),
+        [false, false, true]
     );
     sleep(1000);
     pool.restart_with(json!({}));

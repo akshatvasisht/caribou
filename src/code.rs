@@ -433,6 +433,7 @@ pub fn check_out(settings: &Settings, folder: &Path, source: &Source) -> Res<()>
     let git = at(folder);
     git.run(&["init", "--quiet"])?;
     git.run(&["config", "gc.autoDetach", "false"])?;
+    git.run(&["config", "core.logAllRefUpdates", "false"])?;
     git.fetch(settings, commit, "code")?;
     let from = wire::fingerprint(&source.top.display().to_string()).rem_euclid(OFFERED);
     git.run(&["update-ref", &format!("refs/caribou/{from:x}"), commit])?;
@@ -448,6 +449,14 @@ pub fn check_out(settings: &Settings, folder: &Path, source: &Source) -> Res<()>
         let clean = ["--literal-pathspecs", "clean", "-ffdx", "--quiet", "--"];
         let out = source.out.iter().map(String::as_str);
         git.run(&clean.into_iter().chain(out).collect::<Vec<_>>())?;
+    }
+    let pruned = folder.join(".git/caribou-pruned");
+    let last = std::fs::metadata(&pruned).and_then(|marker| marker.modified());
+    let day = Duration::from_millis(wire::DAY_MS);
+    if !last.is_ok_and(|at| at.elapsed().is_ok_and(|age| age < day))
+        && delete_unneeded(folder).is_ok()
+    {
+        let _ = File::create(pruned);
     }
     Ok(())
 }
@@ -483,14 +492,6 @@ pub fn send_results(settings: &Settings, folder: &Path, paths: &[&str]) -> Res<S
     let tree = git.run(&["write-tree"])?;
     let commit = git.run(&["commit-tree", &tree, "-m", "caribou"])?;
     git.send(settings, &commit, "results")?;
-    let pruned = folder.join(".git/caribou-pruned");
-    let last = std::fs::metadata(&pruned).and_then(|marker| marker.modified());
-    let day = Duration::from_millis(wire::DAY_MS);
-    if !last.is_ok_and(|at| at.elapsed().is_ok_and(|age| age < day))
-        && delete_unneeded(folder).is_ok()
-    {
-        let _ = File::create(pruned);
-    }
     Ok(commit)
 }
 
