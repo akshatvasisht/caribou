@@ -7,7 +7,7 @@
   "default_job": { "cores": 1, "ram_mb": 1024, "vram_mb": 0 },
   "spare_memory_percent": 30,
   "learn_from_runs": 5,
-  "ram_reserve_mb": 2048,
+  "ram_reserve_mb": 1024,
   "disk_reserve_mb": 5120,
   "give_up_after_failures": 3,
   "give_up_after_lost_machines": 10,
