@@ -605,7 +605,10 @@ fn a_job_over_its_memory_is_stopped_without_hurting_others() {
     let script = "python3 -c 'print(\"said\"); x = bytearray(300 * 1024 * 1024)'; exit 5";
     let greedy = pool.submit_script(script);
     let status = pool.wait_for(greedy, "out of memory");
-    assert!(status.contains("said\n") && status.contains("than it booked (64 MB): run it again"));
+    assert!(
+        status.contains("said\n")
+            && status.contains("limit of 64 MB of memory. Run it again with --ram-mb 256")
+    );
     let (code, _, said) = result(&mut pool.command(&["attach", &greedy.to_string()]));
     assert!(code == 125 && said.ends_with(" s\n"), "{said}");
     assert!(status.contains(", peak 64 MB"), "{status}");

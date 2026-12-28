@@ -329,8 +329,9 @@ impl Runner {
         if over_memory {
             let booked = self.errand.order.booked.ram_mb;
             eprintln!(
-                "caribou: stopped for using more memory than it booked ({booked} MB): run it again \
-                 with a higher --ram-mb"
+                "caribou: stopped at its limit of {booked} MB of memory. Run it again with --ram-mb {}, or \
+                 more if you know that it needs more",
+                booked * 4
             );
         } else if exit.is_none() {
             return Outcome::failed("killed", measured);

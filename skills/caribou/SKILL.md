@@ -20,7 +20,8 @@ commands that change this machine directly instead.
   bad leftovers, change that script, even by a comment: every copy then starts clean.
 - **Environment variables are not sent.** Set them in the command: `sh -c 'NAME=value COMMAND'`. Never put a secret
   there, as commands are kept and shown.
-- **A new command gets 1 GB of memory** and is stopped if it uses more. Add `--ram-mb N` if it may need more.
+- **A new command gets 1 GB of memory** and is stopped if it uses more. Add `--ram-mb N` if it may need more. If it was
+  stopped for this, run it again with more memory: the code is not at fault.
 - **A command sees no GPU** without `--vram-mb N`, the GPU memory that it needs.
 - **Stopping `caribou run` does not stop the job.** `caribou status` lists it, and `caribou attach JOB` follows it
   again.
