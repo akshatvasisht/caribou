@@ -26,6 +26,7 @@ use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TAIL_BYTES: u64 = 2000;
@@ -48,6 +49,7 @@ struct Coordinator {
     db: Connection,
     data: PathBuf,
     disk_full: bool,
+    cannot_clean: Arc<Mutex<String>>,
     output: PathBuf,
     store: PathBuf,
     shelf: Shelf,
@@ -180,6 +182,7 @@ impl Coordinator {
             db,
             data,
             disk_full: false,
+            cannot_clean: Arc::default(),
             output,
             store,
             shelf,
@@ -300,6 +303,12 @@ impl Coordinator {
             let disk =
                 "the coordinator's disk is nearly full, so code, long output and results wait";
             notes.push(disk.into());
+        }
+        let cannot_clean = self.cannot_clean.lock().map_err(|e| e.to_string())?;
+        if !cannot_clean.is_empty() {
+            notes.push(format!(
+                "old code and results still fill the coordinator's disk: {cannot_clean}"
+            ));
         }
         for entry in std::fs::read_dir(&self.data)? {
             let path = entry?.path();
@@ -1166,12 +1175,14 @@ pub fn run(settings: &Settings) -> Res<()> {
             survive("old history not deleted", coordinator.forget_old_history())?;
             let (data, store) = (coordinator.data.clone(), coordinator.store.clone());
             let (full, reserve) = (coordinator.disk_full, coordinator.settings.disk_reserve_mb);
+            let cannot_clean = coordinator.cannot_clean.clone();
             std::thread::spawn(move || {
                 if !full && let Err(e) = database::back_up(&data) {
                     println!("the database was not backed up: {e}");
                 }
-                if let Err(e) = code::repack(&store, reserve) {
-                    println!("unneeded code and results not deleted: {e}");
+                let done = code::repack(&store, reserve);
+                if let Ok(mut why) = cannot_clean.lock() {
+                    *why = done.map_or_else(|e| e.to_string(), |()| String::new());
                 }
             });
             cleaned = Some(Instant::now());

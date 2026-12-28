@@ -663,7 +663,8 @@ pub fn delete_unneeded(folder: &Path) -> Res<()> {
 
 pub fn repack(store: &Path, reserve_mb: u64) -> Res<()> {
     delete_unneeded(store)?;
-    let needed = reserve_mb + measure(&store.join("objects")).0 / MB;
+    let kept = at(store).run(&["rev-list", "--objects", "--all", "--disk-usage"])?;
+    let needed = reserve_mb + kept.trim().parse::<u64>()? / MB;
     if disk_free_mb(store)? < needed {
         return Err(format!("it needs {needed} MB of free disk").into());
     }

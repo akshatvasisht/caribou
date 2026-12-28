@@ -1864,6 +1864,30 @@ fn unused_copies_and_sent_code_are_deleted() {
 }
 
 #[test]
+fn only_what_is_still_needed_must_fit_on_the_disk_twice() {
+    let mut pool = Pool::coordinator(&[], 30);
+    pool.fake("df", "echo Avail; echo 5");
+    let store = pool.dir.join("data/code.git");
+    let noise = pool.dir.join("noise");
+    let mut sh = Command::new("sh");
+    result(
+        sh.args(["-c", "head -c 8000000 /dev/urandom > noise"])
+            .current_dir(&pool.dir),
+    );
+    let blob = git(&store, &["hash-object", "-w", noise.to_str().unwrap()]);
+    let told = |p: &Pool| p.run(&["status"]).1.contains("it needs 8 MB of free disk");
+    git(&store, &["update-ref", "refs/results/needed", blob.trim()]);
+    pool.restart_with(json!({"disk_reserve_mb": 1}));
+    pool.wait("a note", told);
+    git(&store, &["update-ref", "-d", "refs/results/needed"]);
+    pool.restart_with(json!({}));
+    pool.wait("the clean-up", |_| {
+        git(&store, &["count-objects", "-v"]).contains("in-pack: 1")
+    });
+    assert!(!told(&pool));
+}
+
+#[test]
 fn results_do_not_stay_in_git() {
     let mut pool = Pool::coordinator(&[json!({})], 30);
     pool.set("keep_results_days", 0.into());
