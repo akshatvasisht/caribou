@@ -19,6 +19,7 @@ use crate::wire::{
     self, Answer, DAY_MS, Fatal, MB, MINUTE_MS, OUTPUT_BYTES, Res, SECOND_MS, Settings, TIMEOUT,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -312,21 +313,25 @@ impl Coordinator {
 
     fn facts(&self) -> Res<Facts> {
         let mut open = self.db.prepare_cached(
-            "SELECT id, dense_rank() OVER (ORDER BY submitter), submitted, machine, paths
+            "SELECT id, dense_rank() OVER (ORDER BY submitter), submitted, machine, paths, project, command
              FROM jobs WHERE closed IS NULL ORDER BY id",
         )?;
         let (mut asks, mut going) = (Vec::new(), Vec::new());
+        let mut known: HashMap<(String, String), HashMap<i64, Vec<u64>>> = HashMap::new();
         let mut rows = open.query([])?;
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
             let paths: Vec<String> = serde_json::from_str(&row.get::<_, String>(4)?)?;
-            let mut runs = self.runs_like(id)?;
+            let runs = match known.entry((row.get(5)?, row.get(6)?)) {
+                Entry::Occupied(same) => same.into_mut(),
+                Entry::Vacant(first) => first.insert(self.runs_like(id)?),
+            };
             if let Some(alloc) = self.state.alloc.iter().find(|a| a.spec.id == id) {
                 going.push(Going {
                     job: id,
                     who: row.get(1)?,
                     placed: alloc.since,
-                    runs: runs.remove(&alloc.node()).unwrap_or_default(),
+                    runs: runs.get(&alloc.node()).cloned().unwrap_or_default(),
                 });
             } else {
                 asks.push(Waiting {
@@ -336,7 +341,7 @@ impl Coordinator {
                     only: self.may_use(row.get(3)?, &paths),
                     failures: self.failures_of(id)?,
                     erred: self.erred(id)?,
-                    runs: runs.into_iter().collect(),
+                    runs: runs.iter().map(|(n, t)| (*n, t.clone())).collect(),
                 });
             }
         }
