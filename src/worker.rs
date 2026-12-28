@@ -669,29 +669,31 @@ impl Worker {
 
     fn measure_load(&mut self) -> Res<()> {
         let (busy, total) = machine_time();
-        if let Some((when, (busy_before, total_before))) = self.measured {
-            if when.elapsed(self.scale)? < self.config.heartbeat / 2 {
+        let (busy_before, total_before) = match self.measured {
+            Some((when, _)) if when.elapsed(self.scale)? < self.config.heartbeat / 2 => {
                 return Ok(());
             }
-            let percent = (busy - busy_before) * 100 / (total - total_before).max(1);
-            let free = disk_free_mb(&self.dir)?;
-            let own = Scope::own()?;
-            let jobs = self
-                .running
-                .keys()
-                .map(|a| own.beside(&self.unit(*a)).memory());
-            self.load = Some(Usage {
-                busy_percent: percent,
-                ram_for_jobs_mb: memory_mb("MemAvailable:")? + jobs.sum::<u64>() / MB,
-                disk_free_mb: free,
-            });
-            self.delete_old()?;
-            if free < self.settings.disk_reserve_mb
-                && let Some(copy) = self.unused_copies_oldest_first()?.first()
-            {
-                println!("only {free} MB of disk is free, so an unused copy is deleted");
-                self.throw_away(Some(copy))?;
-            }
+            Some((_, before)) => before,
+            None => (busy, total),
+        };
+        let percent = (busy - busy_before) * 100 / (total - total_before).max(1);
+        let free = disk_free_mb(&self.dir)?;
+        let own = Scope::own()?;
+        let jobs = self
+            .running
+            .keys()
+            .map(|a| own.beside(&self.unit(*a)).memory());
+        self.load = Some(Usage {
+            busy_percent: percent,
+            ram_for_jobs_mb: memory_mb("MemAvailable:")? + jobs.sum::<u64>() / MB,
+            disk_free_mb: free,
+        });
+        self.delete_old()?;
+        if free < self.settings.disk_reserve_mb
+            && let Some(copy) = self.unused_copies_oldest_first()?.first()
+        {
+            println!("only {free} MB of disk is free, so an unused copy is deleted");
+            self.throw_away(Some(copy))?;
         }
         self.measured = Some((Stamp::now()?, (busy, total)));
         Ok(())

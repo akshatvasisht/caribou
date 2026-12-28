@@ -2971,7 +2971,8 @@ impl Script {
         let jobs: Vec<Value> = scripts.iter().enumerate().map(job).collect();
         let jobs = json!({"jobs": jobs});
         self.jobs.replace(jobs.clone());
-        self.answer("renew", |_| jobs.clone());
+        let first = self.answer("renew", |_| jobs.clone());
+        assert!(first["load"]["ram_for_jobs_mb"].is_u64(), "{first}");
         let second = self.answer("renew", |_| {
             sleep(300);
             assert!(!self.running(), "started before it was listed");
