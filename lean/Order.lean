@@ -275,6 +275,7 @@ def untried (a : Ask) (nd : Node ι) : Bool := a.runs.all (·.1 != nd.id)
 def expected (f : Facts ι) (s : State ι) (a : Ask) (q : Spec ι) (nd : Node ι) : Option Nat :=
   if !(past a nd).isEmpty then some (median (past a nd))
   else if !untried a nd || wastesGpu f q nd then none
+  else if q.demand f.gpu != 0 then some 0
   else
     let work := a.runs.flatMap fun (n, times) => (s.nodes.filter (·.id == n)).flatMap fun m => times.map (· * m.speed)
     work.min?.map (· / max 1 nd.speed)

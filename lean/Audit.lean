@@ -139,6 +139,13 @@ def gpuIsFast (runs : List (Nat × List Nat)) (submitted := 1000) :=
 #guard gpuIsFast [(2, [10]), (1, [9])] = [(1, [1])]
 #guard gpuIsFast [(2, [10]), (1, [9])] (submitted := 300) = [(1, [1])]
 #guard gpuIsFast [(2, [10]), (1, [10])] = [(1, [2])]
+def cards (x y : Nat) (runs : List (Nat × List Nat)) (busy := 0) :=
+  placed (facts [ask 1 (runs := runs)] [idle 1, ⟨2, 0, busy, none, none⟩])
+    [.join ⟨1, c 4 8, .up, x⟩, .join ⟨2, c 4 8, .up, y⟩, .submit ⟨1, c 1 4, fun _ => 0, 0⟩]
+#guard cards 10 30 [] (busy := 50) = [(1, [1])]
+#guard cards 30 10 [(1, [10])] = [(1, [2])]
+#guard cards 10 30 [(1, [10])] = [(1, [2])]
+#guard cards 10 30 [(1, [10]), (2, [20])] = [(1, [1])]
 #guard rated 30 20 [] (busy := 50) = [(1, [1])]
 #guard rated 100 90 [] (busy := 50) = [(1, [2])]
 #guard rated 100 89 [] (busy := 50) = [(1, [1])]

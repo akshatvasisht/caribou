@@ -94,6 +94,7 @@ MUTATIONS = [
     ("guess the same time on every machine", O, "times.map (· * m.speed)", "times"),
     ("guess that a faster machine takes longer", O, "(· / max 1 nd.speed)", "(· * nd.speed)"),
     ("guess although it ran there", O, "else if !untried a nd || wastesGpu f q nd", "else if wastesGpu f q nd"),
+    ("judge a GPU by the processor", O, "q.demand f.gpu != 0 then some 0", "false then some 0"),
     ("guess from the slowest run", O, "work.min?", "work.max?"),
     ("guess that a GPU machine is faster for a job that needs none", O, "!untried a nd || wastesGpu f q nd then none", "!untried a nd then none"),
     ("plan before the command ran on every machine", O, "  guard (nodes.all fun nd => !untried a nd || wastesGpu f q nd)\n", ""),
